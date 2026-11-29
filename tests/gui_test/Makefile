@@ -3,7 +3,7 @@
 CC      = gcc
 CFLAGS  = -Wall -Wextra -O2
 LDFLAGS =
-LIBS    = -lm17 -lraylib -lsx1255 -lzmq -llinht-ctrl -lcyaml -lsqlite3 -lm -lpthread -ldl -lrt
+LIBS    = -lm17 -lraylib -lsx1255 -lzmq -llinht-ctrl -lcyaml -lsqlite3 -lsystemd -lm -lpthread -ldl -lrt
 
 TARGET  = gui_test
 SRC     = test.c

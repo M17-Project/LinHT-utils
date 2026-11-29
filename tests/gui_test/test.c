@@ -24,6 +24,7 @@
 #include <liblinht-ctrl.h>
 #include <cyaml/cyaml.h>
 #include <sqlite3.h>
+#include <systemd/sd-bus.h>
 #include "settings.h"
 
 // keymap states
@@ -44,6 +45,9 @@ enum
 	IMG_WALLPAPER,
 	IMG_MUTE,
 	IMG_GNSS,
+	IMG_BATT_20,
+	IMG_BATT_40,
+	IMG_BATT_70,
 	IMG_BATT_100,
 	IMG_VFO_ACT,
 	IMG_VFO_INACT,
@@ -184,6 +188,11 @@ uint8_t disp_vfo_b, disp_aux_data = 1;
 char bv[8], bv_last[8];
 Color bv_col = WHITE;
 
+// battery icon from the state of charge of linht-chargerd (D-Bus);
+// IMG_COUNT: no state of charge, the voltage text is shown instead
+sd_bus *sys_bus = NULL;
+int batt_icon = IMG_COUNT, batt_icon_last = IMG_COUNT;
+
 void load_gfx(void)
 {
 	Image img;
@@ -201,6 +210,21 @@ void load_gfx(void)
 	img = LoadImage(IMG_PATH "/gnss.png");
 	ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
 	texture[IMG_GNSS] = LoadTextureFromImage(img);
+	UnloadImage(img);
+
+	img = LoadImage(IMG_PATH "/batt_20.png");
+	ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+	texture[IMG_BATT_20] = LoadTextureFromImage(img);
+	UnloadImage(img);
+
+	img = LoadImage(IMG_PATH "/batt_40.png");
+	ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+	texture[IMG_BATT_40] = LoadTextureFromImage(img);
+	UnloadImage(img);
+
+	img = LoadImage(IMG_PATH "/batt_70.png");
+	ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+	texture[IMG_BATT_70] = LoadTextureFromImage(img);
 	UnloadImage(img);
 
 	img = LoadImage(IMG_PATH "/batt_100.png");
@@ -511,6 +535,52 @@ static int batt_read_mv(void)
 
 	flock(chg_fd, LOCK_UN);
 	return ret;
+}
+
+// State of charge in percent from linht-chargerd, -1 if unknown (daemon not
+// running, no estimate yet). The call waits at most 100 ms, so a stuck bus
+// cannot stall the display loop.
+static int batt_soc_read(void)
+{
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	double soc;
+
+	if (!sys_bus)
+	{
+		if (sd_bus_open_system(&sys_bus) < 0)
+		{
+			sys_bus = NULL;
+			return -1;
+		}
+		sd_bus_set_method_call_timeout(sys_bus, 100000);
+	}
+
+	if (sd_bus_get_property_trivial(sys_bus, "org.m17project.linht.Charger1",
+			"/org/m17project/linht/Charger1", "org.m17project.linht.Charger1",
+			"StateOfChargePercent", &err, 'd', &soc) < 0)
+	{
+		sd_bus_error_free(&err);
+		return -1;
+	}
+
+	if (isnan(soc) || soc < 0.0)
+		return -1;
+
+	return soc > 100.0 ? 100 : (int)lround(soc);
+}
+
+// icon for a state of charge, IMG_COUNT for an unknown one
+static int batt_icon_for(int soc)
+{
+	if (soc < 0)
+		return IMG_COUNT;
+	if (soc >= 85)
+		return IMG_BATT_100;
+	if (soc >= 55)
+		return IMG_BATT_70;
+	if (soc >= 25)
+		return IMG_BATT_40;
+	return IMG_BATT_20;
 }
 
 static inline uint16_t rd_u16(const uint8_t *p)
@@ -1414,6 +1484,14 @@ int main(void)
 				redraw_req = 1;
 			}
 
+			// battery icon (state of charge from linht-chargerd)
+			batt_icon = batt_icon_for(batt_soc_read());
+			if (batt_icon != batt_icon_last)
+			{
+				batt_icon_last = batt_icon;
+				redraw_req = 1;
+			}
+
 			// time display
 			t = time(NULL);
 			localtime_r(&t, &time_info);
@@ -1446,10 +1524,17 @@ int main(void)
 			if (gnss_display)
 				DrawTexture(texture[IMG_GNSS], RES_X - 40, 1, WHITE);
 
-			// battery voltage - icon or text (right-aligned)
-			// DrawTexture(texture[IMG_BATT_100], RES_X - 24, 2, WHITE);
-			Vector2 size = MeasureTextEx(customFont, bv, 14.0f, 0);
-			DrawTextEx(customFont14, bv, (Vector2){RES_X - size.x - 2.0f, 2.0f}, 14.0f, 0, bv_col);
+			// battery - icon from the state of charge, or the voltage as text
+			// (right-aligned) while linht-chargerd gives none
+			if (batt_icon != IMG_COUNT)
+			{
+				DrawTexture(texture[batt_icon], RES_X - 24, 2, WHITE);
+			}
+			else
+			{
+				Vector2 size = MeasureTextEx(customFont, bv, 14.0f, 0);
+				DrawTextEx(customFont14, bv, (Vector2){RES_X - size.x - 2.0f, 2.0f}, 14.0f, 0, bv_col);
+			}
 
 			if (disp_state == DISP_VFO)
 			{
@@ -1566,6 +1651,8 @@ int main(void)
 	kbd_cleanup(kbd);
 	if (chg_fd >= 0)
 		close(chg_fd);
+	if (sys_bus)
+		sd_bus_flush_close_unref(sys_bus);
 	sx1255_cleanup();
 
 	linht_ctrl_atten_cleanup(); // Cleanup attenuator control
