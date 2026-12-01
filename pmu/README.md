@@ -57,6 +57,19 @@ A qualified active-low PA1 acknowledgement cuts power in `PMU_RUNNING` or
 accepting LOW. PA1 must be stable for 40 ms, so short glitches cannot cut power.
 During the initial 3 s startup, PA1 is sampled but cannot cut power.
 
+During the shutdown the firmware also watches PC0 with the ADC (AIN12, internal
+2.048 V reference, threshold 0.9 V). The SoM pad pull-up holds `SIDE_BTN_OUT` at
+about 1.8 V while the SoM is powered, and the line drops to about 0 V once Linux
+has powered the SoM off. 1.8 V is below the digital VIH of the ATtiny (0.7 x VDD),
+so a digital read cannot be used. Power is cut when PC0 was first seen powered
+during the shutdown and then reads unpowered for 40 ms. Samples taken while PC0
+forwards a pressed side button do not count. A line that is never seen powered
+falls back to the PA1 acknowledgement or the 20 s timeout. The ADC runs only in
+`PMU_SHUTDOWN`. Without it, every Rev C shutdown waited for the timeout: PA1
+(`PMIC_STBY_REQ`) does not acknowledge a power-off, and SoM pin 44
+`PMIC_ON_REQ`, the signal that does, is not connected. Meanwhile the 3.3 V rail
+kept the red LED glowing faintly through the unpowered SoM pad (LinHT-hw#48).
+
 On power-off, disable 3.3 V before 5 V, release the strap and PC0, and disable PB5
 pull-up/input sensing. Turning the switch back ON during shutdown does not
 cancel it; after power-off another complete OFF -> ON action is required.
@@ -102,7 +115,8 @@ docker run --rm -v "$PWD:/workspace" ghcr.io/slintak/avr-gcc:latest make -C /wor
 The output is `pmu/build/pmu-revC.hex`. Host tests cover normal/USB boot,
 switch/button bounce, unstable-button fallback, cancelled startup, shutdown
 acknowledgement/glitches, hard timeout, reset with switch ON, re-arming,
-USB strap release during shutdown, and 32-bit timer wraparound.
+USB strap release during shutdown, 32-bit timer wraparound, and the SoM
+power sensing on PC0 during shutdown.
 
 ## Programming power and wiring
 

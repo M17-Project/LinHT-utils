@@ -16,11 +16,23 @@
 
 /* PORTA: PA0 UPDI; PA1 OFF_REQ_N; PA2 switch; PA3 USB_BOOT;
  * PA4 SoM reset (Hi-Z); PA5 ON_OUT_N; PA6 5V EN; PA7 3V3 EN.
- * PB5 physical button; PC0 open-drain button output to the 1.8 V SoM.
+ * PB5 physical button; PC0 open-drain button output to the 1.8 V SoM, also
+ * read by the ADC (AIN12) during shutdown to see the SoM power-off.
  */
+
+/* SoM power sense on PC0: the SoM pad pull-up gives about 1.8 V while the SoM
+ * is powered, about 0 V after its power-off. 1.8 V is below VIH (0.7 x VDD,
+ * 2.31 V at 3.3 V) of a digital input, so the ADC compares it with 0.9 V,
+ * against the internal 2.048 V reference (12 bit: 0.9 V = 1800). The ADC
+ * runs only while pmu.out.som_sense, to keep the OFF current low.
+ */
+#define SOM_SENSE_THRESHOLD 1800U
+#define SOM_SENSE_SETTLE_MS 2U /* internal reference start-up, 60 us */
 static volatile uint32_t uptime_ms;
 static volatile bool side_forwarding;
 static bool side_pullup_enabled;
+static bool som_sense_on;
+static uint32_t som_sense_since;
 
 static inline void side_release(void)
 {
@@ -126,6 +138,47 @@ static void apply_outputs(const pmu_outputs_t *out)
     if (out->rail_3v3) PORTA.OUTSET = PIN7_bm;
 }
 
+static void som_sense_enable(bool on, uint32_t now)
+{
+    if (on == som_sense_on) return;
+    som_sense_on = on;
+    if (on) {
+        /* CLK_PER 1 MHz / 2 = 500 kHz, within the 300 to 3000 kHz the
+         * internal reference allows. TIMEBASE: 1 CLK_PER cycle is 1 us.
+         * 16 ADC cycles of sampling time for the high source impedance
+         * of the SoM pull-up.
+         */
+        ADC0.CTRLB = ADC_PRESC_DIV2_gc;
+        ADC0.CTRLC = ADC_REFSEL_2048MV_gc | (1 << ADC_TIMEBASE_gp);
+        ADC0.CTRLE = 16;
+        ADC0.MUXPOS = ADC_MUXPOS_AIN12_gc;
+        ADC0.CTRLA = ADC_ENABLE_bm;
+        som_sense_since = now;
+    } else {
+        ADC0.CTRLA = 0;
+    }
+}
+
+/* One conversion of PC0. Returns false when the sample does not count: ADC
+ * not settled, or PC0 driven LOW for the side button during the conversion.
+ */
+static bool som_sense_read(uint32_t now, bool *powered)
+{
+    uint16_t result;
+
+    if (!som_sense_on || (uint32_t)(now - som_sense_since) < SOM_SENSE_SETTLE_MS)
+        return false;
+    if (PORTC.DIR & PIN0_bm) return false;
+    ADC0.INTFLAGS = ADC_RESRDY_bm;
+    ADC0.COMMAND = ADC_MODE_SINGLE_12BIT_gc | ADC_START_IMMEDIATE_gc;
+    while (!(ADC0.INTFLAGS & ADC_RESRDY_bm)) {}
+    result = (uint16_t)ADC0.RESULT;
+    ADC0.INTFLAGS = ADC_RESRDY_bm;
+    if (PORTC.DIR & PIN0_bm) return false;
+    *powered = result >= SOM_SENSE_THRESHOLD;
+    return true;
+}
+
 int main(void)
 {
     pmu_t pmu;
@@ -148,9 +201,11 @@ int main(void)
                 .side_pressed = side_pullup_enabled && !(VPORTB.IN & PIN5_bm),
                 .off_req_n = (VPORTA.IN & PIN1_bm) != 0,
             };
+            in.som_sense_valid = som_sense_read(now, &in.som_powered);
             previous_ms = now;
             pmu_step(&pmu, now, in);
             apply_outputs(&pmu.out);
+            som_sense_enable(pmu.out.som_sense, now);
             wdt_reset();
         }
         /* Timer and button interrupts continue in idle sleep. */

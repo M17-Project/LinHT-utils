@@ -33,6 +33,12 @@ typedef struct {
     bool switch_on;
     bool side_pressed;
     bool off_req_n;
+    /* SoM supply sensed on PC0 (SIDE_BTN_OUT): the SoM pad pull-up holds
+     * the line at 1.8 V while the SoM is powered, 0 V after its power-off.
+     * Only meaningful while som_sense_valid, which main.c clears while PC0
+     * is driven LOW for the side button or the ADC is not ready. */
+    bool som_sense_valid;
+    bool som_powered;
 } pmu_inputs_t;
 
 typedef struct {
@@ -42,6 +48,7 @@ typedef struct {
     bool on_out_low;
     bool side_pullup;
     bool side_forward;
+    bool som_sense; /* sample PC0 with the ADC (shutdown only) */
 } pmu_outputs_t;
 
 typedef struct {
@@ -50,8 +57,10 @@ typedef struct {
     pmu_debounce_t on_switch;
     pmu_debounce_t off_req;
     pmu_debounce_t boot_button;
+    pmu_debounce_t som_power;
     bool switch_armed;
     bool off_req_seen_high;
+    bool som_seen_powered;
     bool boot_sample_started;
     uint32_t state_since;
     uint32_t powered_since;

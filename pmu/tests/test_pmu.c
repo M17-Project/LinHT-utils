@@ -16,7 +16,10 @@ static void tick(unsigned count)
             assert(!p.out.rail_5v && !p.out.rail_3v3);
             assert(!p.out.side_pullup && !p.out.side_forward);
             assert(!p.out.usb_boot && !p.out.on_out_low);
+            assert(!p.out.som_sense);
         }
+        /* PC0 is sampled only while Linux shuts down. */
+        assert(!p.out.som_sense || p.state == PMU_SHUTDOWN);
     }
 }
 
@@ -182,6 +185,74 @@ static void shutdown_timeout_and_wraparound(void)
     assert(p.state == PMU_OFF);
 }
 
+static void knob_off(void)
+{
+    in.switch_on = false;
+    tick(PMU_DEBOUNCE_MS + 1);
+    assert(p.state == PMU_SHUTDOWN && p.out.som_sense);
+}
+
+static void som_power_sense(void)
+{
+    /* A SoM that loses power in normal operation (reboot) is ignored. */
+    reset(false, 0);
+    select_boot(false);
+    run();
+    in.som_sense_valid = true;
+    in.som_powered = false;
+    tick(1000);
+    assert(p.state == PMU_RUNNING && p.out.rail_3v3 && !p.out.som_sense);
+
+    /* Linux powers the SoM off 3 s after the knob: cut 40 ms later. */
+    in.som_powered = true;
+    knob_off();
+    tick(3000);
+    assert(p.state == PMU_SHUTDOWN && p.out.rail_3v3);
+    in.som_powered = false;
+    tick(PMU_DEBOUNCE_MS - 1);
+    assert(p.state == PMU_SHUTDOWN);
+    tick(2);
+    assert(p.state == PMU_OFF);
+
+    /* A short LOW glitch on PC0 does not cut power. */
+    in = (pmu_inputs_t){.switch_on = false};
+    tick(PMU_DEBOUNCE_MS + 1);
+    select_boot(false);
+    run();
+    in.som_sense_valid = true;
+    in.som_powered = true;
+    knob_off();
+    tick(500);
+    in.som_powered = false;
+    tick(PMU_DEBOUNCE_MS - 10);
+    in.som_powered = true;
+    tick(500);
+    assert(p.state == PMU_SHUTDOWN);
+
+    /* Samples taken while PC0 forwards a pressed side key do not count. */
+    in.som_sense_valid = false;
+    in.som_powered = false;
+    tick(1000);
+    assert(p.state == PMU_SHUTDOWN);
+    in.som_sense_valid = true;
+    tick(PMU_DEBOUNCE_MS + 1);
+    assert(p.state == PMU_OFF);
+
+    /* A line never seen powered within the shutdown falls back to the
+     * timeout, measured from the knob. */
+    in = (pmu_inputs_t){.switch_on = false};
+    tick(PMU_DEBOUNCE_MS + 1);
+    select_boot(false);
+    run();
+    in.som_sense_valid = true;
+    in.som_powered = false;
+    knob_off();
+    tick(PMU_SHUTDOWN_MS - PMU_DEBOUNCE_MS - 2);
+    assert(p.state == PMU_SHUTDOWN && p.out.rail_3v3);
+    tick(PMU_DEBOUNCE_MS + 2);
+    assert(p.state == PMU_OFF);
+}
+
 int main(void)
 {
     normal_boot_and_off();
@@ -190,6 +261,7 @@ int main(void)
     cancel_startup();
     reset_with_switch_on();
     shutdown_timeout_and_wraparound();
-    puts("PMU: 6 scenario groups passed");
+    som_power_sense();
+    puts("PMU: 7 scenario groups passed");
     return 0;
 }

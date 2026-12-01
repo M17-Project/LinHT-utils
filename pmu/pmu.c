@@ -32,6 +32,7 @@ static void power_off(pmu_t *pmu, uint32_t now)
     pmu->state_since = now;
     pmu->switch_armed = !pmu->on_switch.state;
     pmu->off_req_seen_high = false;
+    pmu->som_seen_powered = false;
 }
 
 void pmu_init(pmu_t *pmu, uint32_t now, bool switch_on)
@@ -65,6 +66,22 @@ void pmu_step(pmu_t *pmu, uint32_t now, pmu_inputs_t in)
         }
         if (pmu->off_req_seen_high && pmu->off_req.valid &&
             !pmu->off_req.state) {
+            power_off(pmu, now);
+            return;
+        }
+    }
+
+    /* During shutdown, PC0 tells when Linux has powered the SoM off: the line
+     * must first be seen powered within the shutdown, then unpowered. A line
+     * that is never seen powered (pad not pulled up, SoM rebooting) falls back
+     * to the acknowledgement on PA1 or the PMU_SHUTDOWN_MS timeout. */
+    if (pmu->state == PMU_SHUTDOWN && in.som_sense_valid) {
+        debounce_update(&pmu->som_power, in.som_powered, now);
+        if (pmu->som_power.valid && pmu->som_power.state) {
+            pmu->som_seen_powered = true;
+        }
+        if (pmu->som_seen_powered && pmu->som_power.valid &&
+            !pmu->som_power.state) {
             power_off(pmu, now);
             return;
         }
@@ -121,6 +138,9 @@ void pmu_step(pmu_t *pmu, uint32_t now, pmu_inputs_t in)
     case PMU_RUNNING:
         if (!pmu->on_switch.state) {
             pmu->out.on_out_low = true;
+            pmu->out.som_sense = true;
+            pmu->som_power = debounce_init(false, now, false);
+            pmu->som_seen_powered = false;
             pmu->state_since = now;
             pmu->state = PMU_SHUTDOWN;
         }
