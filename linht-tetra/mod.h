@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * pi/4-DQPSK modulator for the SX1255 at 125 kS/s, with the LO (DC) and
+ * gain (DPD) correction of tx_cal.yaml.
+ */
+#ifndef MOD_H
+#define MOD_H
+
+#include <complex.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#define MOD_RATE 125000
+#define MOD_SPAN 8                 /* RRC symbols on each side */
+#define MOD_TAPS (2 * MOD_SPAN + 2)
+#define MOD_PHASES 125             /* 125000 / 18000 = 125 / 18 */
+#define MOD_LUT 1024
+#define MOD_MAX 1800               /* samples of one slot, at most */
+
+struct tx_cal {
+    float mix_gain, amplitude, i_dc, q_dc;
+    bool has_dpd;
+    float complex c[3]; /* G(a) = 1 + c0*a^2 + c1*a^4 + c2*a^6 */
+};
+
+/* the entry for a mixer gain and amplitude, false if there is none */
+bool tx_cal_load(const char *path, float mix_gain, float amplitude,
+                 struct tx_cal *cal);
+
+struct mod {
+    float tab[MOD_PHASES][MOD_TAPS];
+    float complex hist[MOD_TAPS]; /* oldest first */
+    float complex lut[MOD_LUT + 1];
+    float scale;
+    float complex dc;
+    double phase;
+    unsigned ph; /* position between symbols, 0..124 */
+    bool cal;
+    float amplitude;
+};
+
+/* cal may be NULL: plain output with this amplitude */
+void mod_init(struct mod *m, const struct tx_cal *cal, float amplitude);
+/* one slot, returns the number of samples. bits NULL: silence. */
+unsigned mod_slot(struct mod *m, const uint8_t *bits, bool active, bool dmo,
+                  float complex out[MOD_MAX]);
+
+#endif

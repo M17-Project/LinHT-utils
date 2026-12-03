@@ -39,6 +39,8 @@ enum key key_read(void)
     while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type != EV_KEY)
             continue;
+        if (ev.code == KEY_P && ev.value != 2)
+            return ev.value ? K_PTT : K_PTT_UP;
         bool rep_ok = ev.code == KEY_UP || ev.code == KEY_DOWN;
         if (!(ev.value == 1 || (ev.value == 2 && rep_ok)))
             continue;

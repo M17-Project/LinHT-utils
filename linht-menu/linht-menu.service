@@ -6,6 +6,10 @@ Conflicts=linht-gui-test.service
 [Service]
 Type=simple
 ExecStart=/usr/bin/linht-menu
+# the menu reports that its main loop runs, TETRA transmits from here
+WatchdogSec=20
+TimeoutStopSec=10
+ExecStopPost=-/usr/bin/linht-tx-off
 Restart=on-failure
 RestartSec=2s
 

@@ -1,0 +1,16 @@
+# linht-tetra, builds on the LinHT (libtetra, openacelp, alsa in the image)
+CC ?= gcc
+CFLAGS ?= -O2 -g -Wall -Wextra
+PREFIX ?= /usr
+SRC = linht-tetra.c slots.c mod.c dem.c
+
+linht-tetra: $(SRC) slots.h mod.h dem.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -std=gnu11 -o $@ $(SRC) -ltetra -lopenacelp -lasound -lsx1255 -llinht-ctrl -lpthread -lm
+
+install: linht-tetra
+	install -D -m 0755 linht-tetra $(DESTDIR)$(PREFIX)/bin/linht-tetra
+
+clean:
+	rm -f linht-tetra
+
+.PHONY: install clean

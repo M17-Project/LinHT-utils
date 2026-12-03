@@ -10,9 +10,11 @@
  * RADIO picks the operating mode:
  *   M17         hands over to gui_test (linht-gui-test.service), as before.
  *               Holding ESC for 5 s in gui_test comes back here.
- *   FM, SSB,    run here, receive only: the TX path of the SX1255 and the
- *   TETRA       PA stay off. These flowgraphs open hw:SX1255 themselves,
- *               so linht-zmq-proxy is stopped while they run.
+ *   FM, SSB     run here, receive only: the TX path of the SX1255 and the
+ *               PA stay off.
+ *   TETRA       TMO and DMO: linht-tetra, PTT transmits.
+ *   FM, SSB and TETRA open hw:SX1255 themselves, so linht-zmq-proxy is
+ *   stopped while they run.
  *
  * POWER and SYSTEM are pages of the menu, refreshed once a second.
  */
@@ -39,9 +41,9 @@
 #include <unistd.h>
 
 #include <raylib.h>
-#include <rlgl.h>
 #include <sqlite3.h>
 #include <systemd/sd-bus.h>
+#include <systemd/sd-daemon.h>
 #include <sx1255.h>
 #include <liblinht-ctrl.h>
 
@@ -58,7 +60,8 @@
 #define STATE_FILE "/var/lib/linht/menu-state"
 #define GRC_DIR "/usr/share/linht/grc/"
 #define RUN_DIR "/run/linht-menu"
-#define TETRA_SCRIPT "/usr/libexec/linht-menu/tetra-rx.sh"
+#define TETRA_BIN "/usr/bin/linht-tetra"
+#define TX_OFF "/usr/bin/linht-tx-off"
 #define LPM_MODE "/sys/devices/platform/imx93-lpm/mode"
 #define CPU_TEMP "/sys/class/thermal/thermal_zone0/temp"
 
@@ -294,7 +297,7 @@ static void load_settings(void)
     free(t);
 }
 
-enum mode { M_M17, M_FM, M_USB, M_LSB, M_TETRA, M_COUNT };
+enum mode { M_M17, M_FM, M_USB, M_LSB, M_TETRA, M_DMO, M_COUNT };
 
 static const struct {
     const char *name, *hint;
@@ -304,13 +307,14 @@ static const struct {
     [M_FM] = { "FM", "receive", 12500 },
     [M_USB] = { "SSB USB", "receive", 500 },
     [M_LSB] = { "SSB LSB", "receive", 500 },
-    [M_TETRA] = { "TETRA", "receive, TMO", 25000 },
+    [M_TETRA] = { "TETRA TMO", "voice, base station", 12500 },
+    [M_DMO] = { "TETRA DMO", "voice, direct", 12500 },
 };
 
 static struct {
     int mode;
     long freq[M_COUNT];
-} st = { M_M17, { 433475000, 433500000, 432200000, 432200000, 433625000 } };
+} st = { M_M17, { 433475000, 433500000, 432200000, 432200000, 433625000, 433625000 } };
 
 static void load_state(void)
 {
@@ -321,7 +325,7 @@ static void load_state(void)
     st.mode = (int)yaml_num(t, "mode", st.mode);
     if (st.mode < 0 || st.mode >= M_COUNT)
         st.mode = M_M17;
-    static const char *k[M_COUNT] = { "f_m17", "f_fm", "f_usb", "f_lsb", "f_tetra" };
+    static const char *k[M_COUNT] = { "f_m17", "f_fm", "f_usb", "f_lsb", "f_tetra", "f_dmo" };
     for (int i = 0; i < M_COUNT; i++) {
         long f = (long)yaml_num(t, k[i], st.freq[i]);
         if (f >= F_MIN && f <= F_MAX)
@@ -336,9 +340,9 @@ static void save_state(void)
 
     if (!f)
         return;
-    fprintf(f, "mode: %d\nf_m17: %ld\nf_fm: %ld\nf_usb: %ld\nf_lsb: %ld\nf_tetra: %ld\n",
+    fprintf(f, "mode: %d\nf_m17: %ld\nf_fm: %ld\nf_usb: %ld\nf_lsb: %ld\nf_tetra: %ld\nf_dmo: %ld\n",
             st.mode, st.freq[M_M17], st.freq[M_FM], st.freq[M_USB],
-            st.freq[M_LSB], st.freq[M_TETRA]);
+            st.freq[M_LSB], st.freq[M_TETRA], st.freq[M_DMO]);
     fclose(f);
     rename(STATE_FILE ".tmp", STATE_FILE);
 }
@@ -594,10 +598,6 @@ static void rx_spawn(int mode)
         argv[a++] = "-s";
         argv[a++] = sb;
         break;
-    case M_TETRA:
-        argv[a++] = "/bin/sh";
-        argv[a++] = TETRA_SCRIPT;
-        break;
     default:
         return;
     }
@@ -631,7 +631,6 @@ static void rx_poll(void)
 
     if (rx_pid > 0 && waitpid(rx_pid, &s, WNOHANG) == rx_pid) {
         rx_status = WIFEXITED(s) ? WEXITSTATUS(s) : 128 + WTERMSIG(s);
-        kill(-rx_pid, SIGTERM);  /* the rest of the TETRA chain */
         rx_pid = 0;
     }
 }
@@ -656,27 +655,170 @@ static void rx_stop(void)
     rf_close();
 }
 
-/* the last n lines of a text file, each cut to max chars */
-static int tail_lines(const char *path, char out[][27], int n)
-{
-    char *t = read_file(path);
-    int cnt = 0;
+/* ---- TETRA: linht-tetra, controlled over pipes ----------------------- */
 
-    if (!t)
-        return 0;
-    char *lines[64];
-    int total = 0;
-    for (char *s = strtok(t, "\n"); s; s = strtok(NULL, "\n")) {
-        if (total == 64) {
-            memmove(lines, lines + 1, sizeof(lines[0]) * 63);
-            total = 63;
-        }
-        lines[total++] = s;
+static struct {
+    pid_t pid;
+    int in, out;       /* its stdin and stdout */
+    char buf[600];
+    size_t len;
+    double seen;       /* last line from it */
+    bool tx, locked;
+    float level;
+    char info[4][27];  /* cell or channel, call, talker, text or error */
+} tt = { .in = -1, .out = -1 };
+
+static bool is_tetra(int m)
+{
+    return m == M_TETRA || m == M_DMO;
+}
+
+static void tetra_cmd(const char *fmt, ...)
+{
+    char b[64];
+    va_list ap;
+    int n;
+
+    if (tt.in < 0)
+        return;
+    va_start(ap, fmt);
+    n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (write(tt.in, b, (size_t)n) != n)
+        tt.seen = 0; /* it is gone, or does not read: ended in tetra_poll */
+}
+
+/* the transmitter off, whatever happened to the program */
+static void tetra_gone(void)
+{
+    if (tt.in >= 0)
+        close(tt.in);
+    if (tt.out >= 0)
+        close(tt.out);
+    tt.in = tt.out = -1;
+    tt.pid = 0;
+    tt.tx = tt.locked = false;
+    tt.len = 0;
+    system(TX_OFF);
+}
+
+static void tetra_start(int mode)
+{
+    int a[2], b[2];
+    char f[16], att[24], ppm[16], lna[8], pga[8];
+
+    memset(tt.info, 0, sizeof(tt.info));
+    system("systemctl stop linht-zmq-proxy.service");
+    rx_status = -1;
+    if (pipe2(a, O_CLOEXEC) != 0)
+        return;
+    if (pipe2(b, O_CLOEXEC) != 0) {
+        close(a[0]);
+        close(a[1]);
+        return;
     }
-    for (int i = total > n ? total - n : 0; i < total; i++)
-        snprintf(out[cnt++], 27, "%s", lines[i]);
-    free(t);
-    return cnt;
+    snprintf(f, sizeof(f), "%ld", st.freq[mode]);
+    snprintf(att, sizeof(att), "%.1f:%.1f", cfg.atten0, cfg.atten1);
+    snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
+    snprintf(lna, sizeof(lna), "%d", (int)cfg.lna);
+    snprintf(pga, sizeof(pga), "%d", (int)cfg.pga);
+    tt.pid = fork();
+    if (tt.pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        dup2(a[0], STDIN_FILENO);
+        dup2(b[1], STDOUT_FILENO);
+        execl(TETRA_BIN, "linht-tetra", "-m", mode == M_DMO ? "dmo" : "tmo",
+              "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, (char *)NULL);
+        _exit(127);
+    }
+    close(a[0]);
+    close(b[1]);
+    tt.in = a[1];
+    tt.out = b[0];
+    fcntl(tt.in, F_SETFL, O_NONBLOCK);
+    fcntl(tt.out, F_SETFL, O_NONBLOCK);
+    tt.seen = now_s();
+    if (tt.pid < 0) {
+        tetra_gone();
+        rx_status = 255;
+    }
+}
+
+static void tetra_line(char *l)
+{
+    tt.seen = now_s();
+    if (sscanf(l, "STAT level %f", &tt.level) == 1 || !strncmp(l, "STAT", 4))
+        return;
+    if (!strncmp(l, "TX on", 5)) {
+        tt.tx = true;
+    } else if (!strncmp(l, "TX off", 6) || !strncmp(l, "RX ", 3)) {
+        tt.tx = false;
+    } else if (!strncmp(l, "SYNC ", 5)) {
+        tt.locked = l[5] == '1';
+    } else if (!strncmp(l, "CELL ", 5)) {
+        snprintf(tt.info[0], sizeof(tt.info[0]), "%.18s", l + 5);
+    } else if (!strncmp(l, "CHANNEL ", 8)) {
+        snprintf(tt.info[0], sizeof(tt.info[0]), "%.18s", l + 8);
+    } else if (!strncmp(l, "CALL ", 5)) {
+        snprintf(tt.info[1], sizeof(tt.info[1]), "%.20s", l + 5);
+    } else if (!strncmp(l, "TALK ", 5)) {
+        snprintf(tt.info[2], sizeof(tt.info[2]), "%.20s", l + 5);
+    } else if (!strncmp(l, "TEXT ", 5) || !strncmp(l, "ERR ", 4)) {
+        snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
+    }
+}
+
+/* read what it says, notice when it ended or does not answer any more */
+static void tetra_poll(void)
+{
+    ssize_t n;
+    int s;
+    char *nl;
+
+    if (tt.pid <= 0)
+        return;
+    while ((n = read(tt.out, tt.buf + tt.len, sizeof(tt.buf) - 1 - tt.len)) > 0) {
+        tt.len += (size_t)n;
+        tt.buf[tt.len] = '\0';
+        while ((nl = strchr(tt.buf, '\n'))) {
+            *nl = '\0';
+            tetra_line(tt.buf);
+            tt.len -= (size_t)(nl + 1 - tt.buf);
+            memmove(tt.buf, nl + 1, tt.len + 1);
+        }
+        if (tt.len == sizeof(tt.buf) - 1)
+            tt.len = 0;
+    }
+    if (waitpid(tt.pid, &s, WNOHANG) == tt.pid) {
+        rx_status = WIFEXITED(s) ? WEXITSTATUS(s) : 128 + WTERMSIG(s);
+        tetra_gone();
+    } else if (now_s() - tt.seen > 6) {
+        kill(tt.pid, SIGKILL);
+        waitpid(tt.pid, NULL, 0);
+        rx_status = 254;
+        tetra_gone();
+        snprintf(tt.info[3], sizeof(tt.info[3]), "no answer, stopped");
+    }
+}
+
+static void tetra_stop(void)
+{
+    if (tt.pid > 0) {
+        tetra_cmd("quit\n");
+        kill(tt.pid, SIGTERM);
+        for (int i = 0; i < 30 && tt.pid > 0; i++) {
+            if (waitpid(tt.pid, NULL, WNOHANG) == tt.pid)
+                tt.pid = 0;
+            else
+                usleep(100 * 1000);
+        }
+        if (tt.pid > 0) {
+            kill(tt.pid, SIGKILL);
+            waitpid(tt.pid, NULL, 0);
+        }
+    }
+    tetra_gone();
+    system("systemctl start linht-zmq-proxy.service");
 }
 
 /* ---- screens --------------------------------------------------------- */
@@ -693,7 +835,6 @@ static char entry[16];   /* frequency being typed on the RX screen */
 static int step_idx = 3;
 static const long steps[] = { 100, 500, 1000, 12500, 25000, 100000, 1000000 };
 static volatile sig_atomic_t quit;
-static volatile sig_atomic_t shot;
 
 static void say(const char *s)
 {
@@ -916,11 +1057,17 @@ static void start_mode(int m)
     if (m == M_M17) {
         /* gui_test conflicts with this unit, so systemd stops the menu */
         say("starting gui_test");
+        system("systemctl --no-block start linht-zmq-proxy.service");
         system("systemctl --no-block start linht-gui-test.service");
         return;
     }
     entry[0] = '\0';
     step_idx = modes[m].step == 500 ? 1 : modes[m].step == 25000 ? 4 : 3;
+    if (is_tetra(m)) {
+        tetra_start(m);
+        scr = S_RX;
+        return;
+    }
     if (rf_rx_open(st.freq[m]) != 0) {
         rf_close();
         say("SX1255 init failed");
@@ -958,7 +1105,7 @@ static void draw_rx(void)
         text_s(2, 14, 2, C_WARN, f);
     } else {
         snprintf(f, sizeof(f), "%3ld.%06ld", hz / 1000000, hz % 1000000);
-        text_s(2, 14, 2, C_VAL, f);
+        text_s(2, 14, 2, tt.tx ? C_BAD : C_VAL, f);
     }
     text(136, 26, C_DIM, "MHz");
 
@@ -971,20 +1118,35 @@ static void draw_rx(void)
     else
         snprintf(s, sizeof(s), "%ld kHz", sp / 1000);
     kv(3, false, "Step", C_VAL, "%s", s);
-    if (rx_pid > 0)
-        kv(4, false, "State", C_OK, "receiving");
-    else
-        kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
-    if (st.mode == M_TETRA) {
-        /* the last lines of tetra_rx instead of the TX row */
-        char l[3][27];
-        int n = tail_lines(RUN_DIR "/tetra/events.log", l, 3);
-        for (int i = 0; i < n; i++)
-            text(2, 14 + 12 * (5 + i), C_DIM, l[i]);
+    if (is_tetra(st.mode)) {
+        if (tt.tx) {
+            rect(0, 14 + 12 * 4 - 1, W, 12, C_BAD);
+            text(2, 14 + 12 * 4, C_TXT, "TRANSMITTING");
+        } else if (tt.pid > 0) {
+            kv(4, false, "Level", tt.locked ? C_OK : C_DIM, "%.0f dBFS", tt.level);
+        } else {
+            kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
+        }
+        kv(5, false, st.mode == M_DMO ? "Chan" : "Cell", tt.locked ? C_OK : C_DIM,
+           "%s", tt.info[0][0] ? tt.info[0] : "--");
+        kv(6, false, "Call", C_VAL, "%s", tt.info[1][0] ? tt.info[1] : "--");
+        if (tt.info[3][0])
+            text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
+        else
+            kv(7, false, "Talk", C_VAL, "%s", tt.info[2][0] ? tt.info[2] : "--");
+        if (tt.tx) {
+            rect(0, 116, W, 12, C_BAD);
+            text(2, 116, C_TXT, "TX");
+            return;
+        }
     } else {
+        if (rx_pid > 0)
+            kv(4, false, "State", C_OK, "receiving");
+        else
+            kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
         kv(5, false, "TX", C_DIM, "off");
     }
-    footer(entry[0] ? "* .  ENT save  ESC cancel" : "0-9 freq  </> step", NULL);
+    footer(entry[0] ? "* .  ENT save  ESC cancel" : is_tetra(st.mode) ? "PTT talk 0-9 freq </> step" : "0-9 freq  </> step", NULL);
 }
 
 static void set_freq(long hz)
@@ -993,14 +1155,39 @@ static void set_freq(long hz)
         say("400-510 MHz only");
         return;
     }
+    if (tt.tx) {
+        say("not while sending");
+        return;
+    }
     st.freq[st.mode] = hz;
-    sx_tune(hz);
+    if (is_tetra(st.mode))
+        tetra_cmd("freq %ld\n", hz);
+    else
+        sx_tune(hz);
     save_state();
 }
 
 static void keys_rx(enum key k)
 {
     size_t n = strlen(entry);
+
+    if (is_tetra(st.mode)) {
+        if (k == K_PTT || k == K_PTT_UP) {
+            entry[0] = '\0';
+            tetra_cmd("ptt %d\n", k == K_PTT);
+            return;
+        }
+        if (k == K_ENT && !n) {
+            if (tt.pid <= 0)
+                tetra_start(st.mode);
+            return;
+        }
+        if (k == K_ESC && !n) {
+            tetra_stop();
+            scr = S_MODES;
+            return;
+        }
+    }
 
     if (n) {
         if (k >= K_0 && k <= K_9 && n < 10) {
@@ -1127,41 +1314,6 @@ static void on_signal(int s)
     quit = 1;
 }
 
-static void on_usr1(int s)
-{
-    (void)s;
-    shot = 1;
-}
-
-/* development aid: keys as letters through a FIFO, for remote tests.
- * u d l r = arrows, e = ENT, x = ESC, * # 0..9 as they are. */
-#define KEY_FIFO RUN_DIR "/keys"
-static int ffd = -1;
-
-static enum key fifo_key(void)
-{
-    char c;
-
-    if (ffd < 0)
-        return K_NONE;
-    if (read(ffd, &c, 1) != 1)
-        return K_NONE;
-    switch (c) {
-    case 'u': return K_UP;
-    case 'd': return K_DOWN;
-    case 'l': return K_LEFT;
-    case 'r': return K_RIGHT;
-    case 'e': return K_ENT;
-    case 'x': return K_ESC;
-    case '*': return K_STAR;
-    case '#': return K_HASH;
-    default:
-        if (c >= '0' && c <= '9')
-            return (enum key)(K_0 + (c - '0'));
-        return K_NONE;
-    }
-}
-
 static void backlight(bool on)
 {
     lcd_backlight(on);
@@ -1172,12 +1324,11 @@ int main(void)
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGCHLD, SIG_DFL);
-    signal(SIGUSR1, on_usr1);
+    signal(SIGPIPE, SIG_IGN);
     mkdir(RUN_DIR, 0755);
-    unlink(KEY_FIFO);
-    if (mkfifo(KEY_FIFO, 0600) == 0)
-        ffd = open(KEY_FIFO, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 
+    /* a crash while TETRA, FM or SSB ran leaves the proxy stopped */
+    system("systemctl --no-block start linht-zmq-proxy.service");
     load_settings();
     load_state();
     refresh_live();
@@ -1189,6 +1340,7 @@ int main(void)
     /* the backlight comes on after the first frame (below), so the change
      * from gui_test shows black, not the white of the idle panel */
     bool first_frame = true;
+    double wd_last = 0;
 
     double next_refresh = now_s() + 1.0;
     double last_key = now_s();
@@ -1196,13 +1348,17 @@ int main(void)
 
     while (!quit && !WindowShouldClose()) {
         enum key k;
-        while ((k = key_read()) != K_NONE || (k = fifo_key()) != K_NONE) {
+        while ((k = key_read()) != K_NONE) {
             last_key = now_s();
-            if (!lit) {
+            if (!lit && k != K_PTT_UP && k != K_PTT) {
                 /* the first key only wakes the display */
                 backlight(true);
                 lit = true;
                 continue;
+            }
+            if (!lit && k == K_PTT) {
+                backlight(true);
+                lit = true;
             }
             switch (scr) {
             case S_MAIN: keys_main(k); break;
@@ -1221,6 +1377,12 @@ int main(void)
             next_refresh = now_s() + 1.0;
         }
         rx_poll();
+        tetra_poll();
+        /* systemd stops the menu when this stays away (WatchdogSec) */
+        if (now_s() - wd_last > 1) {
+            wd_last = now_s();
+            sd_notify(0, "WATCHDOG=1");
+        }
 
         BeginDrawing();
         ClearBackground(C_BG);
@@ -1231,14 +1393,6 @@ int main(void)
         case S_POWER: draw_power(); break;
         case S_SYSTEM: draw_system(); break;
         }
-        if (shot) {
-            /* development aid: kill -USR1 saves the screen */
-            rlDrawRenderBatchActive();
-            Image im = LoadImageFromScreen();
-            ExportImage(im, RUN_DIR "/screen.png");
-            UnloadImage(im);
-            shot = 0;
-        }
         EndDrawing();
         if (first_frame) {
             backlight(true);
@@ -1247,6 +1401,8 @@ int main(void)
     }
 
     rx_stop();
+    if (tt.pid > 0)
+        tetra_stop();
     /* dark before the display is released, the next program lights it */
     backlight(false);
     CloseWindow();

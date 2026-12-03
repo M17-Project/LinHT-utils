@@ -68,7 +68,8 @@ enum
 	DISP_MSG,	 // a message
 	DISP_LIST,	 // the messages, newest first
 	DISP_WRITE,	 // text entry
-	DISP_CONFIRM // send it?
+	DISP_CONFIRM, // send it?
+	DISP_DELETE	 // delete it?
 };
 
 uint8_t disp_state = DISP_VFO;
@@ -586,7 +587,7 @@ void displayMessage(const char *src, const char *dst, const char *msg)
 		if (*p == '\n')
 			p++;
 	}
-	fu_footer(C_BAR, C_DIM, *p ? "ESC back  (more)" : "ESC back");
+	fu_footer(C_BAR, C_DIM, *p ? "P1 del  ESC back  (more)" : "P1 del  ESC back");
 }
 
 // ---------------------------------------------------------------------
@@ -610,6 +611,10 @@ static int list_n, list_sel, list_top; // row 0 is "New message"
 static sms_edit_t sms;
 static uint8_t msg_back = DISP_VFO; // where ESC in a message leads
 static bool sms_was_sent;
+static int last_msg_id;			// database id of last_msg, 0 if not stored
+static int del_id;				// the message to delete
+static char del_src[64], del_text[SMS_MAX + 1];
+static uint8_t del_back;		// where ESC leads
 
 static uint32_t mono_ms(void)
 {
@@ -670,6 +675,7 @@ static bool list_open(int id)
 			snprintf(last_msg.src, sizeof(last_msg.src), "%s", a ? a : "");
 			snprintf(last_msg.dst, sizeof(last_msg.dst), "%s", b ? b : "");
 			snprintf(last_msg.text, sizeof(last_msg.text), "%s", m ? m : "");
+			last_msg_id = id;
 			ok = true;
 		}
 	}
@@ -682,6 +688,34 @@ static bool list_open(int id)
 	}
 	sqlite3_finalize(st);
 	return ok;
+}
+
+static bool list_delete(int id)
+{
+	sqlite3_stmt *st = NULL;
+	bool ok = false;
+
+	if (msg_db && sqlite3_prepare_v2(msg_db, "DELETE FROM messages WHERE id = ?", -1, &st, NULL) == SQLITE_OK)
+	{
+		sqlite3_bind_int(st, 1, id);
+		ok = sqlite3_step(st) == SQLITE_DONE;
+	}
+	if (!ok)
+		fprintf(stderr, "Deleting message %d failed: %s\n", id, msg_db ? sqlite3_errmsg(msg_db) : "no database");
+	sqlite3_finalize(st);
+	return ok;
+}
+
+// ask before a message is deleted, the question keeps its own copy of it
+static void delete_ask(int id, const char *src, const char *text)
+{
+	if (id <= 0)
+		return;
+	del_id = id;
+	snprintf(del_src, sizeof(del_src), "%s", src);
+	snprintf(del_text, sizeof(del_text), "%s", text);
+	del_back = disp_state;
+	disp_state = DISP_DELETE;
 }
 
 // keep to what the font has
@@ -721,6 +755,8 @@ static void fu_draw_list(void)
 	}
 	if (sms_was_sent)
 		fu_footer(C_BAR, C_OK, "sent");
+	else if (list_sel > 0)
+		fu_footer(C_BAR, C_DIM, "ENT read P1 del ESC back");
 	else
 		fu_footer(C_BAR, C_DIM, "ENT select  ESC back");
 }
@@ -764,6 +800,18 @@ static void fu_draw_confirm(void)
 	fu_kv(0, "To", C_VAL, conf->channels.vfo_0.extra.dst);
 	fu_draw_text_tail(sms.text, 1, 7, C_TXT, false);
 	fu_footer(C_BAR, C_WARN, "ENT confirm  ESC cancel");
+}
+
+static void fu_draw_delete(void)
+{
+	char t[sizeof(del_text)];
+
+	snprintf(t, sizeof(t), "%s", del_text);
+	ascii_only(t);
+	fu_header("DELETE?");
+	fu_kv(0, "From", C_VAL, del_src);
+	fu_draw_text_tail(t, 1, 7, C_TXT, false);
+	fu_footer(C_BAD, C_TXT, "ENT confirm  ESC cancel");
 }
 
 // one BQ25792 register access: write 'reg', then read 'len' bytes into 'rx'
@@ -1305,6 +1353,8 @@ static bool msg_key(int code)
 			list_sel--;
 		else if (code == KEY_DOWN && list_sel < list_n)
 			list_sel++;
+		else if (code == KEY_LEFT && list_sel > 0)
+			delete_ask(list[list_sel - 1].id, list[list_sel - 1].src, list[list_sel - 1].text);
 		else if (code == KEY_ENTER && list_sel == 0)
 			disp_state = DISP_WRITE;
 		else if (code == KEY_ENTER && list_open(list[list_sel - 1].id))
@@ -1363,7 +1413,25 @@ static bool msg_key(int code)
 		}
 		return true;
 	}
-	return disp_state == DISP_MSG;
+	if (disp_state == DISP_DELETE)
+	{
+		if (code == KEY_ENTER)
+		{
+			list_delete(del_id);
+			if (del_id == last_msg_id)
+				last_msg_id = 0;
+			list_load();
+			disp_state = DISP_LIST;
+		}
+		return true;
+	}
+	if (disp_state == DISP_MSG)
+	{
+		if (code == KEY_LEFT)
+			delete_ask(last_msg_id, last_msg.src, last_msg.text);
+		return true;
+	}
+	return false;
 }
 
 static time_t mono_s(void)
@@ -1712,7 +1780,9 @@ int main(void)
 
 					// dump to database
 					fprintf(stderr, "Message from %s: %s\n", msg.src, msg.message);
-					push_message(&msg);
+					last_msg_id = 0;
+					if (push_message(&msg) == 0 && msg_db)
+						last_msg_id = (int)sqlite3_last_insert_rowid(msg_db);
 
 					// prepare for display
 					snprintf(last_msg.src, sizeof(last_msg.src), "%s", msg.src);
@@ -1837,6 +1907,8 @@ int main(void)
 					}
 					else if (disp_state == DISP_CONFIRM)
 						disp_state = DISP_WRITE;
+					else if (disp_state == DISP_DELETE)
+						disp_state = del_back;
 					redraw_req = 1;
 				}
 				else if (!vfo_a_tx && msg_key(ev.code))
@@ -2005,6 +2077,8 @@ int main(void)
 				fu_draw_write();
 			else if (disp_state == DISP_CONFIRM)
 				fu_draw_confirm();
+			else if (disp_state == DISP_DELETE)
+				fu_draw_delete();
 
 			EndDrawing();
 			// the backlight comes on after the first frame, so the change from
