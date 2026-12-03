@@ -23,6 +23,7 @@
 
 #include "font6x12.h"
 #include "lcd_backlight.h"
+#include "sms_edit.h"
 #include <arpa/inet.h>
 #include <sx1255.h>
 #include <liblinht-ctrl.h>
@@ -64,7 +65,10 @@ Texture2D texture[IMG_COUNT];
 enum
 {
 	DISP_VFO,
-	DISP_MSG
+	DISP_MSG,	 // a message
+	DISP_LIST,	 // the messages, newest first
+	DISP_WRITE,	 // text entry
+	DISP_CONFIRM // send it?
 };
 
 uint8_t disp_state = DISP_VFO;
@@ -585,6 +589,183 @@ void displayMessage(const char *src, const char *dst, const char *msg)
 	fu_footer(C_BAR, C_DIM, *p ? "ESC back  (more)" : "ESC back");
 }
 
+// ---------------------------------------------------------------------
+// text messages: list, write, confirm
+//
+// linht-menu leaves this file to open the list at the start
+#define OPEN_MSG_FILE "/run/linht-menu/open-msg"
+#define LIST_MAX 50 // newest messages in the list
+#define LIST_ROWS 8
+
+typedef struct
+{
+	int id;
+	bool read, sent;
+	char src[64], dst[64];
+	char text[32]; // start of the message
+} list_item_t;
+
+static list_item_t list[LIST_MAX];
+static int list_n, list_sel, list_top; // row 0 is "New message"
+static sms_edit_t sms;
+static uint8_t msg_back = DISP_VFO; // where ESC in a message leads
+static bool sms_was_sent;
+
+static uint32_t mono_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+static void list_load(void)
+{
+	sqlite3_stmt *st = NULL;
+
+	list_n = 0;
+	if (msg_db && sqlite3_prepare_v2(msg_db,
+			"SELECT id, source, destination, message, read FROM messages ORDER BY id DESC LIMIT ?",
+			-1, &st, NULL) == SQLITE_OK)
+	{
+		sqlite3_bind_int(st, 1, LIST_MAX);
+		while (list_n < LIST_MAX && sqlite3_step(st) == SQLITE_ROW)
+		{
+			list_item_t *it = &list[list_n++];
+			const char *a = (const char *)sqlite3_column_text(st, 1);
+			const char *b = (const char *)sqlite3_column_text(st, 2);
+			const char *m = (const char *)sqlite3_column_text(st, 3);
+
+			it->id = sqlite3_column_int(st, 0);
+			snprintf(it->src, sizeof(it->src), "%s", a ? a : "");
+			snprintf(it->dst, sizeof(it->dst), "%s", b ? b : "");
+			snprintf(it->text, sizeof(it->text), "%s", m ? m : "");
+			it->read = sqlite3_column_int(st, 4) != 0;
+			it->sent = !strcmp(it->src, conf->channels.vfo_0.extra.src);
+		}
+	}
+	sqlite3_finalize(st);
+	if (list_sel > list_n)
+		list_sel = list_n;
+}
+
+// load one message into last_msg and mark it read
+static bool list_open(int id)
+{
+	sqlite3_stmt *st = NULL;
+	bool ok = false;
+
+	if (!msg_db)
+		return false;
+	if (sqlite3_prepare_v2(msg_db, "SELECT source, destination, message FROM messages WHERE id = ?",
+			-1, &st, NULL) == SQLITE_OK)
+	{
+		sqlite3_bind_int(st, 1, id);
+		if (sqlite3_step(st) == SQLITE_ROW)
+		{
+			const char *a = (const char *)sqlite3_column_text(st, 0);
+			const char *b = (const char *)sqlite3_column_text(st, 1);
+			const char *m = (const char *)sqlite3_column_text(st, 2);
+
+			snprintf(last_msg.src, sizeof(last_msg.src), "%s", a ? a : "");
+			snprintf(last_msg.dst, sizeof(last_msg.dst), "%s", b ? b : "");
+			snprintf(last_msg.text, sizeof(last_msg.text), "%s", m ? m : "");
+			ok = true;
+		}
+	}
+	sqlite3_finalize(st);
+	st = NULL;
+	if (ok && sqlite3_prepare_v2(msg_db, "UPDATE messages SET read = 1 WHERE id = ?", -1, &st, NULL) == SQLITE_OK)
+	{
+		sqlite3_bind_int(st, 1, id);
+		sqlite3_step(st);
+	}
+	sqlite3_finalize(st);
+	return ok;
+}
+
+// keep to what the font has
+static void ascii_only(char *t)
+{
+	for (; *t; t++)
+		if (*t < 32 || *t > 126)
+			*t = '?';
+}
+
+static void fu_draw_list(void)
+{
+	fu_header("MSG");
+	if (list_sel < list_top)
+		list_top = list_sel;
+	if (list_sel >= list_top + LIST_ROWS)
+		list_top = list_sel - LIST_ROWS + 1;
+	for (int r = 0; r < LIST_ROWS && list_top + r <= list_n; r++)
+	{
+		int i = list_top + r, y = 14 + 12 * r;
+		char line[64];
+
+		if (i == list_sel)
+			DrawRectangle(0, y - 1, RES_X, 12, (Color){0, 70, 170, 255});
+		if (i == 0)
+		{
+			fu_text(2, y, C_OK, sms.text[0] ? "Continue draft" : "New message");
+			continue;
+		}
+		list_item_t *it = &list[i - 1];
+		snprintf(line, sizeof(line), "%s%.9s", it->sent ? ">" : "", it->sent ? it->dst : it->src);
+		ascii_only(line);
+		fu_text(2, y, it->read ? C_DIM : C_WARN, line);
+		snprintf(line, sizeof(line), "%.15s", it->text);
+		ascii_only(line);
+		fu_text(2 + 11 * FW, y, i == list_sel || !it->read ? C_TXT : C_DIM, line);
+	}
+	if (sms_was_sent)
+		fu_footer(C_BAR, C_OK, "sent");
+	else
+		fu_footer(C_BAR, C_DIM, "ENT select  ESC back");
+}
+
+// the last rows of a text, 26 columns, hard wrapped, with a cursor
+static void fu_draw_text_tail(const char *t, int row, int rows, Color c, bool cursor)
+{
+	const int cols = 26;
+	char buf[SMS_MAX + SMS_WORD_MAX + 4], line[32];
+
+	snprintf(buf, sizeof(buf), "%s%s", t, cursor ? "_" : "");
+	int lines = ((int)strlen(buf) + cols - 1) / cols;
+	int first = lines > rows ? lines - rows : 0;
+	for (int i = first; i < lines; i++)
+	{
+		snprintf(line, sizeof(line), "%.*s", cols, buf + i * cols);
+		fu_text(2, 14 + 12 * (row + i - first), c, line);
+	}
+}
+
+static void fu_draw_write(void)
+{
+	static const char *const mode[] = {"T9", "abc", "123"};
+	char v[SMS_MAX + SMS_WORD_MAX + 1], line[40];
+
+	fu_header("WRITE");
+	snprintf(line, sizeof(line), "%d/%d", (int)strlen(sms.text), SMS_MAX);
+	fu_text(2, 14, C_OK, mode[sms.mode]);
+	fu_rtext(158, 14, C_DIM, line);
+	sms_view(&sms, v, sizeof(v));
+	fu_draw_text_tail(v, 1, 7, C_TXT, true);
+	if (!sms_word_known(&sms))
+		fu_footer(C_BAR, C_WARN, "no such word, # for abc");
+	else
+		fu_footer(C_BAR, C_DIM, "ENT send P1 del # mode ESC");
+}
+
+static void fu_draw_confirm(void)
+{
+	fu_header("SEND?");
+	fu_kv(0, "To", C_VAL, conf->channels.vfo_0.extra.dst);
+	fu_draw_text_tail(sms.text, 1, 7, C_TXT, false);
+	fu_footer(C_BAR, C_WARN, "ENT confirm  ESC cancel");
+}
+
 // one BQ25792 register access: write 'reg', then read 'len' bytes into 'rx'
 // (repeated start), or write 'val' to 'reg' when rx is NULL
 static int bq_xfer(uint8_t reg, uint8_t *rx, uint16_t len, uint8_t val)
@@ -1102,6 +1283,89 @@ void fg_check(void)
 	}
 }
 
+// keys of the message screens, true if the key was used
+static bool msg_key(int code)
+{
+	char k = 0;
+
+	if (disp_state == DISP_VFO)
+	{
+		if (code != KEY_BACKSLASH) // '#'
+			return false;
+		sms_was_sent = false;
+		list_sel = 0;
+		list_load();
+		disp_state = DISP_LIST;
+		return true;
+	}
+	if (disp_state == DISP_LIST)
+	{
+		sms_was_sent = false;
+		if (code == KEY_UP && list_sel > 0)
+			list_sel--;
+		else if (code == KEY_DOWN && list_sel < list_n)
+			list_sel++;
+		else if (code == KEY_ENTER && list_sel == 0)
+			disp_state = DISP_WRITE;
+		else if (code == KEY_ENTER && list_open(list[list_sel - 1].id))
+		{
+			msg_back = DISP_LIST;
+			disp_state = DISP_MSG;
+		}
+		return true;
+	}
+	if (disp_state == DISP_WRITE)
+	{
+		if (code >= KEY_1 && code <= KEY_9)
+			k = (char)('1' + code - KEY_1);
+		else if (code == KEY_0)
+			k = '0';
+		else if (code == KEY_KPASTERISK)
+			k = '*';
+		else if (code == KEY_BACKSLASH)
+			k = '#';
+		else if (code == KEY_LEFT)
+			k = '<';
+		else if (code == KEY_ENTER)
+		{
+			sms_commit(&sms);
+			if (sms.text[0])
+				disp_state = DISP_CONFIRM;
+		}
+		if (k)
+			sms_key(&sms, k, mono_ms());
+		return true;
+	}
+	if (disp_state == DISP_CONFIRM)
+	{
+		if (code == KEY_ENTER)
+		{
+			message_t m;
+
+			fprintf(stderr, "Sending a message (%zu characters)\n", strlen(sms.text));
+			m17_send_sms(sms.text);
+
+			// keep it among the messages, our own callsign marks it as sent
+			memset(&m, 0, sizeof(m));
+			m.timestamp = (uint32_t)time(NULL);
+			m.read = true;
+			snprintf(m.protocol, sizeof(m.protocol), "M17");
+			snprintf(m.src, sizeof(m.src), "%s", conf->channels.vfo_0.extra.src);
+			snprintf(m.dst, sizeof(m.dst), "%s", conf->channels.vfo_0.extra.dst);
+			snprintf(m.message, sizeof(m.message), "%s", sms.text);
+			if (msg_db)
+				push_message(&m);
+			sms_init(&sms);
+			sms_was_sent = true;
+			list_sel = 0;
+			list_load();
+			disp_state = DISP_LIST;
+		}
+		return true;
+	}
+	return disp_state == DISP_MSG;
+}
+
 static time_t mono_s(void)
 {
 	struct timespec ts;
@@ -1377,6 +1641,13 @@ int main(void)
 		exit(EXIT_FAILURE);
 	}
 
+	// started from the MSG cell of the menu
+	if (unlink(OPEN_MSG_FILE) == 0)
+	{
+		list_load();
+		disp_state = DISP_LIST;
+	}
+
 	// ready!
 	fprintf(stderr, "Ready! Awaiting commands...\n");
 
@@ -1393,6 +1664,9 @@ int main(void)
 			wd_last = mono_s();
 			sd_notify(0, "WATCHDOG=1");
 		}
+
+		if (disp_state == DISP_WRITE && sms_tick(&sms, mono_ms()))
+			redraw_req = 1;
 
 		// a stuck PTT must not transmit forever. The next transmission needs
 		// a new press, as a held key sends only autorepeat events.
@@ -1454,7 +1728,13 @@ int main(void)
 					usleep(100e3);
 					linht_ctrl_green_led_set(false);*/
 
-					disp_state = DISP_MSG;
+					if (disp_state == DISP_LIST)
+						list_load();
+					else if (disp_state == DISP_VFO || disp_state == DISP_MSG)
+					{
+						disp_state = DISP_MSG;
+						msg_back = DISP_VFO;
+					}
 					redraw_req = 1;
 				}
 
@@ -1502,7 +1782,9 @@ int main(void)
 				}
 				else if (ev.code == KEY_UP)
 				{
-					if (disp_state == DISP_VFO)
+					if (msg_key(ev.code))
+						redraw_req = 1;
+					else if (disp_state == DISP_VFO)
 					{
 						vfo_a_rx_f += 12500;
 						vfo_a_tx_f += 12500;
@@ -1513,7 +1795,9 @@ int main(void)
 				}
 				else if (ev.code == KEY_DOWN)
 				{
-					if (disp_state == DISP_VFO)
+					if (msg_key(ev.code))
+						redraw_req = 1;
+					else if (disp_state == DISP_VFO)
 					{
 						vfo_a_rx_f -= 12500;
 						vfo_a_tx_f -= 12500;
@@ -1524,11 +1808,13 @@ int main(void)
 				}
 				else if (ev.code == KEY_LEFT)
 				{
-					;
+					if (msg_key(ev.code))
+						redraw_req = 1;
 				}
 				else if (ev.code == KEY_RIGHT)
 				{
-					;
+					if (msg_key(ev.code))
+						redraw_req = 1;
 				}
 				else if (ev.code == KEY_ESC)
 				{
@@ -1537,13 +1823,25 @@ int main(void)
 
 					if (disp_state == DISP_MSG)
 					{
-						disp_state = DISP_VFO;
-						redraw_req = 1;
+						disp_state = msg_back;
+						if (disp_state == DISP_LIST)
+							list_load();
 					}
+					else if (disp_state == DISP_LIST)
+						disp_state = DISP_VFO;
+					else if (disp_state == DISP_WRITE)
+					{
+						// the draft is kept
+						sms_commit(&sms);
+						disp_state = DISP_LIST;
+					}
+					else if (disp_state == DISP_CONFIRM)
+						disp_state = DISP_WRITE;
+					redraw_req = 1;
 				}
-				else if (ev.code == KEY_0)
+				else if (!vfo_a_tx && msg_key(ev.code))
 				{
-					m17_send_sms("Test message!");
+					redraw_req = 1;
 				}
 				else
 				{
@@ -1701,6 +1999,12 @@ int main(void)
 				fu_draw_vfo(vfo_a_tx ? vfo_a_tx_f : vfo_a_rx_f, vfo_a_tx);
 			else if (disp_state == DISP_MSG)
 				displayMessage(last_msg.src, last_msg.dst, last_msg.text);
+			else if (disp_state == DISP_LIST)
+				fu_draw_list();
+			else if (disp_state == DISP_WRITE)
+				fu_draw_write();
+			else if (disp_state == DISP_CONFIRM)
+				fu_draw_confirm();
 
 			EndDrawing();
 			// the backlight comes on after the first frame, so the change from

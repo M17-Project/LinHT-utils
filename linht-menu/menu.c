@@ -40,6 +40,7 @@
 
 #include <raylib.h>
 #include <rlgl.h>
+#include <sqlite3.h>
 #include <systemd/sd-bus.h>
 #include <sx1255.h>
 #include <liblinht-ctrl.h>
@@ -411,8 +412,31 @@ static struct {
     double cpu_temp;
 } sysd;
 
+/* messages of gui_test: unread ones, -1 without a database */
+#define MSG_DB "/var/lib/linht/messages.db"
+#define OPEN_MSG_FILE RUN_DIR "/open-msg"
+static int msg_unread = -1;
+
+static void refresh_msg(void)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+
+    msg_unread = -1;
+    if (sqlite3_open_v2(MSG_DB, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT count(*) FROM messages WHERE read = 0", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW)
+        msg_unread = sqlite3_column_int(q, 0);
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+}
+
 static void refresh_live(void)
 {
+    static int every;
+
+    if (every++ % 10 == 0)
+        refresh_msg();
     double v;
 
     if (!bus && sd_bus_open_system(&bus) < 0)
@@ -745,6 +769,14 @@ static void cell_status(int i, char *s, size_t n, Color *c)
     case 1:
         snprintf(s, n, "n/a");
         break;
+    case 2:
+        if (msg_unread > 0) {
+            snprintf(s, n, "%d new", msg_unread > 999 ? 999 : msg_unread);
+            *c = C_WARN;
+        } else {
+            snprintf(s, n, "%s", msg_unread == 0 ? "no new" : "--");
+        }
+        break;
     case 3:
         if (!gns.ok) {
             snprintf(s, n, "--");
@@ -807,6 +839,8 @@ static void draw_main(void)
     footer("ENT select", NULL);
 }
 
+static void start_mode(int m);
+
 static void open_cell(int i)
 {
     switch (i) {
@@ -821,6 +855,14 @@ static void open_cell(int i)
         sel_power = 6;
         scr = S_POWER;
         break;
+    case 2: {
+        /* the messages are in gui_test, which opens its list for this file */
+        FILE *f = fopen(OPEN_MSG_FILE, "w");
+        if (f)
+            fclose(f);
+        start_mode(M_M17);
+        break;
+    }
     case 1:
         say("FART not installed");
         break;

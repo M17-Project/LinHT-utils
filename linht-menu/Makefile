@@ -7,7 +7,7 @@ PREFIX ?= /usr
 all: linht-menu linht-acelp-play
 
 linht-menu: menu.c keypad.c keypad.h lcd_backlight.h font6x12.h
-	$(CC) $(CFLAGS) -o $@ menu.c keypad.c -lraylib -lsystemd -lsx1255 -llinht-ctrl -lm
+	$(CC) $(CFLAGS) -o $@ menu.c keypad.c -lraylib -lsystemd -lsqlite3 -lsx1255 -llinht-ctrl -lm
 
 linht-acelp-play: acelp-play.c
 	$(CC) $(CFLAGS) -o $@ acelp-play.c -lopenacelp
