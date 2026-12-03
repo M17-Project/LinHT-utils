@@ -301,6 +301,11 @@ int main(void)
 		// RX state
 		if (radio_state == STATE_RX)
 		{
+			// snd_pcm_wait() does not start a prepared capture stream (after
+			// start-up, or after snd_pcm_recover()), so start it here
+			if (snd_pcm_state(bsb_rx) == SND_PCM_STATE_PREPARED)
+				snd_pcm_start(bsb_rx);
+
 			// wait for RX device to be ready, up to 100 ms
 			int w = snd_pcm_wait(bsb_rx, 100);
 			if (w < 0)

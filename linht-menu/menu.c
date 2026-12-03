@@ -1,0 +1,1214 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * linht-menu: the main menu of the LinHT, shown at boot.
+ *
+ * The look follows the FART field UI: the Terminus 6x12 bitmap font, its
+ * 9-colour palette, a 12 px header (callsign, clock, GNSS, battery) and a
+ * 12 px footer with the key hints. Keys: arrows move, 1..9 open a cell
+ * directly, ENT opens, ESC goes back.
+ *
+ * RADIO picks the operating mode:
+ *   M17         hands over to gui_test (linht-gui-test.service), as before.
+ *               Holding ESC for 5 s in gui_test comes back here.
+ *   FM, SSB,    run here, receive only: the TX path of the SX1255 and the
+ *   TETRA       PA stay off. These flowgraphs open hw:SX1255 themselves,
+ *               so linht-zmq-proxy is stopped while they run.
+ *
+ * POWER and SYSTEM are pages of the menu, refreshed once a second.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <math.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysinfo.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <raylib.h>
+#include <rlgl.h>
+#include <systemd/sd-bus.h>
+#include <sx1255.h>
+#include <liblinht-ctrl.h>
+
+#include "font6x12.h"
+#include "keypad.h"
+#include "lcd_backlight.h"
+
+#define W 160
+#define H 128
+#define FW FU_FONT_W
+#define FH FU_FONT_H
+
+#define SETTINGS_FILE "/usr/share/linht/settings.yaml"
+#define STATE_FILE "/var/lib/linht/menu-state"
+#define GRC_DIR "/usr/share/linht/grc/"
+#define RUN_DIR "/run/linht-menu"
+#define TETRA_SCRIPT "/usr/libexec/linht-menu/tetra-rx.sh"
+#define LPM_MODE "/sys/devices/platform/imx93-lpm/mode"
+#define CPU_TEMP "/sys/class/thermal/thermal_zone0/temp"
+
+#define SPI_DEV "/dev/spidev0.0"
+#define GPIO_CHIP "/dev/gpiochip0"
+#define SX_RST_PIN 22
+
+#define F_MIN 400000000L
+#define F_MAX 510000000L
+
+/* FART field UI palette (UX.md) */
+static const Color C_BG = { 0, 0, 0, 255 };
+static const Color C_BAR = { 0, 30, 90, 255 };
+static const Color C_SEL = { 0, 70, 170, 255 };
+static const Color C_TXT = { 255, 255, 255, 255 };
+static const Color C_DIM = { 180, 180, 180, 255 };
+static const Color C_VAL = { 80, 230, 255, 255 };
+static const Color C_OK = { 60, 255, 60, 255 };
+static const Color C_WARN = { 255, 200, 0, 255 };
+static const Color C_BAD = { 255, 60, 50, 255 };
+
+/* ---- drawing --------------------------------------------------------- */
+
+static Font font;
+
+static Font make_bitmap_font(void)
+{
+    Font f;
+    Image atlas = GenImageColor(FW * FU_FONT_COUNT, FH, BLANK);
+
+    memset(&f, 0, sizeof(f));
+    f.baseSize = FH;
+    f.glyphCount = FU_FONT_COUNT;
+    f.glyphs = MemAlloc(FU_FONT_COUNT * sizeof(GlyphInfo));
+    f.recs = MemAlloc(FU_FONT_COUNT * sizeof(Rectangle));
+    for (int i = 0; i < FU_FONT_COUNT; i++) {
+        for (int y = 0; y < FH; y++)
+            for (int x = 0; x < FW; x++)
+                if (fu_font6x12[i][y] & (0x80 >> x))
+                    ImageDrawPixel(&atlas, i * FW + x, y, WHITE);
+        f.recs[i] = (Rectangle){ (float)(i * FW), 0, FW, FH };
+        f.glyphs[i].value = FU_FONT_FIRST + i;
+        f.glyphs[i].advanceX = FW;
+        f.glyphs[i].image = ImageFromImage(atlas, f.recs[i]);
+    }
+    f.texture = LoadTextureFromImage(atlas);
+    UnloadImage(atlas);
+    SetTextureFilter(f.texture, TEXTURE_FILTER_POINT);
+    return f;
+}
+
+static void text_s(int x, int y, int scale, Color c, const char *s)
+{
+    DrawTextEx(font, s, (Vector2){ (float)x, (float)y }, (float)(FH * scale), 0, c);
+}
+
+static void text(int x, int y, Color c, const char *s)
+{
+    text_s(x, y, 1, c, s);
+}
+
+static void rtext(int xr, int y, Color c, const char *s)
+{
+    text(xr - FW * (int)strlen(s), y, c, s);
+}
+
+static void ctext(int y, Color c, const char *s)
+{
+    text((W - FW * (int)strlen(s)) / 2, y, c, s);
+}
+
+static void rect(int x, int y, int w, int h, Color c)
+{
+    DrawRectangle(x, y, w, h, c);
+}
+
+/* the satellite of the header, drawn diagonally, 10 x 10 */
+static const char *sat_icon[10] = {
+    "##......#.",
+    "###....#..",
+    ".###..#...",
+    "..##.##...",
+    "....###...",
+    "...###....",
+    "...##.##..",
+    "......###.",
+    ".......###",
+    "........##",
+};
+
+/* ---- small helpers --------------------------------------------------- */
+
+static double now_s(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static bool read_line(const char *path, char *buf, size_t n)
+{
+    FILE *f = fopen(path, "r");
+
+    if (!f)
+        return false;
+    bool ok = fgets(buf, (int)n, f) != NULL;
+    fclose(f);
+    if (ok)
+        buf[strcspn(buf, "\n")] = '\0';
+    return ok;
+}
+
+static char *read_file(const char *path)
+{
+    FILE *f = fopen(path, "r");
+
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = malloc(n + 1);
+    if (b) {
+        n = (long)fread(b, 1, n, f);
+        b[n] = '\0';
+    }
+    fclose(f);
+    return b;
+}
+
+/* the value of the first line "<spaces>key: value" in a YAML text, the
+ * comment and the quotes removed. First match only: vfo_0 comes before
+ * vfo_1 in settings.yaml. */
+static bool yaml_first(const char *txt, const char *key, char *out, size_t n)
+{
+    size_t kl = strlen(key);
+    const char *p = txt;
+
+    while (p && *p) {
+        const char *l = p;
+        while (*l == ' ')
+            l++;
+        if (!strncmp(l, key, kl) && l[kl] == ':') {
+            const char *v = l + kl + 1;
+            while (*v == ' ')
+                v++;
+            size_t i = 0;
+            while (v[i] && v[i] != '\n' && v[i] != '#' && i + 1 < n) {
+                out[i] = v[i];
+                i++;
+            }
+            while (i && out[i - 1] == ' ')
+                i--;
+            out[i] = '\0';
+            if (out[0] == '"' || out[0] == '\'') {
+                memmove(out, out + 1, strlen(out));
+                size_t m = strlen(out);
+                if (m && (out[m - 1] == '"' || out[m - 1] == '\''))
+                    out[m - 1] = '\0';
+            }
+            return true;
+        }
+        p = strchr(p, '\n');
+        if (p)
+            p++;
+    }
+    return false;
+}
+
+/* IMAGE_VERSION of /etc/os-release (KEY=value), read once */
+static const char *image_version(void)
+{
+    static char v[32];
+
+    if (!v[0]) {
+        char *t = read_file("/etc/os-release");
+        char *p = t ? strstr(t, "IMAGE_VERSION=") : NULL;
+        snprintf(v, sizeof(v), "--");
+        if (p) {
+            p += 14;
+            if (*p == '"')
+                p++;
+            snprintf(v, sizeof(v), "%.*s", (int)strcspn(p, "\"\n"), p);
+        }
+        free(t);
+    }
+    return v;
+}
+
+static double yaml_num(const char *txt, const char *key, double def)
+{
+    char v[64];
+
+    if (!txt || !yaml_first(txt, key, v, sizeof(v)))
+        return def;
+    char *e;
+    double d = strtod(v, &e);
+    return e == v ? def : d;
+}
+
+/* ---- settings and state ---------------------------------------------- */
+
+static struct {
+    char call[32];
+    double freq_corr, i_dc, q_dc, iq_bal, iq_theta;
+    double atten0, atten1, lna, pga;
+    long m17_freq;
+    int disp_timeout;
+} cfg;
+
+static void load_settings(void)
+{
+    char *t = read_file(SETTINGS_FILE);
+
+    snprintf(cfg.call, sizeof(cfg.call), "LinHT");
+    if (t) {
+        char v[32];
+        if (yaml_first(t, "src", v, sizeof(v)) && v[0])
+            snprintf(cfg.call, sizeof(cfg.call), "%s", v);
+    }
+    cfg.freq_corr = yaml_num(t, "freq_corr", 0);
+    cfg.i_dc = yaml_num(t, "i_dc", 0);
+    cfg.q_dc = yaml_num(t, "q_dc", 0);
+    cfg.iq_bal = yaml_num(t, "iq_bal", 0);
+    cfg.iq_theta = yaml_num(t, "iq_theta", 0);
+    cfg.atten0 = yaml_num(t, "atten_0", 0);
+    cfg.atten1 = yaml_num(t, "atten_1", 0);
+    cfg.lna = yaml_num(t, "lna_gain", 20);
+    cfg.pga = yaml_num(t, "pga_gain", 24);
+    cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
+    cfg.disp_timeout = (int)yaml_num(t, "timeout", 15);
+    free(t);
+}
+
+enum mode { M_M17, M_FM, M_USB, M_LSB, M_TETRA, M_COUNT };
+
+static const struct {
+    const char *name, *hint;
+    long step;
+} modes[M_COUNT] = {
+    [M_M17] = { "M17", "voice, gui_test", 12500 },
+    [M_FM] = { "FM", "receive", 12500 },
+    [M_USB] = { "SSB USB", "receive", 500 },
+    [M_LSB] = { "SSB LSB", "receive", 500 },
+    [M_TETRA] = { "TETRA", "receive, TMO", 25000 },
+};
+
+static struct {
+    int mode;
+    long freq[M_COUNT];
+} st = { M_M17, { 433475000, 433500000, 432200000, 432200000, 433625000 } };
+
+static void load_state(void)
+{
+    char *t = read_file(STATE_FILE);
+
+    if (!t)
+        return;
+    st.mode = (int)yaml_num(t, "mode", st.mode);
+    if (st.mode < 0 || st.mode >= M_COUNT)
+        st.mode = M_M17;
+    static const char *k[M_COUNT] = { "f_m17", "f_fm", "f_usb", "f_lsb", "f_tetra" };
+    for (int i = 0; i < M_COUNT; i++) {
+        long f = (long)yaml_num(t, k[i], st.freq[i]);
+        if (f >= F_MIN && f <= F_MAX)
+            st.freq[i] = f;
+    }
+    free(t);
+}
+
+static void save_state(void)
+{
+    FILE *f = fopen(STATE_FILE ".tmp", "w");
+
+    if (!f)
+        return;
+    fprintf(f, "mode: %d\nf_m17: %ld\nf_fm: %ld\nf_usb: %ld\nf_lsb: %ld\nf_tetra: %ld\n",
+            st.mode, st.freq[M_M17], st.freq[M_FM], st.freq[M_USB],
+            st.freq[M_LSB], st.freq[M_TETRA]);
+    fclose(f);
+    rename(STATE_FILE ".tmp", STATE_FILE);
+}
+
+/* ---- live data: D-Bus and sysfs, refreshed once a second ------------- */
+
+static sd_bus *bus;
+
+/* one property of any basic type, as a number or a string */
+static bool prop(const char *svc, const char *path, const char *iface,
+                 const char *name, double *num, char *str, size_t n)
+{
+    sd_bus_error e = SD_BUS_ERROR_NULL;
+    sd_bus_message *m = NULL;
+    const char *sig;
+    char t;
+    bool ok = false;
+
+    if (!bus)
+        return false;
+    if (sd_bus_call_method(bus, svc, path, "org.freedesktop.DBus.Properties",
+                           "Get", &e, &m, "ss", iface, name) < 0)
+        goto out;
+    if (sd_bus_message_peek_type(m, &t, &sig) < 0 || t != 'v')
+        goto out;
+    if (sd_bus_message_enter_container(m, 'v', sig) < 0)
+        goto out;
+    switch (sig[0]) {
+    case 'd': { double v; ok = sd_bus_message_read_basic(m, 'd', &v) >= 0; if (num) *num = v; break; }
+    case 'x': { int64_t v; ok = sd_bus_message_read_basic(m, 'x', &v) >= 0; if (num) *num = (double)v; break; }
+    case 't': { uint64_t v; ok = sd_bus_message_read_basic(m, 't', &v) >= 0; if (num) *num = (double)v; break; }
+    case 'i': { int32_t v; ok = sd_bus_message_read_basic(m, 'i', &v) >= 0; if (num) *num = v; break; }
+    case 'u': { uint32_t v; ok = sd_bus_message_read_basic(m, 'u', &v) >= 0; if (num) *num = v; break; }
+    case 'n': { int16_t v; ok = sd_bus_message_read_basic(m, 'n', &v) >= 0; if (num) *num = v; break; }
+    case 'q': { uint16_t v; ok = sd_bus_message_read_basic(m, 'q', &v) >= 0; if (num) *num = v; break; }
+    case 'y': { uint8_t v; ok = sd_bus_message_read_basic(m, 'y', &v) >= 0; if (num) *num = v; break; }
+    case 'b': { int v; ok = sd_bus_message_read_basic(m, 'b', &v) >= 0; if (num) *num = v; break; }
+    case 's': {
+        const char *v;
+        ok = sd_bus_message_read_basic(m, 's', &v) >= 0;
+        if (ok && str)
+            snprintf(str, n, "%s", v);
+        break;
+    }
+    default:
+        break;
+    }
+out:
+    sd_bus_error_free(&e);
+    sd_bus_message_unref(m);
+    return ok;
+}
+
+#define CHG "org.m17project.linht.Charger1", "/org/m17project/linht/Charger1", "org.m17project.linht.Charger1"
+#define GNS "org.m17project.linht.Gnss1", "/org/m17project/linht/Gnss1", "org.m17project.linht.Gnss1"
+
+static struct {
+    bool ok, usb;
+    double soc, bv, bi, bp, uv, ui, up, runtime, ttf;
+    char state[24];
+} chg;
+
+static struct {
+    bool ok;
+    double used, inview;
+    char fix[16], ant[16], power[16];
+} gns;
+
+static struct {
+    char lpm[64];
+    double cpu_temp;
+} sysd;
+
+static void refresh_live(void)
+{
+    double v;
+
+    if (!bus && sd_bus_open_system(&bus) < 0)
+        bus = NULL;
+
+    chg.ok = prop(CHG, "StateOfChargePercent", &chg.soc, NULL, 0);
+    if (chg.ok) {
+        prop(CHG, "BatteryVoltage", &chg.bv, NULL, 0);
+        prop(CHG, "BatteryCurrent", &chg.bi, NULL, 0);
+        prop(CHG, "BatteryPower", &chg.bp, NULL, 0);
+        prop(CHG, "UsbVoltage", &chg.uv, NULL, 0);
+        prop(CHG, "UsbCurrent", &chg.ui, NULL, 0);
+        prop(CHG, "UsbPower", &chg.up, NULL, 0);
+        prop(CHG, "RunTimeRemainingSec", &chg.runtime, NULL, 0);
+        prop(CHG, "TimeToFullSec", &chg.ttf, NULL, 0);
+        if (prop(CHG, "UsbPresent", &v, NULL, 0))
+            chg.usb = v != 0;
+        if (!prop(CHG, "State", NULL, chg.state, sizeof(chg.state)))
+            snprintf(chg.state, sizeof(chg.state), "?");
+    }
+
+    gns.ok = prop(GNS, "Fix", NULL, gns.fix, sizeof(gns.fix));
+    if (gns.ok) {
+        prop(GNS, "SatellitesUsed", &gns.used, NULL, 0);
+        prop(GNS, "SatellitesInView", &gns.inview, NULL, 0);
+        prop(GNS, "AntennaStatus", NULL, gns.ant, sizeof(gns.ant));
+        prop(GNS, "PowerState", NULL, gns.power, sizeof(gns.power));
+    }
+
+    if (!read_line(LPM_MODE, sysd.lpm, sizeof(sysd.lpm)))
+        sysd.lpm[0] = '\0';
+    char t[32];
+    sysd.cpu_temp = read_line(CPU_TEMP, t, sizeof(t)) ? atof(t) / 1000.0 : NAN;
+}
+
+static bool gnss_fix(void)
+{
+    return gns.ok && strcmp(gns.fix, "none") && gns.fix[0];
+}
+
+/* "OD", "ND", "LD" or "LD/625" from the imx93-lpm mode text */
+static const char *lpm_short(void)
+{
+    if (strstr(sysd.lpm, "OD mode"))
+        return "OD";
+    if (strstr(sysd.lpm, "ND mode"))
+        return "ND";
+    if (strstr(sysd.lpm, "LD mode"))
+        return strstr(sysd.lpm, "625") ? "LD/625" : "LD";
+    return "--";
+}
+
+static void lpm_next(void)
+{
+    static const char *order[] = { "OD", "ND", "LD", "LD/625" };
+    const char *cur = lpm_short();
+    int i = 0;
+
+    for (int k = 0; k < 4; k++)
+        if (!strcmp(cur, order[k]))
+            i = k;
+    FILE *f = fopen(LPM_MODE, "w");
+    if (f) {
+        fprintf(f, "%d\n", (i + 1) % 4);
+        fclose(f);
+    }
+}
+
+static Color batt_col(double soc)
+{
+    return soc < 15 ? C_BAD : soc < 35 ? C_WARN : C_OK;
+}
+
+/* ---- keypad: keypad.c (linux/input.h clashes with raylib.h) ---- */
+
+/* ---- the receiver: SX1255 and the flowgraph -------------------------- */
+
+static bool rf_open;
+static pid_t rx_pid;
+static int rx_status = -1;  /* exit status once it ended, -1 while running */
+
+static void sx_tune(long f)
+{
+    uint32_t hz = (uint32_t)llround(f * (1.0 + cfg.freq_corr * 1e-6));
+
+    sx1255_set_rx_freq(hz);
+    sx1255_set_tx_freq(hz);
+}
+
+static int rf_rx_open(long f)
+{
+    system("systemctl stop linht-zmq-proxy.service");
+    if (sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0)
+        return -1;
+    sx1255_reset();
+    sx1255_set_rate(SX1255_RATE_500K);
+    sx_tune(f);
+    sx1255_set_lna_gain((uint8_t)cfg.lna);
+    sx1255_set_pga_gain((uint8_t)cfg.pga);
+    /* receive only: TX chain, PA driver and the board PA stay off */
+    sx1255_enable_tx_pa(false);
+    sx1255_enable_tx(false);
+    sx1255_enable_rx(true);
+    linht_ctrl_pa_enable_set(false);
+    linht_ctrl_tx_rx_switch_set(false);
+    if (linht_ctrl_atten_init() == 0) {
+        linht_ctrl_atten_set(1, cfg.atten0);
+        linht_ctrl_atten_set(2, cfg.atten1);
+    }
+    rf_open = true;
+    return 0;
+}
+
+static void rf_close(void)
+{
+    if (!rf_open)
+        return;
+    sx1255_enable_rx(false);
+    sx1255_cleanup();
+    linht_ctrl_atten_cleanup();
+    linht_ctrl_pa_enable_set(false);
+    linht_ctrl_tx_rx_switch_set(false);
+    rf_open = false;
+    system("systemctl start linht-zmq-proxy.service");
+}
+
+static void rx_spawn(int mode)
+{
+    char dc[48], bal[24], ang[24], sb[4];
+    const char *argv[16];
+    int a = 0;
+
+    snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
+    snprintf(bal, sizeof(bal), "%.5f", cfg.iq_bal);
+    snprintf(ang, sizeof(ang), "%.5f", cfg.iq_theta);
+    snprintf(sb, sizeof(sb), "%d", mode == M_USB ? 1 : 0);
+
+    switch (mode) {
+    case M_FM:
+        argv[a++] = "python3";
+        argv[a++] = GRC_DIR "som_fm_ctcss.py";
+        argv[a++] = "-d";
+        argv[a++] = dc;
+        break;
+    case M_USB:
+    case M_LSB:
+        argv[a++] = "python3";
+        argv[a++] = GRC_DIR "som_ssb.py";
+        argv[a++] = "-d";
+        argv[a++] = dc;
+        argv[a++] = "-b";
+        argv[a++] = bal;
+        argv[a++] = "-t";
+        argv[a++] = ang;
+        argv[a++] = "-s";
+        argv[a++] = sb;
+        break;
+    case M_TETRA:
+        argv[a++] = "/bin/sh";
+        argv[a++] = TETRA_SCRIPT;
+        break;
+    default:
+        return;
+    }
+    argv[a] = NULL;
+
+    mkdir(RUN_DIR, 0755);
+    rx_status = -1;
+    rx_pid = fork();
+    if (rx_pid < 0) {
+        rx_pid = 0;
+        rx_status = 255;
+        return;
+    }
+    if (rx_pid == 0) {
+        setpgid(0, 0);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        int fd = open(RUN_DIR "/rx.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+        }
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    setpgid(rx_pid, rx_pid);
+}
+
+static void rx_poll(void)
+{
+    int s;
+
+    if (rx_pid > 0 && waitpid(rx_pid, &s, WNOHANG) == rx_pid) {
+        rx_status = WIFEXITED(s) ? WEXITSTATUS(s) : 128 + WTERMSIG(s);
+        kill(-rx_pid, SIGTERM);  /* the rest of the TETRA chain */
+        rx_pid = 0;
+    }
+}
+
+static void rx_stop(void)
+{
+    if (rx_pid > 0) {
+        kill(-rx_pid, SIGTERM);
+        for (int i = 0; i < 30; i++) {
+            if (waitpid(rx_pid, NULL, WNOHANG) == rx_pid) {
+                rx_pid = 0;
+                break;
+            }
+            usleep(100 * 1000);
+        }
+        if (rx_pid > 0) {
+            kill(-rx_pid, SIGKILL);
+            waitpid(rx_pid, NULL, 0);
+            rx_pid = 0;
+        }
+    }
+    rf_close();
+}
+
+/* the last n lines of a text file, each cut to max chars */
+static int tail_lines(const char *path, char out[][27], int n)
+{
+    char *t = read_file(path);
+    int cnt = 0;
+
+    if (!t)
+        return 0;
+    char *lines[64];
+    int total = 0;
+    for (char *s = strtok(t, "\n"); s; s = strtok(NULL, "\n")) {
+        if (total == 64) {
+            memmove(lines, lines + 1, sizeof(lines[0]) * 63);
+            total = 63;
+        }
+        lines[total++] = s;
+    }
+    for (int i = total > n ? total - n : 0; i < total; i++)
+        snprintf(out[cnt++], 27, "%s", lines[i]);
+    free(t);
+    return cnt;
+}
+
+/* ---- screens --------------------------------------------------------- */
+
+enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM };
+
+static enum screen scr = S_MAIN;
+static int sel_main;     /* 0..8 */
+static int sel_mode;     /* 0..M_COUNT-1 */
+static int sel_power;    /* row */
+static char toast[32];
+static double toast_until;
+static char entry[16];   /* frequency being typed on the RX screen */
+static int step_idx = 3;
+static const long steps[] = { 100, 500, 1000, 12500, 25000, 100000, 1000000 };
+static volatile sig_atomic_t quit;
+static volatile sig_atomic_t shot;
+
+static void say(const char *s)
+{
+    snprintf(toast, sizeof(toast), "%s", s);
+    toast_until = now_s() + 2.0;
+}
+
+static void header(const char *title)
+{
+    char clk[8], b[8];
+    time_t t = time(NULL);
+    struct tm tm;
+
+    localtime_r(&t, &tm);
+    strftime(clk, sizeof(clk), "%H:%M", &tm);
+    rect(0, 0, W, 12, C_BAR);
+    text(2, 0, C_TXT, title);
+    ctext(0, C_TXT, clk);
+
+    int bx = 158;
+    if (chg.ok) {
+        snprintf(b, sizeof(b), "%.0f%%", chg.soc);
+        rtext(bx, 0, batt_col(chg.soc), b);
+        bx -= FW * (int)strlen(b);
+    } else {
+        rtext(bx, 0, C_DIM, "--");
+        bx -= 2 * FW;
+    }
+    Color sc = !gns.ok || !strcmp(gns.power, "off") ? C_DIM : gnss_fix() ? C_OK : C_WARN;
+    int sx = bx - 3 - 10;
+    for (int r = 0; r < 10; r++)
+        for (int c = 0; c < 10; c++)
+            if (sat_icon[r][c] == '#')
+                DrawPixel(sx + c, 1 + r, sc);
+}
+
+static void footer(const char *hint, const char *right)
+{
+    rect(0, 116, W, 12, C_BAR);
+    if (toast[0] && now_s() < toast_until)
+        text(2, 116, C_WARN, toast);
+    else
+        text(2, 116, C_DIM, hint);
+    if (right)
+        rtext(158, 116, C_DIM, right);
+}
+
+static void kv(int row, bool selected, const char *label, Color vc, const char *fmt, ...)
+{
+    char v[40];
+    va_list ap;
+    int y = 14 + 12 * row;
+
+    va_start(ap, fmt);
+    vsnprintf(v, sizeof(v), fmt, ap);
+    va_end(ap);
+    if (selected)
+        rect(0, y - 1, W, 12, C_SEL);
+    text(2, y, selected ? C_TXT : C_DIM, label);
+    rtext(158, y, selected ? C_TXT : vc, v);
+}
+
+/* main menu: 3 x 3 cells */
+static void cell_status(int i, char *s, size_t n, Color *c)
+{
+    *c = C_DIM;
+    snprintf(s, n, "later");
+    switch (i) {
+    case 0:
+        snprintf(s, n, "%s", modes[st.mode].name);
+        *c = C_VAL;
+        break;
+    case 1:
+        snprintf(s, n, "n/a");
+        break;
+    case 3:
+        if (!gns.ok) {
+            snprintf(s, n, "--");
+        } else if (gnss_fix()) {
+            snprintf(s, n, "%.0f sats", gns.used);
+            *c = C_OK;
+        } else if (!strcmp(gns.ant, "OPEN")) {
+            snprintf(s, n, "no ant");
+            *c = C_WARN;
+        } else {
+            snprintf(s, n, "no fix");
+            *c = C_WARN;
+        }
+        break;
+    case 7:
+        snprintf(s, n, "%.8s", image_version());
+        *c = C_VAL;
+        break;
+    case 8:
+        if (chg.ok) {
+            snprintf(s, n, "%.0f%%", chg.soc);
+            *c = batt_col(chg.soc);
+        } else {
+            snprintf(s, n, "--");
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static const char *cell_name[9] = { "RADIO", "FART", "MSG", "GNSS", "SPECTR",
+                                    "APRS", "SETUP", "SYSTEM", "POWER" };
+
+static void draw_main(void)
+{
+    static const int xs[4] = { 0, 53, 106, 160 };
+    static const int ys[4] = { 12, 46, 80, 116 };
+
+    header(cfg.call);
+    for (int i = 0; i < 9; i++) {
+        int r = i / 3, c = i % 3;
+        int x0 = xs[c], x1 = xs[c + 1], y0 = ys[r], y1 = ys[r + 1];
+        char s[16], d[4];
+        Color sc;
+
+        if (i == sel_main)
+            rect(x0, y0, x1 - x0, y1 - y0, C_SEL);
+        int tx = x0 + 3, ty = y0 + (y1 - y0 - 24) / 2;
+        snprintf(d, sizeof(d), "%d", i + 1);
+        text(tx, ty, C_WARN, d);
+        text(tx + 2 * FW, ty, C_TXT, cell_name[i]);
+        cell_status(i, s, sizeof(s), &sc);
+        text(tx, ty + 12, sc, s);
+    }
+    for (int k = 1; k < 3; k++) {
+        rect(xs[k], 12, 1, 104, C_BAR);
+        rect(0, ys[k], W, 1, C_BAR);
+    }
+    footer("ENT select", NULL);
+}
+
+static void open_cell(int i)
+{
+    switch (i) {
+    case 0:
+        sel_mode = st.mode;
+        scr = S_MODES;
+        break;
+    case 7:
+        scr = S_SYSTEM;
+        break;
+    case 8:
+        sel_power = 6;
+        scr = S_POWER;
+        break;
+    case 1:
+        say("FART not installed");
+        break;
+    default:
+        say("not yet");
+        break;
+    }
+}
+
+static void keys_main(enum key k)
+{
+    int r = sel_main / 3, c = sel_main % 3;
+
+    switch (k) {
+    case K_UP: r = (r + 2) % 3; break;
+    case K_DOWN: r = (r + 1) % 3; break;
+    case K_LEFT: c = (c + 2) % 3; break;
+    case K_RIGHT: c = (c + 1) % 3; break;
+    case K_ENT: open_cell(sel_main); return;
+    default:
+        if (k >= K_1 && k <= K_9) {
+            sel_main = k - K_1;
+            open_cell(sel_main);
+        }
+        return;
+    }
+    sel_main = r * 3 + c;
+}
+
+/* RADIO: the list of modes */
+static void draw_modes(void)
+{
+    header("RADIO");
+    for (int i = 0; i < M_COUNT; i++) {
+        char f[24];
+        /* gui_test tunes M17 from settings.yaml, not from the menu state */
+        long hz = i == M_M17 ? cfg.m17_freq : st.freq[i];
+        snprintf(f, sizeof(f), "%ld.%06ld", hz / 1000000, hz % 1000000);
+        kv(i, i == sel_mode, modes[i].name, i == st.mode ? C_OK : C_VAL, "%s", f);
+    }
+    char h[27];
+    snprintf(h, sizeof(h), "%s", modes[sel_mode].hint);
+    text(2, 14 + 12 * 6, C_DIM, h);
+    footer("ENT start  ESC back", NULL);
+}
+
+static void start_mode(int m)
+{
+    st.mode = m;
+    save_state();
+    if (m == M_M17) {
+        /* gui_test conflicts with this unit, so systemd stops the menu */
+        say("starting gui_test");
+        system("systemctl --no-block start linht-gui-test.service");
+        return;
+    }
+    entry[0] = '\0';
+    step_idx = modes[m].step == 500 ? 1 : modes[m].step == 25000 ? 4 : 3;
+    if (rf_rx_open(st.freq[m]) != 0) {
+        rf_close();
+        say("SX1255 init failed");
+        return;
+    }
+    rx_spawn(m);
+    scr = S_RX;
+}
+
+static void keys_modes(enum key k)
+{
+    switch (k) {
+    case K_UP: sel_mode = (sel_mode + M_COUNT - 1) % M_COUNT; break;
+    case K_DOWN: sel_mode = (sel_mode + 1) % M_COUNT; break;
+    case K_ENT: start_mode(sel_mode); break;
+    case K_ESC: scr = S_MAIN; break;
+    default:
+        if (k >= K_1 && k < K_1 + M_COUNT) {
+            sel_mode = k - K_1;
+            start_mode(sel_mode);
+        }
+        break;
+    }
+}
+
+/* the receiver screen of FM, SSB and TETRA */
+static void draw_rx(void)
+{
+    char f[24];
+    long hz = st.freq[st.mode];
+
+    header(modes[st.mode].name);
+    if (entry[0]) {
+        snprintf(f, sizeof(f), "%s_", entry);
+        text_s(2, 14, 2, C_WARN, f);
+    } else {
+        snprintf(f, sizeof(f), "%3ld.%06ld", hz / 1000000, hz % 1000000);
+        text_s(2, 14, 2, C_VAL, f);
+    }
+    text(136, 26, C_DIM, "MHz");
+
+    char s[24];
+    long sp = steps[step_idx];
+    if (sp >= 1000000)
+        snprintf(s, sizeof(s), "%ld MHz", sp / 1000000);
+    else if (sp % 1000)
+        snprintf(s, sizeof(s), "%.1f kHz", sp / 1000.0);
+    else
+        snprintf(s, sizeof(s), "%ld kHz", sp / 1000);
+    kv(3, false, "Step", C_VAL, "%s", s);
+    if (rx_pid > 0)
+        kv(4, false, "State", C_OK, "receiving");
+    else
+        kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
+    if (st.mode == M_TETRA) {
+        /* the last lines of tetra_rx instead of the TX row */
+        char l[3][27];
+        int n = tail_lines(RUN_DIR "/tetra/events.log", l, 3);
+        for (int i = 0; i < n; i++)
+            text(2, 14 + 12 * (5 + i), C_DIM, l[i]);
+    } else {
+        kv(5, false, "TX", C_DIM, "off");
+    }
+    footer(entry[0] ? "* .  ENT save  ESC cancel" : "0-9 freq  </> step", NULL);
+}
+
+static void set_freq(long hz)
+{
+    if (hz < F_MIN || hz > F_MAX) {
+        say("400-510 MHz only");
+        return;
+    }
+    st.freq[st.mode] = hz;
+    sx_tune(hz);
+    save_state();
+}
+
+static void keys_rx(enum key k)
+{
+    size_t n = strlen(entry);
+
+    if (n) {
+        if (k >= K_0 && k <= K_9 && n < 10) {
+            entry[n] = (char)('0' + (k - K_0));
+            entry[n + 1] = '\0';
+        } else if (k == K_STAR && !strchr(entry, '.') && n < 10) {
+            entry[n] = '.';
+            entry[n + 1] = '\0';
+        } else if (k == K_ESC) {
+            entry[0] = '\0';
+        } else if (k == K_LEFT) {
+            entry[n - 1] = '\0';
+        } else if (k == K_ENT) {
+            double mhz = atof(entry);
+            if (!strchr(entry, '.') && mhz >= 1000)  /* typed in kHz */
+                mhz /= 1000.0;
+            set_freq(llround(mhz * 1e6));
+            entry[0] = '\0';
+        }
+        return;
+    }
+    switch (k) {
+    case K_UP: set_freq(st.freq[st.mode] + steps[step_idx]); break;
+    case K_DOWN: set_freq(st.freq[st.mode] - steps[step_idx]); break;
+    case K_LEFT: if (step_idx > 0) step_idx--; break;
+    case K_RIGHT: if (step_idx < (int)(sizeof(steps) / sizeof(steps[0])) - 1) step_idx++; break;
+    case K_ENT:
+        if (rx_pid <= 0)
+            rx_spawn(st.mode);
+        break;
+    case K_ESC:
+        rx_stop();
+        scr = S_MODES;
+        break;
+    default:
+        if (k >= K_0 && k <= K_9) {
+            entry[0] = (char)('0' + (k - K_0));
+            entry[1] = '\0';
+        }
+        break;
+    }
+}
+
+/* POWER: live values of linht-chargerd, the run mode, the CPU */
+static void draw_power(void)
+{
+    header("POWER");
+    if (!chg.ok) {
+        kv(0, false, "Charger", C_BAD, "no chargerd");
+    } else {
+        kv(0, false, "Battery", C_VAL, "%.2f V %4.0f%%", chg.bv, chg.soc);
+        kv(1, false, "Bat current", C_VAL, "%+.2f A", chg.bi);
+        if (chg.usb)
+            kv(2, false, "USB in", C_VAL, "%.2f V %.2f A", chg.uv, chg.ui);
+        else
+            kv(2, false, "USB in", C_DIM, "--");
+        kv(3, false, "Power", C_VAL, "%.2f W", chg.usb ? chg.up : fabs(chg.bp));
+        Color sc = !strcmp(chg.state, "fault") ? C_BAD : chg.usb ? C_OK : C_VAL;
+        kv(4, false, "Charger", sc, "%s", chg.state);
+        if (!chg.usb && chg.runtime > 0)
+            kv(5, false, "Runtime", C_VAL, "%ld h %02ld m", (long)chg.runtime / 3600,
+               ((long)chg.runtime % 3600) / 60);
+        else if (chg.usb && chg.ttf > 0)
+            kv(5, false, "To full", C_VAL, "%ld h %02ld m", (long)chg.ttf / 3600,
+               ((long)chg.ttf % 3600) / 60);
+        else
+            kv(5, false, "Runtime", C_DIM, "--");
+    }
+    kv(6, sel_power == 6, "Run mode", C_VAL, "%s", lpm_short());
+    if (isnan(sysd.cpu_temp))
+        kv(7, false, "CPU temp", C_DIM, "--");
+    else
+        kv(7, false, "CPU temp", sysd.cpu_temp > 85 ? C_BAD : C_VAL, "%.0f C", sysd.cpu_temp);
+    footer("ENT change  ESC back", NULL);
+}
+
+static void keys_power(enum key k)
+{
+    if (k == K_ENT) {
+        lpm_next();
+        refresh_live();
+    } else if (k == K_ESC) {
+        scr = S_MAIN;
+    }
+}
+
+/* SYSTEM: version, uptime, memory, storage, USB network */
+static void draw_system(void)
+{
+    char ip[20] = "--";
+    struct sysinfo si;
+    struct statvfs fs;
+    struct utsname u;
+
+    header("SYSTEM");
+    kv(0, false, "Version", C_VAL, "%s", image_version());
+    if (uname(&u) == 0)
+        kv(1, false, "Kernel", C_VAL, "%.14s", u.release);
+    if (sysinfo(&si) == 0) {
+        kv(2, false, "Uptime", C_VAL, "%ld h %02ld m", si.uptime / 3600, (si.uptime % 3600) / 60);
+        kv(3, false, "Load", C_VAL, "%.2f", si.loads[0] / 65536.0);
+        kv(4, false, "Memory free", C_VAL, "%lu MB",
+           (unsigned long)((si.freeram + si.bufferram) * (uint64_t)si.mem_unit >> 20));
+    }
+    if (statvfs("/", &fs) == 0)
+        kv(5, false, "Storage free", C_VAL, "%.1f GB", fs.f_bavail * (double)fs.f_frsize / 1e9);
+    struct ifaddrs *ifa, *i;
+    if (getifaddrs(&ifa) == 0) {
+        for (i = ifa; i; i = i->ifa_next)
+            if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, "usb0"))
+                inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, ip, sizeof(ip));
+        freeifaddrs(ifa);
+    }
+    kv(6, false, "USB net", strcmp(ip, "--") ? C_VAL : C_DIM, "%s", ip);
+    kv(7, false, "Run mode", C_VAL, "%s", lpm_short());
+    footer("ESC back", NULL);
+}
+
+/* ---- main ------------------------------------------------------------ */
+
+static void on_signal(int s)
+{
+    (void)s;
+    quit = 1;
+}
+
+static void on_usr1(int s)
+{
+    (void)s;
+    shot = 1;
+}
+
+/* development aid: keys as letters through a FIFO, for remote tests.
+ * u d l r = arrows, e = ENT, x = ESC, * # 0..9 as they are. */
+#define KEY_FIFO RUN_DIR "/keys"
+static int ffd = -1;
+
+static enum key fifo_key(void)
+{
+    char c;
+
+    if (ffd < 0)
+        return K_NONE;
+    if (read(ffd, &c, 1) != 1)
+        return K_NONE;
+    switch (c) {
+    case 'u': return K_UP;
+    case 'd': return K_DOWN;
+    case 'l': return K_LEFT;
+    case 'r': return K_RIGHT;
+    case 'e': return K_ENT;
+    case 'x': return K_ESC;
+    case '*': return K_STAR;
+    case '#': return K_HASH;
+    default:
+        if (c >= '0' && c <= '9')
+            return (enum key)(K_0 + (c - '0'));
+        return K_NONE;
+    }
+}
+
+static void backlight(bool on)
+{
+    lcd_backlight(on);
+}
+
+int main(void)
+{
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGUSR1, on_usr1);
+    mkdir(RUN_DIR, 0755);
+    unlink(KEY_FIFO);
+    if (mkfifo(KEY_FIFO, 0600) == 0)
+        ffd = open(KEY_FIFO, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+
+    load_settings();
+    load_state();
+    refresh_live();
+
+    SetTraceLogLevel(LOG_WARNING);
+    InitWindow(W, H, "linht-menu");
+    SetTargetFPS(10);
+    font = make_bitmap_font();
+    /* the backlight comes on after the first frame (below), so the change
+     * from gui_test shows black, not the white of the idle panel */
+    bool first_frame = true;
+
+    double next_refresh = now_s() + 1.0;
+    double last_key = now_s();
+    bool lit = true;
+
+    while (!quit && !WindowShouldClose()) {
+        enum key k;
+        while ((k = key_read()) != K_NONE || (k = fifo_key()) != K_NONE) {
+            last_key = now_s();
+            if (!lit) {
+                /* the first key only wakes the display */
+                backlight(true);
+                lit = true;
+                continue;
+            }
+            switch (scr) {
+            case S_MAIN: keys_main(k); break;
+            case S_MODES: keys_modes(k); break;
+            case S_RX: keys_rx(k); break;
+            case S_POWER: keys_power(k); break;
+            case S_SYSTEM: if (k == K_ESC) scr = S_MAIN; break;
+            }
+        }
+        if (lit && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
+            backlight(false);
+            lit = false;
+        }
+        if (now_s() >= next_refresh) {
+            refresh_live();
+            next_refresh = now_s() + 1.0;
+        }
+        rx_poll();
+
+        BeginDrawing();
+        ClearBackground(C_BG);
+        switch (scr) {
+        case S_MAIN: draw_main(); break;
+        case S_MODES: draw_modes(); break;
+        case S_RX: draw_rx(); break;
+        case S_POWER: draw_power(); break;
+        case S_SYSTEM: draw_system(); break;
+        }
+        if (shot) {
+            /* development aid: kill -USR1 saves the screen */
+            rlDrawRenderBatchActive();
+            Image im = LoadImageFromScreen();
+            ExportImage(im, RUN_DIR "/screen.png");
+            UnloadImage(im);
+            shot = 0;
+        }
+        EndDrawing();
+        if (first_frame) {
+            backlight(true);
+            first_frame = false;
+        }
+    }
+
+    rx_stop();
+    /* dark before the display is released, the next program lights it */
+    backlight(false);
+    CloseWindow();
+    if (bus)
+        sd_bus_unref(bus);
+    return 0;
+}

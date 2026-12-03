@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <sys/prctl.h>
 #include <sys/file.h>
 #include <linux/i2c.h>
@@ -19,6 +20,9 @@
 #include <raylib.h>
 #include <linux/input.h>
 #include <zmq.h>
+
+#include "font6x12.h"
+#include "lcd_backlight.h"
 #include <arpa/inet.h>
 #include <sx1255.h>
 #include <liblinht-ctrl.h>
@@ -309,165 +313,265 @@ void sx1255_pa_enable(bool ena)
 }
 
 // display misc stuff
-static void DrawTextBoxedSelectable(Font font, const char *text, Rectangle rec, float fontSize, float spacing, bool wordWrap, Color tint, int selectStart, int selectLength, Color selectTint, Color selectBackTint)
+// ---------------------------------------------------------------------
+// FART field UI style: the Terminus 6x12 bitmap font, its 9-colour
+// palette, a 12 px header (callsign, clock, GNSS, battery) and a 12 px
+// footer with the key hints. The same look as linht-menu.
+
+static const Color C_BG = {0, 0, 0, 255};
+static const Color C_BAR = {0, 30, 90, 255};
+static const Color C_TXT = {255, 255, 255, 255};
+static const Color C_DIM = {180, 180, 180, 255};
+static const Color C_VAL = {80, 230, 255, 255};
+static const Color C_OK = {60, 255, 60, 255};
+static const Color C_WARN = {255, 200, 0, 255};
+static const Color C_BAD = {255, 60, 50, 255};
+
+#define FW FU_FONT_W
+#define FH FU_FONT_H
+
+static Font fu_font;
+static int batt_soc = -1;		  // state of charge, -1 unknown
+static int gnss_state;			  // 0 off or unknown, 1 no fix, 2 fix
+static time_t last_str_t;		  // when the last stream frame came
+static time_t vol_until;		  // show the volume in the footer until then
+
+static Font make_bitmap_font(void)
 {
-	int length = TextLength(text); // Total length in bytes of the text, scanned by codepoints in loop
+	Font f;
+	Image atlas = GenImageColor(FW * FU_FONT_COUNT, FH, BLANK);
 
-	float textOffsetY = 0;	  // Offset between lines (on line break '\n')
-	float textOffsetX = 0.0f; // Offset X to next character to draw
-
-	float scaleFactor = fontSize / (float)font.baseSize; // Character rectangle scaling factor
-
-	// Word/character wrapping mechanism variables
-	enum
+	memset(&f, 0, sizeof(f));
+	f.baseSize = FH;
+	f.glyphCount = FU_FONT_COUNT;
+	f.glyphs = MemAlloc(FU_FONT_COUNT * sizeof(GlyphInfo));
+	f.recs = MemAlloc(FU_FONT_COUNT * sizeof(Rectangle));
+	for (int i = 0; i < FU_FONT_COUNT; i++)
 	{
-		MEASURE_STATE = 0,
-		DRAW_STATE = 1
-	};
-	int state = wordWrap ? MEASURE_STATE : DRAW_STATE;
+		for (int y = 0; y < FH; y++)
+			for (int x = 0; x < FW; x++)
+				if (fu_font6x12[i][y] & (0x80 >> x))
+					ImageDrawPixel(&atlas, i * FW + x, y, WHITE);
+		f.recs[i] = (Rectangle){(float)(i * FW), 0, FW, FH};
+		f.glyphs[i].value = FU_FONT_FIRST + i;
+		f.glyphs[i].advanceX = FW;
+		f.glyphs[i].image = ImageFromImage(atlas, f.recs[i]);
+	}
+	f.texture = LoadTextureFromImage(atlas);
+	UnloadImage(atlas);
+	SetTextureFilter(f.texture, TEXTURE_FILTER_POINT);
+	return f;
+}
 
-	int startLine = -1; // Index where to begin drawing (where a line begins)
-	int endLine = -1;	// Index where to stop drawing (where a line ends)
-	int lastk = -1;		// Holds last value of the character position
+static void fu_text_s(int x, int y, int scale, Color c, const char *s)
+{
+	DrawTextEx(fu_font, s, (Vector2){(float)x, (float)y}, (float)(FH * scale), 0, c);
+}
 
-	for (int i = 0, k = 0; i < length; i++, k++)
+static void fu_text(int x, int y, Color c, const char *s)
+{
+	fu_text_s(x, y, 1, c, s);
+}
+
+static void fu_rtext(int xr, int y, Color c, const char *s)
+{
+	fu_text(xr - FW * (int)strlen(s), y, c, s);
+}
+
+// a row of 8 (y = 14 + 12 * row): label left in C_DIM, value right
+static void fu_kv(int row, const char *label, Color vc, const char *value)
+{
+	int y = 14 + 12 * row;
+
+	fu_text(2, y, C_DIM, label);
+	fu_rtext(158, y, vc, value);
+}
+
+// the satellite of the header, drawn diagonally, 10 x 10
+static const char *sat_icon[10] = {
+	"##......#.",
+	"###....#..",
+	".###..#...",
+	"..##.##...",
+	"....###...",
+	"...###....",
+	"...##.##..",
+	"......###.",
+	".......###",
+	"........##",
+};
+
+static void fu_header(const char *title)
+{
+	char clk[8], b[12];
+	time_t now = time(NULL);
+	struct tm tm;
+
+	localtime_r(&now, &tm);
+	strftime(clk, sizeof(clk), "%H:%M", &tm);
+	DrawRectangle(0, 0, RES_X, 12, C_BAR);
+	fu_text(2, 0, C_TXT, title);
+	fu_text((RES_X - FW * (int)strlen(clk)) / 2, 0, C_TXT, clk);
+
+	int bx = 158;
+	if (batt_soc >= 0)
 	{
-		// Get next codepoint from byte string and glyph index in font
-		int codepointByteCount = 0;
-		int codepoint = GetCodepoint(&text[i], &codepointByteCount);
-		int index = GetGlyphIndex(font, codepoint);
+		snprintf(b, sizeof(b), "%d%%", batt_soc);
+		fu_rtext(bx, 0, batt_soc < 15 ? C_BAD : batt_soc < 35 ? C_WARN : C_OK, b);
+		bx -= FW * (int)strlen(b);
+	}
+	else
+	{
+		fu_rtext(bx, 0, C_DIM, "--");
+		bx -= 2 * FW;
+	}
+	Color sc = gnss_state == 2 ? C_OK : gnss_state == 1 ? C_WARN : C_DIM;
+	for (int r = 0; r < 10; r++)
+		for (int c = 0; c < 10; c++)
+			if (sat_icon[r][c] == '#')
+				DrawPixel(bx - 13 + c, 1 + r, sc);
+}
 
-		// NOTE: Normally we exit the decoding sequence as soon as a bad byte is found (and return 0x3f)
-		// but we need to draw all of the bad bytes using the '?' symbol moving one byte
-		if (codepoint == 0x3f)
-			codepointByteCount = 1;
-		i += (codepointByteCount - 1);
+static void fu_footer(Color bar, Color c, const char *hint)
+{
+	DrawRectangle(0, 116, RES_X, 12, bar);
+	fu_text(2, 116, c, hint);
+}
 
-		float glyphWidth = 0;
-		if (codepoint != '\n')
+// GNSS state from linht-gnssd: 0 off or unknown, 1 no fix, 2 fix
+static int gnss_state_read(void)
+{
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	char *fix = NULL, *pwr = NULL;
+	int st = 0;
+
+	if (!sys_bus)
+	{
+		if (sd_bus_open_system(&sys_bus) < 0)
 		{
-			glyphWidth = (font.glyphs[index].advanceX == 0) ? font.recs[index].width * scaleFactor : font.glyphs[index].advanceX * scaleFactor;
-
-			if (i + 1 < length)
-				glyphWidth = glyphWidth + spacing;
+			sys_bus = NULL;
+			return 0;
 		}
+		sd_bus_set_method_call_timeout(sys_bus, 100000);
+	}
+	if (sd_bus_get_property_string(sys_bus, "org.m17project.linht.Gnss1",
+			"/org/m17project/linht/Gnss1", "org.m17project.linht.Gnss1",
+			"Fix", &err, &fix) >= 0)
+	{
+		st = (fix && fix[0] && strcmp(fix, "none")) ? 2 : 1;
+		sd_bus_error_free(&err);
+		if (st == 1 && sd_bus_get_property_string(sys_bus, "org.m17project.linht.Gnss1",
+				"/org/m17project/linht/Gnss1", "org.m17project.linht.Gnss1",
+				"PowerState", &err, &pwr) >= 0 && pwr && !strcmp(pwr, "off"))
+			st = 0;
+	}
+	sd_bus_error_free(&err);
+	free(fix);
+	free(pwr);
+	return st;
+}
 
-		// NOTE: When wordWrap is ON we first measure how much of the text we can draw before going outside of the rec container
-		// We store this info in startLine and endLine, then we change states, draw the text between those two variables
-		// and change states again and again recursively until the end of the text (or until we get outside of the container)
-		// When wordWrap is OFF we don't need the measure state so we go to the drawing state immediately
-		// and begin drawing on the next line before we can get outside the container
-		if (state == MEASURE_STATE)
+// the VFO screen: frequency, mode, destination and the last station heard
+static void fu_draw_vfo(uint32_t freq, bool tx)
+{
+	char line[40];
+	time_t now = time(NULL);
+
+	fu_header(conf->channels.vfo_0.extra.src);
+
+	snprintf(line, sizeof(line), "%3u.%06u", freq / 1000000, freq % 1000000);
+	fu_text_s(2, 14, 2, tx ? C_BAD : C_VAL, line);
+	fu_text(136, 26, C_DIM, "MHz");
+
+	snprintf(line, sizeof(line), "%s  CAN %d", conf->channels.vfo_0.extra.mode,
+			 conf->channels.vfo_0.extra.can);
+	fu_kv(3, "Mode", C_VAL, line);
+	fu_kv(4, "Dest", C_VAL, conf->channels.vfo_0.extra.dst);
+
+	if (tx)
+	{
+		DrawRectangle(0, 14 + 12 * 5 - 1, RES_X, 12, C_BAD);
+		fu_text(2, 14 + 12 * 5, C_TXT, "TRANSMITTING");
+	}
+	else if (last_str.src[0])
+	{
+		bool now_rx = now - last_str_t <= 2;
+		fu_kv(5, "Heard", now_rx ? C_OK : C_VAL, last_str.src);
+	}
+	else
+	{
+		fu_kv(5, "Heard", C_DIM, "--");
+	}
+
+	if (last_str.src[0])
+	{
+		if (((last_str.type >> 5) & 3) == 2)
 		{
-			// TODO: There are multiple types of spaces in UNICODE, maybe it's a good idea to add support for more
-			// Ref: http://jkorpela.fi/chars/spaces.html
-			if ((codepoint == ' ') || (codepoint == '\t') || (codepoint == '\n'))
-				endLine = i;
-
-			if ((textOffsetX + glyphWidth) > rec.width)
-			{
-				endLine = (endLine < 1) ? i : endLine;
-				if (i == endLine)
-					endLine -= codepointByteCount;
-				if ((startLine + codepointByteCount) == endLine)
-					endLine = (i - codepointByteCount);
-
-				state = !state;
-			}
-			else if ((i + 1) == length)
-			{
-				endLine = i;
-				state = !state;
-			}
-			else if (codepoint == '\n')
-				state = !state;
-
-			if (state == DRAW_STATE)
-			{
-				textOffsetX = 0;
-				i = startLine;
-				glyphWidth = 0;
-
-				// Save character position when we switch states
-				int tmp = lastk;
-				lastk = k - 1;
-				k = tmp;
-			}
+			// extended callsign data: the originator and the reflector
+			char ext_src[10] = "", ext_dst[10] = "";
+			decode_callsign_bytes(ext_src, &last_str.meta[0]);
+			decode_callsign_bytes(ext_dst, &last_str.meta[6]);
+			snprintf(line, sizeof(line), "%s %s", ext_src, ext_dst);
+			fu_kv(6, "Via", C_VAL, line);
 		}
 		else
 		{
-			if (codepoint == '\n')
-			{
-				if (!wordWrap)
-				{
-					textOffsetY += (font.baseSize + font.baseSize / 2) * scaleFactor / 1.5;
-					textOffsetX = 0;
-				}
-			}
-			else
-			{
-				if (!wordWrap && ((textOffsetX + glyphWidth) > rec.width))
-				{
-					textOffsetY += (font.baseSize + font.baseSize / 2) * scaleFactor / 1.5;
-					textOffsetX = 0;
-				}
-
-				// When text overflows rectangle height limit, just stop drawing
-				if ((textOffsetY + font.baseSize * scaleFactor) > rec.height)
-					break;
-
-				// Draw selection background
-				bool isGlyphSelected = false;
-				if ((selectStart >= 0) && (k >= selectStart) && (k < (selectStart + selectLength)))
-				{
-					DrawRectangleRec((Rectangle){rec.x + textOffsetX - 1, rec.y + textOffsetY, glyphWidth, (float)font.baseSize * scaleFactor}, selectBackTint);
-					isGlyphSelected = true;
-				}
-
-				// Draw current character glyph
-				if ((codepoint != ' ') && (codepoint != '\t'))
-				{
-					DrawTextCodepoint(font, codepoint, (Vector2){rec.x + textOffsetX, rec.y + textOffsetY}, fontSize, isGlyphSelected ? selectTint : tint);
-				}
-			}
-
-			if (wordWrap && (i == endLine))
-			{
-				textOffsetY += (font.baseSize + font.baseSize / 2) * scaleFactor / 1.5;
-				textOffsetX = 0;
-				startLine = endLine;
-				endLine = -1;
-				glyphWidth = 0;
-				selectStart += lastk - k;
-				k = lastk;
-
-				state = !state;
-			}
+			fu_kv(6, "To", C_VAL, last_str.dst);
 		}
-
-		if ((textOffsetX != 0) || (codepoint != ' '))
-			textOffsetX += glyphWidth; // avoid leading spaces
+		long age = (long)(now - last_str_t);
+		if (age <= 2)
+			snprintf(line, sizeof(line), "now");
+		else if (age < 120)
+			snprintf(line, sizeof(line), "%ld s ago", age);
+		else if (age < 7200)
+			snprintf(line, sizeof(line), "%ld min ago", age / 60);
+		else
+			snprintf(line, sizeof(line), "%ld h ago", age / 3600);
+		fu_kv(7, "Last", age <= 2 ? C_OK : C_DIM, line);
 	}
+
+	if (tx)
+		fu_footer(C_BAD, C_TXT, "TX");
+	else if (now < vol_until)
+	{
+		snprintf(line, sizeof(line), "Volume %d%%", knob_pos * 100 / 255);
+		fu_footer(C_BAR, C_WARN, line);
+	}
+	else
+		fu_footer(C_BAR, C_DIM, "PTT talk  ESC 5s menu");
 }
 
-static void DrawTextBoxed(Font font, const char *text, Rectangle rec, float fontSize, float spacing, bool wordWrap, Color tint)
-{
-	DrawTextBoxedSelectable(font, text, rec, fontSize, spacing, wordWrap, tint, 0, 0, WHITE, WHITE);
-}
-
+// a received text message, word-wrapped at 26 columns
 void displayMessage(const char *src, const char *dst, const char *msg)
 {
-	char src_line[32], dst_line[32];
+	const int cols = RES_X / FW - 1, rows = 6;
+	char line[32];
+	const char *p = msg;
 
-	snprintf(src_line, sizeof(src_line), "From: %s\n", src);
-	(void)dst;
-	(void)dst_line;
+	fu_header("MSG");
+	fu_kv(0, "From", C_VAL, src);
+	fu_kv(1, "To", C_VAL, dst);
 
-	// clear drawing area
-	DrawRectangle(0, 18, RES_X - 1, RES_Y - 1, bkg_color);
-
-	DrawTextEx(customFont, src_line, (Vector2){2.0f, 20.0f}, 14.0f, 0, ORANGE);
-	DrawTextBoxed(customFont, msg, (Rectangle){2, 40, RES_X - 1 - 2, RES_Y - 1 - 2}, 14.0f, 0, true, WHITE);
+	for (int r = 0; r < rows && *p; r++)
+	{
+		while (*p == ' ')
+			p++;
+		int n = (int)strcspn(p, "\n");
+		if (n > cols)
+		{
+			// break at the last space that fits, else hard
+			int k = cols;
+			while (k > 0 && p[k] != ' ')
+				k--;
+			n = k > 0 ? k : cols;
+		}
+		snprintf(line, sizeof(line), "%.*s", n, p);
+		fu_text(2, 14 + 12 * (2 + r), C_TXT, line);
+		p += n;
+		if (*p == '\n')
+			p++;
+	}
+	fu_footer(C_BAR, C_DIM, *p ? "ESC back  (more)" : "ESC back");
 }
 
 // one BQ25792 register access: write 'reg', then read 'len' bytes into 'rx'
@@ -936,6 +1040,7 @@ void fg_check(void)
 
 	// if it died - resurrect it
 	// re-set RF hardware to RX mode
+	linht_ctrl_pa_enable_set(false);
 	sx1255_pa_enable(false);
 	sx1255_enable_rx(true);
 	linht_ctrl_tx_rx_switch_set(false);
@@ -984,8 +1089,19 @@ void fg_check(void)
 	}
 }
 
+// SIGTERM or SIGINT: leave the main loop, so the cleanup turns the PA off
+static volatile sig_atomic_t quit_sig;
+
+static void on_quit(int sig)
+{
+	quit_sig = sig;
+}
+
 int main(void)
 {
+	signal(SIGTERM, on_quit);
+	signal(SIGINT, on_quit);
+
 	// load settings
 	cyaml_config_t cfg =
 		{
@@ -1168,6 +1284,7 @@ int main(void)
 	InitWindow(RES_X, RES_Y, "GUI test");
 	SetWindowState(FLAG_VSYNC_HINT);
 
+	fu_font = make_bitmap_font();
 	customFont = LoadFontEx("/usr/share/linht/fonts/Ubuntu-Regular.ttf", 28, 0, 250);
 	customFont10 = LoadFontEx("/usr/share/linht/fonts/UbuntuCondensed-Regular.ttf", 10, 0, 250);
 	customFont12 = LoadFontEx("/usr/share/linht/fonts/UbuntuCondensed-Regular.ttf", 12, 0, 250);
@@ -1228,7 +1345,7 @@ int main(void)
 	esc_start = time(NULL);
 
 	// main loop
-	while (!WindowShouldClose())
+	while (!quit_sig && !WindowShouldClose())
 	{
 		// check if the flowgraph is still running
 		fg_check();
@@ -1293,6 +1410,7 @@ int main(void)
 					snprintf(last_str.dst, sizeof(last_str.dst), "%s", msg.dst);
 					memcpy(&last_str.type, &type, sizeof(type));
 					memcpy(last_str.meta, &msg.meta, sizeof(msg.meta));
+					last_str_t = time(NULL);
 					redraw_req = 1;
 				}
 			}
@@ -1315,6 +1433,7 @@ int main(void)
 						sx1255_enable_rx(false);
 						sx1255_pa_enable(true);
 						linht_ctrl_tx_rx_switch_set(true); // TX
+						linht_ctrl_pa_enable_set(true);	   // board PA last, after the switch
 						linht_ctrl_red_led_set(true);
 						zmq_send(zmq_ptt_pub, sot_pmt, pmt_len, 0); // notify the ZMQ proxy
 						zmq_send(zmq_fg_pub, sot_pmt, pmt_len, 0);	// notify the GR flowgraph
@@ -1390,7 +1509,8 @@ int main(void)
 			{
 				if (ev.code == KEY_P)
 				{
-					if (disp_state == DISP_VFO)
+					// a message may have changed the screen during TX
+					if (vfo_a_tx || disp_state == DISP_VFO)
 					{
 						zmq_send(zmq_fg_pub, eot_pmt, pmt_len, 0); // notify the GR flowgraph
 						// we assume VFO A is being used
@@ -1398,9 +1518,10 @@ int main(void)
 						usleep(vfo_a_tx_sust * 1000);
 						zmq_send(zmq_ptt_pub, eot_pmt, pmt_len, 0); // notify the ZMQ proxy
 
-						sx1255_enable_rx(true);
+						linht_ctrl_pa_enable_set(false); // board PA first, before the switch
 						sx1255_pa_enable(false);
 						linht_ctrl_tx_rx_switch_set(false); // RX
+						sx1255_enable_rx(true);
 						linht_ctrl_red_led_set(false);
 						vfo_a_tx = false;
 						fprintf(stderr, "PTT released\n");
@@ -1450,6 +1571,7 @@ int main(void)
 				if (abs(knob_pos - tmp) > 5)					   // reduce wiggle
 				{
 					knob_pos = tmp;
+					vol_until = time(NULL) + 2;
 					redraw_req = 1;
 				}
 			}
@@ -1484,8 +1606,27 @@ int main(void)
 				redraw_req = 1;
 			}
 
+			// state of charge (linht-chargerd) and GNSS (linht-gnssd) for the header
+			int soc = batt_soc_read();
+			if (soc != batt_soc)
+			{
+				batt_soc = soc;
+				redraw_req = 1;
+			}
+			int gs = gnss_state_read();
+			if (gs != gnss_state)
+			{
+				gnss_state = gs;
+				redraw_req = 1;
+			}
+			// the age of the last station heard, and the end of the volume hint
+			if (last_str.src[0] || vol_until)
+				redraw_req = 1;
+			if (vol_until && time(NULL) >= vol_until)
+				vol_until = 0;
+
 			// battery icon (state of charge from linht-chargerd)
-			batt_icon = batt_icon_for(batt_soc_read());
+			batt_icon = batt_icon_for(soc);
 			if (batt_icon != batt_icon_last)
 			{
 				batt_icon_last = batt_icon;
@@ -1507,126 +1648,21 @@ int main(void)
 		{
 			BeginDrawing();
 
-			// clear screen
-			ClearBackground(bkg_color);
-
-			// draw the wallpaper
-			// DrawTexture(texture[IMG_WALLPAPER], 0, 0, WHITE);
-
-			// draw header
-			DrawRectangle(0, 0, RES_X - 1, 17, top_bar_color);
-			DrawLine(0, 17, RES_X - 1, 17, line_color);
-
-			// top to bottom, left to right (more or less)
-			DrawTextEx(customFont14, time_s, (Vector2){2, 2}, 14, 0, RAYWHITE);
-
-			// GNSS
-			if (gnss_display)
-				DrawTexture(texture[IMG_GNSS], RES_X - 40, 1, WHITE);
-
-			// battery - icon from the state of charge, or the voltage as text
-			// (right-aligned) while linht-chargerd gives none
-			if (batt_icon != IMG_COUNT)
-			{
-				DrawTexture(texture[batt_icon], RES_X - 24, 2, WHITE);
-			}
-			else
-			{
-				Vector2 size = MeasureTextEx(customFont, bv, 14.0f, 0);
-				DrawTextEx(customFont14, bv, (Vector2){RES_X - size.x - 2.0f, 2.0f}, 14.0f, 0, bv_col);
-			}
-
+			ClearBackground(C_BG);
 			if (disp_state == DISP_VFO)
-			{
-				// VFO A
-				// DrawTexture(texture[IMG_VFO_ACT], 2, 23, WHITE);
-				// DrawTextEx(customFont, "A", (Vector2){4.5f, 22.0f}, 16.0f, 0, WHITE);
-				// DrawTextEx(customFont10, "VFO", (Vector2){3.0f, 38.0f}, 10.0f, 1, WHITE);
-
-				float width = MeasureTextEx(customFont14, conf->channels.vfo_0.extra.mode, 14.0f, 1).x;
-				DrawTextEx(customFont14, conf->channels.vfo_0.extra.mode, (Vector2){(RES_X / 4 - width / 2), 20.0f}, 14.0f, 1, BLUE);
-				char can_line[8];
-				sprintf(can_line, "CAN %d", conf->channels.vfo_0.extra.can);
-				width = MeasureTextEx(customFont14, can_line, 14.0f, 1).x;
-				DrawTextEx(customFont14, can_line, (Vector2){RES_X / 4 - width / 2, 34.0f}, 14.0f, 1, BLUE);
-
-				width = MeasureTextEx(customFont14, conf->channels.vfo_0.extra.src, 14.0f, 1).x;
-				DrawTextEx(customFont14, conf->channels.vfo_0.extra.src, (Vector2){(3 * RES_X / 4 - width / 2), 20.0f}, 14.0f, 1, BLUE);
-				width = MeasureTextEx(customFont14, conf->channels.vfo_0.extra.dst, 14.0f, 1).x;
-				DrawTextEx(customFont14, conf->channels.vfo_0.extra.dst, (Vector2){3 * RES_X / 4 - width / 2, 34.0f}, 14.0f, 1, BLUE);
-				// DrawTexture(texture[IMG_MUTE], 140, 28, WHITE); //'vfo a mute' icon
-
-				char freq_a_str_1[10];
-				char freq_a_str_2[3];
-				uint32_t freq_a = vfo_a_tx ? vfo_a_tx_f : vfo_a_rx_f;
-				snprintf(freq_a_str_1, sizeof(freq_a_str_1), "%d.%03d", freq_a / 1000000, (freq_a % 1000000) / 1000);
-				snprintf(freq_a_str_2, sizeof(freq_a_str_2), "%02d", (freq_a % 1000) / 10);
-				width = MeasureTextEx(customFont38, freq_a_str_1, 38.0f, 0).x + 2 + MeasureTextEx(customFont, freq_a_str_2, 28.0f, 0).x;
-				DrawTextEx(customFont38, freq_a_str_1, (Vector2){(RES_X - width) / 2.0f, 45.0f}, 38.0f, 0, vfo_a_tx ? RED : (Color){230, 230, 230, 255});
-				DrawTextEx(customFont, freq_a_str_2, (Vector2){(RES_X - width) / 2.0f + MeasureTextEx(customFont38, freq_a_str_1, 38.0f, 0).x + 2, 53.0f}, 28.0f, 0, vfo_a_tx ? RED : (Color){230, 230, 230, 255});
-
-				/*if (disp_vfo_b)
-				{
-					// horizontal separating bar
-					DrawLine(0, 74, RES_X - 1, 74, (Color){0x60, 0x60, 0x60, 0xFF});
-
-					// VFO B
-					DrawTexture(texture[IMG_VFO_ACT], 2, 79, WHITE);
-					DrawTextEx(customFont, "B", (Vector2){4.5f, 78.0f}, 16.0f, 0, WHITE);
-					DrawTextEx(customFont10, "VFO", (Vector2){3.0f, 94.0f}, 10.0f, 1, WHITE);
-					char freq_b_str[10];
-					uint32_t freq_b = vfo_b_tx ? vfo_b_tx_f : vfo_b_rx_f;
-					snprintf(freq_b_str, sizeof(freq_b_str), "%d.%03d", freq_b / 1000000, (freq_b % 1000000) / 1000);
-					DrawTextEx(customFont, freq_b_str, (Vector2){21.0f, 74.0f}, (float)customFont.baseSize, 0, WHITE);
-					snprintf(freq_b_str, sizeof(freq_b_str), "%02d", (freq_b % 1000) / 10);
-					DrawTextEx(customFont, freq_b_str, (Vector2){113.0f, 84.0f}, 16.0f, 0, WHITE);
-					DrawTextEx(customFont12, "12.5k", (Vector2){21.0f, 100.0f}, 12.0f, 1, BLUE);
-					DrawTextEx(customFont12, "127.3", (Vector2){50.0f, 100.0f}, 12.0f, 1, BLUE);
-					DrawTextEx(customFont12, "-7.6M", (Vector2){79.0f, 100.0f}, 12.0f, 1, BLUE);
-					DrawTextEx(customFont12, "FM", (Vector2){21.0f, 112.0f}, 12.0f, 1, GREEN);
-					DrawTexture(texture[IMG_MUTE], 140, 84, WHITE); //'vfo b mute' icon
-				}*/
-
-				if (disp_aux_data)
-				{
-					char line[64] = {0};
-					Vector2 size;
-
-					// if SRC and DST fields are valid - display them
-					if (last_str.src[0] != 0 && last_str.dst[0] != 0)
-					{
-						sprintf(line, "%s", last_str.src);
-						size = MeasureTextEx(customFont14, line, 14.0f, 0);
-						DrawTextEx(customFont14, line, (Vector2){(RES_X / 4 - size.x / 2), 81.0f}, 14.0f, 0, MAGENTA);
-						sprintf(line, "%s", last_str.dst);
-						size = MeasureTextEx(customFont14, line, 14.0f, 0);
-						DrawTextEx(customFont14, line, (Vector2){(RES_X / 4 - size.x / 2), 95.0f}, 14.0f, 0, MAGENTA);
-					}
-
-					// if ECD present, display it
-					if (((last_str.type >> 5) & 3) == 2)
-					{
-						char ext_src[10] = "", ext_dst[10] = "";
-						decode_callsign_bytes(ext_src, &last_str.meta[0]);
-						decode_callsign_bytes(ext_dst, &last_str.meta[6]);
-
-						sprintf(line, "%s", ext_src);
-						size = MeasureTextEx(customFont14, line, 14.0f, 0);
-						DrawTextEx(customFont14, line, (Vector2){3 * RES_X / 4 - size.x / 2, 81.0f}, 14.0f, 0, MAGENTA);
-						sprintf(line, "%s", ext_dst);
-						size = MeasureTextEx(customFont14, line, 14.0f, 0);
-						DrawTextEx(customFont14, line, (Vector2){3 * RES_X / 4 - size.x / 2, 95.0f}, 14.0f, 0, MAGENTA);
-					}
-				}
-
-				DrawRectangle(2, RES_Y - 2 - 2, 2 + knob_pos / 255.0f * (RES_X - 4 - 2), 2, GRAY);
-			}
+				fu_draw_vfo(vfo_a_tx ? vfo_a_tx_f : vfo_a_rx_f, vfo_a_tx);
 			else if (disp_state == DISP_MSG)
-			{
 				displayMessage(last_msg.src, last_msg.dst, last_msg.text);
-			}
 
 			EndDrawing();
+			// the backlight comes on after the first frame, so the change from
+			// linht-menu shows black, not the white of the idle panel
+			static bool lit;
+			if (!lit)
+			{
+				lcd_backlight(true);
+				lit = true;
+			}
 
 			redraw_req = 0;
 		}
@@ -1640,6 +1676,12 @@ int main(void)
 	}
 
 	// cleanup
+	// transmitter off first, whatever made us leave the loop
+	linht_ctrl_pa_enable_set(false);
+	sx1255_pa_enable(false);
+	linht_ctrl_tx_rx_switch_set(false); // RX
+	linht_ctrl_red_led_set(false);
+
 	fprintf(stderr, "Exit code caught. Cleaning up...\n");
 	for (uint8_t i = 0; i < IMG_COUNT; i++)
 	UnloadTexture(texture[i]);
@@ -1678,8 +1720,17 @@ int main(void)
 	zmq_ctx_destroy(zmq_ctx);
 	cyaml_free(&cfg, &config_schema, conf, 0);
 	db_cleanup();
+	// dark before the display is released, the next program lights it
+	lcd_backlight(false);
 	CloseWindow();
 	fprintf(stderr, "Cleanup done. Exiting.\n");
+
+	// end by the signal: systemd then sees a stop, not an exit by the user
+	if (quit_sig)
+	{
+		signal(quit_sig, SIG_DFL);
+		raise(quit_sig);
+	}
 
 	return 0;
 }

@@ -1,0 +1,13 @@
+[Unit]
+Description=LinHT main menu
+After=linht-chargerd.service linht-gnssd.service
+Conflicts=linht-gui-test.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/linht-menu
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
