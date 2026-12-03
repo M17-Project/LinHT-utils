@@ -29,6 +29,7 @@
 #include <cyaml/cyaml.h>
 #include <sqlite3.h>
 #include <systemd/sd-bus.h>
+#include <systemd/sd-daemon.h>
 #include "settings.h"
 
 // keymap states
@@ -334,6 +335,11 @@ static Font fu_font;
 static int batt_soc = -1;		  // state of charge, -1 unknown
 static int gnss_state;			  // 0 off or unknown, 1 no fix, 2 fix
 static time_t last_str_t;		  // when the last stream frame came
+#ifndef TX_MAX_S
+#define TX_MAX_S 180			  // longest transmission, a stuck PTT ends here
+#endif
+static time_t tx_start;			  // CLOCK_MONOTONIC seconds at the PTT press
+static time_t tx_limit_until;	  // show the limit in the footer until then
 static time_t vol_until;		  // show the volume in the footer until then
 
 static Font make_bitmap_font(void)
@@ -532,6 +538,11 @@ static void fu_draw_vfo(uint32_t freq, bool tx)
 
 	if (tx)
 		fu_footer(C_BAD, C_TXT, "TX");
+	else if (now < tx_limit_until)
+	{
+		snprintf(line, sizeof(line), "TX limit %d s, release", TX_MAX_S);
+		fu_footer(C_BAR, C_WARN, line);
+	}
 	else if (now < vol_until)
 	{
 		snprintf(line, sizeof(line), "Volume %d%%", knob_pos * 100 / 255);
@@ -995,6 +1006,7 @@ void m17_send_sms(const char *msg)
 	sx1255_enable_rx(false);
 	sx1255_pa_enable(true);
 	linht_ctrl_tx_rx_switch_set(true);
+	linht_ctrl_pa_enable_set(true); // board PA last, after the switch
 	linht_ctrl_red_led_set(true);
 
 	// transmission start
@@ -1018,9 +1030,10 @@ void m17_send_sms(const char *msg)
 	// transmission end
 	zmq_send(zmq_ptt_pub, eot_pmt, pmt_len, 0); // notify the ZMQ proxy
 
-	sx1255_enable_rx(true);
+	linht_ctrl_pa_enable_set(false); // board PA first, before the switch
 	sx1255_pa_enable(false);
 	linht_ctrl_tx_rx_switch_set(false);
+	sx1255_enable_rx(true);
 	linht_ctrl_red_led_set(false);
 }
 
@@ -1087,6 +1100,32 @@ void fg_check(void)
 		fprintf(stderr, "Failed to execute GNU Radio flowgraph\n");
 		exit(EXIT_FAILURE);
 	}
+}
+
+static time_t mono_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec;
+}
+
+// end the transmission and go back to RX
+static void tx_end(void)
+{
+	zmq_send(zmq_fg_pub, eot_pmt, pmt_len, 0); // notify the GR flowgraph
+	// we assume VFO A is being used
+	// this is blocking - might be bad :)
+	usleep(conf->channels.vfo_0.tx_sust * 1000);
+	zmq_send(zmq_ptt_pub, eot_pmt, pmt_len, 0); // notify the ZMQ proxy
+
+	linht_ctrl_pa_enable_set(false); // board PA first, before the switch
+	sx1255_pa_enable(false);
+	linht_ctrl_tx_rx_switch_set(false); // RX
+	sx1255_enable_rx(true);
+	linht_ctrl_red_led_set(false);
+	vfo_a_tx = false;
+	redraw_req = 1;
 }
 
 // SIGTERM or SIGINT: leave the main loop, so the cleanup turns the PA off
@@ -1347,6 +1386,23 @@ int main(void)
 	// main loop
 	while (!quit_sig && !WindowShouldClose())
 	{
+		// systemd stops gui_test when this stays away (WatchdogSec)
+		static time_t wd_last;
+		if (mono_s() != wd_last)
+		{
+			wd_last = mono_s();
+			sd_notify(0, "WATCHDOG=1");
+		}
+
+		// a stuck PTT must not transmit forever. The next transmission needs
+		// a new press, as a held key sends only autorepeat events.
+		if (vfo_a_tx && mono_s() - tx_start >= TX_MAX_S)
+		{
+			tx_end();
+			tx_limit_until = time(NULL) + 10;
+			fprintf(stderr, "TX time limit (%d s)\n", TX_MAX_S);
+		}
+
 		// check if the flowgraph is still running
 		fg_check();
 
@@ -1438,6 +1494,8 @@ int main(void)
 						zmq_send(zmq_ptt_pub, sot_pmt, pmt_len, 0); // notify the ZMQ proxy
 						zmq_send(zmq_fg_pub, sot_pmt, pmt_len, 0);	// notify the GR flowgraph
 						vfo_a_tx = true;
+						tx_start = mono_s();
+						tx_limit_until = 0;
 						fprintf(stderr, "PTT pressed\n");
 						redraw_req = 1;
 					}
@@ -1512,20 +1570,8 @@ int main(void)
 					// a message may have changed the screen during TX
 					if (vfo_a_tx || disp_state == DISP_VFO)
 					{
-						zmq_send(zmq_fg_pub, eot_pmt, pmt_len, 0); // notify the GR flowgraph
-						// we assume VFO A is being used
-						// this is blocking - might be bad :)
-						usleep(vfo_a_tx_sust * 1000);
-						zmq_send(zmq_ptt_pub, eot_pmt, pmt_len, 0); // notify the ZMQ proxy
-
-						linht_ctrl_pa_enable_set(false); // board PA first, before the switch
-						sx1255_pa_enable(false);
-						linht_ctrl_tx_rx_switch_set(false); // RX
-						sx1255_enable_rx(true);
-						linht_ctrl_red_led_set(false);
-						vfo_a_tx = false;
+						tx_end();
 						fprintf(stderr, "PTT released\n");
-						redraw_req = 1;
 					}
 				}
 				else if (ev.code == KEY_ESC)
@@ -1620,10 +1666,12 @@ int main(void)
 				redraw_req = 1;
 			}
 			// the age of the last station heard, and the end of the volume hint
-			if (last_str.src[0] || vol_until)
+			if (last_str.src[0] || vol_until || tx_limit_until)
 				redraw_req = 1;
 			if (vol_until && time(NULL) >= vol_until)
 				vol_until = 0;
+			if (tx_limit_until && time(NULL) >= tx_limit_until)
+				tx_limit_until = 0;
 
 			// battery icon (state of charge from linht-chargerd)
 			batt_icon = batt_icon_for(soc);
