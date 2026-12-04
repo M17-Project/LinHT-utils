@@ -237,6 +237,12 @@ static int daemon_run(void)
 
     core_init(&core, &ops, NULL);
     feed_init(&feed);
+    // GNSS is off unless settings.yaml turns it on (Setup in linht-menu)
+    if (core.cfg.settings[0])
+    {
+        core.want_standby = !settings_gnss_enabled(core.cfg.settings);
+        core_log(6, "GNSS %s in %s", core.want_standby ? "off" : "on", core.cfg.settings);
+    }
 
     sigset_t ss;
     sigemptyset(&ss);

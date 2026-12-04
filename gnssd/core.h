@@ -81,6 +81,9 @@ struct core
     enum core_health health;
     enum core_power power;
     double standby_at;
+    int want_standby;               // GNSS off in the settings: keep the module in standby
+    int pend_auto;                  // the pending command is that standby, not a client's
+    double auto_next;               // its next try after a failure
     unsigned reopens, resets, stalls;
     double last_reset;
     unsigned startup_seen;

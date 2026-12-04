@@ -64,6 +64,7 @@ file or key keeps the default.
 | `pty_link`, `socket` | see Files | pass-through, empty turns a part off |
 | `feed_group` | `dialout` | group of the pty and the socket, mode 0660, like `/dev/ttyLP2` |
 | `send_command` | `off` | `SendCommand` allowed (root only) |
+| `settings` | `/usr/share/linht/settings.yaml` | GNSS on or off (`settings: gnss: enabled`), empty = always on |
 | `system_clock` | `auto` | `auto`, `off` or `always`: whether the daemon steps the system clock, see Time sync |
 | `rtc` | `on` | `on` or `off`: whether the daemon writes `rtc_device`, see Time sync |
 | `time_sync_threshold_s` | 2 | s, a larger offset steps the system clock |
@@ -99,8 +100,13 @@ open), `.Timeout` (no ACK or no NMEA), `.Rejected` (PMTK001 flag 0 or 1),
 `.NtpSynchronized` (NTP keeps the clock and it differs from GNSS by more
 than the threshold).
 
-The standby does not survive a restart of the daemon: every open of the tty
-sends the version queries, which wake the module.
+Every open of the tty sends the version queries, which wake the module.
+When GNSS is off in the LinHT's settings (`settings: gnss: enabled` in
+`settings.yaml`, key `settings` of the configuration, set in Setup of
+linht-menu), the daemon puts the module back in standby as soon as it
+answers, at the start and after each reopen. GNSS is off by default:
+`false`, a missing key or a missing file. `Wake` turns it on until the
+next start or `Standby`, the menu also saves the choice.
 
 ### Properties
 

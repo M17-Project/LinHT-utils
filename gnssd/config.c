@@ -20,6 +20,7 @@ void config_defaults(struct gnssd_config *c)
     c->reset_after_reopens = 3;
     c->reset_min_interval_s = 600.0;
     snprintf(c->reset_chip, sizeof(c->reset_chip), "/dev/gpiochip2");
+    snprintf(c->settings, sizeof(c->settings), "/usr/share/linht/settings.yaml");
     c->reset_line = 3;
     c->reset_ms = 150;
     c->position_interval_s = 5.0;
@@ -64,7 +65,7 @@ static const struct key keys[] = {
     S(pty_link),
     { "socket", K_STR, offsetof(struct gnssd_config, socket_path), sizeof(((struct gnssd_config *)0)->socket_path) },
     S(feed_group), B(send_command), M(system_clock), B(rtc), D(time_sync_threshold_s),
-    D(time_sync_delay_ms), S(rtc_device),
+    D(time_sync_delay_ms), S(rtc_device), S(settings),
 };
 
 static char *trim(char *s)
@@ -156,4 +157,43 @@ int config_load(struct gnssd_config *c, const char *path)
     }
     fclose(f);
     return rc;
+}
+
+int settings_gnss_enabled(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char line[256];
+    int in = 0, depth = -1, on = 0;
+
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof(line), f))
+    {
+        char *k = line;
+        while (*k == ' ')
+            k++;
+        int ind = (int)(k - line);
+        if (*k == '#' || *k == '\n' || !*k)
+            continue;
+        if (in && ind <= depth)
+            in = 0; // the block of gnss: ended
+        if (!in && !strncmp(k, "gnss:", 5))
+        {
+            in = 1;
+            depth = ind;
+            continue;
+        }
+        if (in && !strncmp(k, "enabled:", 8))
+        {
+            char *v = trim(k + 8);
+            char *h = strchr(v, '#');
+            if (h)
+                *h = 0;
+            v = trim(v);
+            on = !strcmp(v, "true") || !strcmp(v, "yes") || !strcmp(v, "on");
+            break;
+        }
+    }
+    fclose(f);
+    return on;
 }

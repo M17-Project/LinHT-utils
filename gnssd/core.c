@@ -117,7 +117,7 @@ static void try_open(struct core *c, double now)
     if (c->health != H_NO_DATA)
         set_health(c, H_STARTING);
     // Any byte also ends the standby of the module, so a new start always
-    // finds it running.
+    // finds it running. With GNSS off, core_tick puts it back in standby.
     c->power = P_ON;
     send_cmd(c, "PQVERNO,R");
     send_cmd(c, "PMTK605");
@@ -173,6 +173,7 @@ int core_standby(struct core *c, double now)
 {
     if (busy(c))
         return -EBUSY;
+    c->want_standby = 1;
     int r = send_cmd(c, "PMTK161,0");
     if (r < 0)
         return r;
@@ -183,6 +184,7 @@ int core_wake(struct core *c, double now)
 {
     if (busy(c))
         return -EBUSY;
+    c->want_standby = 0;
     // The specification: "Sending any data will make the modules exit
     // Standby mode". The version query also refreshes ModuleVersion.
     int r = send_cmd(c, "PQVERNO,R");
@@ -414,6 +416,17 @@ void core_tick(struct core *c, double now)
 {
     if (c->pend.kind != PEND_NONE && !c->pend.done && now >= c->pend.deadline)
         pend_finish(c, c->pend.kind == PEND_COLLECT ? 0 : -ETIMEDOUT);
+    // nobody waits for the answer of the automatic standby: clear it here
+    if (c->pend_auto && c->pend.done)
+    {
+        if (c->pend.result < 0)
+        {
+            core_log(4, "standby: %s, trying again", strerror(-c->pend.result));
+            c->auto_next = now + 10;
+        }
+        core_pend_clear(c);
+        c->pend_auto = 0;
+    }
 
     if (!c->open)
     {
@@ -423,6 +436,15 @@ void core_tick(struct core *c, double now)
     }
     if (c->power == P_STANDBY)
         return;
+    // GNSS off: standby as soon as the module answers (after a start or a
+    // reopen, which wake it)
+    if (c->want_standby && c->last_rx > c->link_since && !busy(c) && now >= c->auto_next)
+    {
+        core_log(6, "GNSS off in the settings, standby");
+        if (core_standby(c, now) == 0)
+            c->pend_auto = 1;
+        return;
+    }
 
     double ref = c->last_rx > c->link_since ? c->last_rx : c->link_since;
     double limit = c->cfg.watchdog_s;

@@ -909,6 +909,83 @@ static int yaml_set(const char *section, const char *key, const char *value,
     return r;
 }
 
+/*
+ * Set "key: value" in a block of the settings: section of settings.yaml
+ * ("settings:" > "  block:" > "    key:"), in place, the comment kept. A
+ * missing key is added to the block, a missing block to the section.
+ */
+static int yaml_set_sub(const char *block, const char *key, const char *value,
+                        const char *comment)
+{
+    char *t = read_file(SETTINGS_FILE), line[200];
+    size_t len, bl = strlen(block), kl = strlen(key);
+    const char *sec, *b = NULL, *at = NULL, *rest = NULL;
+    FILE *o;
+    int r;
+
+    if (!t)
+        return -1;
+    sec = yaml_section(t, "settings", &len);
+    if (!sec) {
+        free(t);
+        return -1;
+    }
+    /* the block: "  block:" in the section */
+    for (const char *l = sec; l < sec + len; l = strchr(l, '\n') + 1) {
+        if (!strchr(l, '\n'))
+            break;
+        if (!strncmp(l, "  ", 2) && l[2] != ' ' && !strncmp(l + 2, block, bl) && l[2 + bl] == ':') {
+            b = strchr(l, '\n') + 1;
+            break;
+        }
+    }
+    if (b) {
+        /* its lines are indented deeper than 2 */
+        for (const char *l = b; l < sec + len; l = strchr(l, '\n') + 1) {
+            const char *k = l, *eol = strchr(l, '\n');
+            if (!eol)
+                break;
+            while (*k == ' ')
+                k++;
+            if (*k != '\n' && *k != '#' && k - l <= 2)
+                break; /* the next block */
+            if (strncmp(k, key, kl) || k[kl] != ':')
+                continue;
+            const char *hash = memchr(k, '#', (size_t)(eol - k));
+            int n = snprintf(line, sizeof(line), "%.*s%s: %s", (int)(k - l), l, key, value);
+            if (hash) {
+                int col = (int)(hash - l);
+                snprintf(line + n, sizeof(line) - (size_t)n, "%*s%.*s",
+                         n < col ? col - n : 1, "", (int)(eol - hash), hash);
+            }
+            at = l;
+            rest = eol;
+            break;
+        }
+        if (!at) { /* a new key, first in the block */
+            int n = snprintf(line, sizeof(line), "    %s: %s", key, value);
+            snprintf(line + n, sizeof(line) - (size_t)n, "%*s%s\n", n < 32 ? 32 - n : 1, "", comment);
+            at = rest = b;
+        }
+    } else { /* a new block, first in the section */
+        int n = snprintf(line, sizeof(line), "  %s:\n    %s: %s", block, key, value);
+        int k = (int)(strrchr(line, '\n') - line) + 1;
+        snprintf(line + n, sizeof(line) - (size_t)n, "%*s%s\n", n - k < 32 ? 32 - (n - k) : 1, "", comment);
+        at = rest = sec;
+    }
+    o = fopen(SETTINGS_TMP, "w");
+    if (!o) {
+        free(t);
+        return -1;
+    }
+    fwrite(t, 1, (size_t)(at - t), o);
+    fputs(line, o);
+    fputs(rest, o);
+    r = fclose(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
+    free(t);
+    return r;
+}
+
 static void tetra_start(int mode)
 {
     int a[2], b[2];
@@ -1058,7 +1135,7 @@ static void tetra_stop(void)
 
 /* ---- screens --------------------------------------------------------- */
 
-enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET };
+enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1159,6 +1236,8 @@ static void cell_status(int i, char *s, size_t n, Color *c)
     case 3:
         if (!gns.ok) {
             snprintf(s, n, "--");
+        } else if (!strcmp(gns.power, "standby")) {
+            snprintf(s, n, "off");
         } else if (gnss_fix()) {
             snprintf(s, n, "%.0f sats", gns.used);
             *c = C_OK;
@@ -1220,12 +1299,133 @@ static void draw_main(void)
 
 static void start_mode(int m);
 
+/*
+ * SETUP: settings of the LinHT, saved in settings.yaml on ESC and applied
+ * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
+ * setting at its start.
+ */
+enum { SU_GNSS, SU_DISP, SU_KBD, SU_BRIGHT, SU_N };
+static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
+static const int su_bright[] = { 32, 64, 128, 192, 255 };
+
+static struct {
+    bool gnss, kbd;
+    int disp, bright; /* indices into su_disp, su_bright */
+    bool gnss0, kbd0;
+    int disp0, bright0;
+    int sel;
+} su;
+
+static int su_nearest(const int *v, int n, int x)
+{
+    int best = 0;
+    for (int i = 1; i < n; i++)
+        if (abs(v[i] - x) < abs(v[best] - x))
+            best = i;
+    return best;
+}
+
+static void setup_open(void)
+{
+    char *t = read_file(SETTINGS_FILE), v[16];
+    char *g = t ? yaml_block(t, "gnss") : NULL;
+    char *d = t ? yaml_block(t, "display") : NULL;
+    char *k = t ? yaml_block(t, "keyboard") : NULL;
+
+    su.gnss = g && yaml_first(g, "enabled", v, sizeof(v)) && !strcmp(v, "true");
+    su.disp = su_nearest(su_disp, 7, (int)yaml_num(d, "timeout", 15));
+    su.kbd = !(k && yaml_first(k, "backlight", v, sizeof(v)) && !strcmp(v, "false"));
+    su.bright = su_nearest(su_bright, 5, (int)yaml_num(k, "brightness", 255));
+    su.gnss0 = su.gnss;
+    su.disp0 = su.disp;
+    su.kbd0 = su.kbd;
+    su.bright0 = su.bright;
+    su.sel = 0;
+    free(g);
+    free(d);
+    free(k);
+    free(t);
+    scr = S_SETUP;
+}
+
+/* Wake or Standby of linht-gnssd, without waiting for its answer */
+static void gnss_power(bool on)
+{
+    if (!bus && sd_bus_open_system(&bus) < 0)
+        return;
+    sd_bus_call_method_async(bus, NULL, GNS, on ? "Wake" : "Standby", NULL, NULL, "");
+    sd_bus_flush(bus);
+}
+
+static void setup_save(void)
+{
+    char v[16];
+    bool ok = true;
+
+    if (su.gnss != su.gnss0) {
+        ok &= yaml_set_sub("gnss", "enabled", su.gnss ? "true" : "false",
+                           "#GNSS receiver on, false keeps it in standby") == 0;
+        gnss_power(su.gnss);
+    }
+    if (su.disp != su.disp0) {
+        snprintf(v, sizeof(v), "%d", su_disp[su.disp]);
+        ok &= yaml_set_sub("display", "timeout", v, "#seconds before auto-off") == 0;
+        cfg.disp_timeout = su_disp[su.disp];
+    }
+    if (su.kbd != su.kbd0)
+        ok &= yaml_set_sub("keyboard", "backlight", su.kbd ? "true" : "false", "#keypad light") == 0;
+    if (su.bright != su.bright0) {
+        snprintf(v, sizeof(v), "%d", su_bright[su.bright]);
+        ok &= yaml_set_sub("keyboard", "brightness", v, "#0..255") == 0;
+    }
+    kbd_backlight_config(su.kbd, su_bright[su.bright]);
+    lcd_backlight(true); /* the keypad with its new brightness */
+    if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0)
+        say(ok ? "saved" : "saving failed");
+}
+
+static void keys_setup(enum key k)
+{
+    int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
+
+    if (k == K_UP || k == K_DOWN) {
+        su.sel = (su.sel + (k == K_UP ? SU_N - 1 : 1)) % SU_N;
+    } else if (d) {
+        switch (su.sel) {
+        case SU_GNSS: su.gnss = !su.gnss; break;
+        case SU_KBD: su.kbd = !su.kbd; break;
+        case SU_DISP: su.disp = su.disp + d < 0 ? 0 : su.disp + d > 6 ? 6 : su.disp + d; break;
+        case SU_BRIGHT: su.bright = su.bright + d < 0 ? 0 : su.bright + d > 4 ? 4 : su.bright + d; break;
+        }
+    } else if (k == K_ESC) {
+        setup_save();
+        scr = S_MAIN;
+    }
+}
+
+static void draw_setup(void)
+{
+    header("SETUP");
+    kv(SU_GNSS, su.sel == SU_GNSS, "GNSS", su.gnss ? C_OK : C_DIM, "%s", su.gnss ? "on" : "off");
+    if (su_disp[su.disp])
+        kv(SU_DISP, su.sel == SU_DISP, "Display off after", C_VAL, "%d s", su_disp[su.disp]);
+    else
+        kv(SU_DISP, su.sel == SU_DISP, "Display off after", C_VAL, "never");
+    kv(SU_KBD, su.sel == SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "%s", su.kbd ? "on" : "off");
+    kv(SU_BRIGHT, su.sel == SU_BRIGHT, "Keypad brightness", C_VAL, "%d%%",
+       su_bright[su.bright] * 100 / 255);
+    footer("</> change  ESC save", NULL);
+}
+
 static void open_cell(int i)
 {
     switch (i) {
     case 0:
         sel_mode = st.mode;
         scr = S_MODES;
+        break;
+    case 6:
+        setup_open();
         break;
     case 7:
         scr = S_SYSTEM;
@@ -1790,6 +1990,7 @@ int main(void)
             case S_TWRITE: keys_twrite(k); break;
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
+            case S_SETUP: keys_setup(k); break;
             }
         }
         if (lit && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
@@ -1824,6 +2025,7 @@ int main(void)
         case S_TWRITE: draw_twrite(); break;
         case S_TSEND: draw_tsend(); break;
         case S_TSET: draw_tset(); break;
+        case S_SETUP: draw_setup(); break;
         }
         EndDrawing();
         if (first_frame) {

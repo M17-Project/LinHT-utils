@@ -1696,6 +1696,24 @@ static time_t mono_s(void)
 	return ts.tv_sec;
 }
 
+// The display backlight, and the keypad's with it, as in linht-menu: on
+// after the first frame, off after the display timeout of settings.yaml
+// without a key (0: never), on again with a key or a received message.
+static int bl_state;			// 0 not lit yet, 1 on, 2 off by the timeout
+static time_t bl_last;			// the last key or message
+static uint8_t bl_timeout = 15; // seconds
+
+// a key or a message: true if it only woke the display
+static bool bl_wake(void)
+{
+	bl_last = mono_s();
+	if (bl_state != 2)
+		return false;
+	lcd_backlight(true);
+	bl_state = 1;
+	return true;
+}
+
 // end the transmission and go back to RX
 static void tx_end(void)
 {
@@ -1745,6 +1763,7 @@ int main(void)
 	}
 	// the keypad backlight follows the display
 	kbd_backlight_config(conf->settings.keyboard.backlight, conf->settings.keyboard.brightness);
+	bl_timeout = conf->settings.display.timeout;
 
 	// settings (clean this up)
 	uint32_t vfo_a_rx_f = conf->channels.vfo_0.rx_freq;
@@ -2059,6 +2078,7 @@ int main(void)
 						disp_state = DISP_MSG;
 						msg_back = DISP_VFO;
 					}
+					bl_wake(); // a message wakes the display
 					redraw_req = 1;
 				}
 
@@ -2086,6 +2106,9 @@ int main(void)
 
 			if (ev.value == KEY_PRESS)
 			{
+				// the first key only wakes the display, PTT also transmits
+				if (bl_wake() && ev.code != KEY_P)
+					continue;
 				if (ev.code == KEY_P)
 				{
 					if (disp_state == DISP_VFO)
@@ -2222,6 +2245,13 @@ int main(void)
 		if (esc_pressed && time(NULL) - esc_start >= 5)
 			break;
 
+		// display and keypad dark after the timeout without a key
+		if (bl_state == 1 && bl_timeout > 0 && mono_s() - bl_last >= bl_timeout)
+		{
+			lcd_backlight(false);
+			bl_state = 2;
+		}
+
 		//'gnss' icon
 		if (gnss_display == 1 && gnss_display_last == 0)
 		{
@@ -2348,11 +2378,11 @@ int main(void)
 			EndDrawing();
 			// the backlight comes on after the first frame, so the change from
 			// linht-menu shows black, not the white of the idle panel
-			static bool lit;
-			if (!lit)
+			if (bl_state == 0)
 			{
 				lcd_backlight(true);
-				lit = true;
+				bl_state = 1;
+				bl_last = mono_s();
 			}
 
 			redraw_req = 0;

@@ -5,6 +5,9 @@
 #include <string.h>
 
 #include "check.h"
+#include <stdlib.h>
+#include <unistd.h>
+
 #include "core.h"
 #include "fixtures.h"
 
@@ -247,6 +250,78 @@ static void test_standby_wake(void)
     CHECK(core_standby(&c, 0) == -ENOTCONN);
 }
 
+// GNSS off in the settings: standby once the module answers, the tick
+// clears the command (nobody waits for it), Wake then works, and a reopen
+// of the tty (which wakes the module) goes back to standby.
+static void test_gnss_off(void)
+{
+    struct core c;
+    setup(&c);
+    c.want_standby = 1;
+    core_tick(&c, 0);
+    CHECK(strstr(F.all, "PMTK161") == NULL); // nothing before the first NMEA
+    run(&c, fx_nofix, 1, 1);
+    CHECK(!strcmp(F.last, "$PMTK161,0*28\r\n") && c.pend_auto);
+    feed_lines(&c, (const char *const[]){ "$PMTK001,161,3*36", NULL }, 1.2);
+    core_tick(&c, 1.5);
+    CHECK(c.power == P_STANDBY && c.pend.kind == PEND_NONE && !c.pend_auto);
+
+    // Wake from the menu: not busy, and it stays on
+    CHECK(core_wake(&c, 10) == 0 && !c.want_standby);
+    feed_lines(&c, fx_nofix, 11);
+    core_pend_clear(&c);
+    run(&c, fx_nofix, 12, 20);
+    CHECK(c.power == P_ON && c.health == H_OK);
+
+    // Standby from the menu, then a reopen: standby again by itself
+    CHECK(core_standby(&c, 21) == 0 && c.want_standby);
+    feed_lines(&c, (const char *const[]){ "$PMTK001,161,3*36", NULL }, 21.1);
+    core_pend_clear(&c);
+    core_link_lost(&c, 22, 0);
+    core_tick(&c, 23); // opens again, the version query wakes the module
+    CHECK(F.opens == 2 && c.power == P_ON);
+    F.last[0] = 0;
+    run(&c, fx_nofix, 24, 24);
+    CHECK(!strcmp(F.last, "$PMTK161,0*28\r\n"));
+
+    // No ACK: cleared, and tried again after 10 s, not at every tick
+    core_tick(&c, 27);
+    CHECK(c.pend.kind == PEND_NONE && c.power == P_ON);
+    int w = F.writes;
+    run(&c, fx_nofix, 28, 36);
+    CHECK(F.writes == w);
+    run(&c, fx_nofix, 37, 38);
+    CHECK(F.writes > w && !strcmp(F.last, "$PMTK161,0*28\r\n"));
+}
+
+static void test_settings(void)
+{
+    static const struct
+    {
+        const char *text;
+        int on;
+    } t[] = {
+        { "settings:\n  gnss:\n    enabled: true   #on\n  rf:\n    x: 1\n", 1 },
+        { "settings:\n  gnss:\n    enabled: false\n", 0 },
+        { "settings:\n  display:\n    enabled: true\n  gnss:\n    x: 1\n", 0 },
+        { "settings:\n  gnss:\n  rf:\n    enabled: true\n", 0 },
+        { "settings:\n  timezone: 2.0\n", 0 },
+    };
+    char path[] = "/tmp/gnssd-settings-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    close(fd);
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+    {
+        FILE *f = fopen(path, "w");
+        fputs(t[i].text, f);
+        fclose(f);
+        CHECK(settings_gnss_enabled(path) == t[i].on);
+    }
+    unlink(path);
+    CHECK(settings_gnss_enabled("/tmp/no-such-settings.yaml") == 0);
+}
+
 static void test_commands(void)
 {
     struct core c;
@@ -380,6 +455,8 @@ void test_core(void)
     test_open_and_feed();
     test_watchdog();
     test_standby_wake();
+    test_gnss_off();
+    test_settings();
     test_commands();
     test_events();
     test_interval();

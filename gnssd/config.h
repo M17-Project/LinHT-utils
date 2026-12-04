@@ -33,6 +33,8 @@ struct gnssd_config
     double time_sync_threshold_s;   // step the system clock above this offset
     double time_sync_delay_ms;      // receiver output delay, start of the second to the first RMC byte
     char rtc_device[32];            // battery-backed RTC, empty = no RTC writes
+
+    char settings[96];              // settings.yaml of the LinHT, empty = receiver always on
 };
 
 enum system_clock_mode { SC_AUTO, SC_OFF, SC_ALWAYS };
@@ -44,5 +46,10 @@ void config_defaults(struct gnssd_config *c);
 // Returns 0 on success, -1 on a syntax error or an unknown key (all lines
 // are still read, the error is printed with the line number).
 int config_load(struct gnssd_config *c, const char *path);
+
+// "enabled" of the "gnss:" block of the LinHT's settings.yaml: 1 for true,
+// 0 for anything else, a missing key or a missing file (GNSS is off by
+// default).
+int settings_gnss_enabled(const char *path);
 
 #endif
