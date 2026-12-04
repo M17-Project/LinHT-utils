@@ -9,6 +9,7 @@
  *   ptt 1 | ptt 0     transmit, receive
  *   freq HZ           receive and transmit frequency
  *   mode tmo | dmo
+ *   sds SSI TEXT      send a text message (SDS) to SSI, an ISSI or a group
  *   quit              also the end of the input
  * Lines on stdout: RX, TX, SYNC, CELL, CALL, CHANNEL, TALK, TEXT, STAT, ERR.
  *
@@ -48,7 +49,9 @@
 #define RF_PLAYBACK "hw:SX1255,1"
 #define AUDIO_DEV "plughw:AUDIO"
 #define TX_MAX_S 180
-#define F_MIN 400000000u
+#define F_MIN 356000000u    /* receive: the PLL of the SX1255 locks down to 356 MHz */
+#define F_MIN_TX 420000000u /* transmit: 420 to 450 MHz only */
+#define F_MAX_TX 450000000u
 #define F_MAX 510000000u
 
 static struct {
@@ -58,7 +61,9 @@ static struct {
     const char *cal;
     bool tone;
 } cfg = {
-    .s = { false, 901, 9999, 1, 2002, 1001, 433475000 },
+    /* MNI 260-1717 (Poland, no convention there yet), group 1000, ISSI =
+     * the DMR ID. Options -c, -u and -g change them. */
+    .s = { false, 260, 1717, 1, 2605336, 1000, 433475000 },
     .mix = -19.5f, .amplitude = 0.8f, .lna = 20, .pga = 24,
     .cal = "/var/lib/linht/factory/tx_cal.yaml",
 };
@@ -67,6 +72,7 @@ static volatile sig_atomic_t quit_sig;
 static atomic_bool rx_run, tx_run, tx_stop, tx_on;
 static atomic_long beat_main, beat_tx, tx_since;
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
+static char sds_text[SDS_MAX + 1]; /* the message being sent */
 
 static long now_s(void)
 {
@@ -588,7 +594,8 @@ static void *tx_thread(void *arg)
 
     p = pcm_open(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, SND_PCM_FORMAT_S32_LE, 2,
                  96000, 1024, 8192, 4096);
-    have_mic = pthread_create(&mt, NULL, mic_thread, NULL) == 0;
+    /* a text message has no speech */
+    have_mic = !cfg.s.sds && pthread_create(&mt, NULL, mic_thread, NULL) == 0;
     if (!p || rf_on() != 0) {
         say("ERR transmitter");
         ok = false;
@@ -635,8 +642,11 @@ static void *tx_thread(void *arg)
         snd_pcm_drop(p);
         snd_pcm_close(p);
     }
+    if (cfg.s.sds)
+        say("SENT %u %s", cfg.s.sds_dst, ok ? "ok" : "FAILED");
     say("TX off, slots %u speech %u empty %u dropped %u underruns %u%s", slots,
         mic.used, mic.empty, mic.dropped, under, ok ? "" : " FAILED");
+    cfg.s.sds = NULL;
     return NULL;
 }
 
@@ -672,7 +682,9 @@ static bool command(char *line)
     char w[8];
 
     if (sscanf(line, "ptt %u", &v) == 1) {
-        if (v && !tx_active) {
+        if (v && !tx_active && (cfg.s.freq < F_MIN_TX || cfg.s.freq > F_MAX_TX)) {
+            say("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
+        } else if (v && !tx_active) {
             rx_stop();
             atomic_store(&tx_stop, false);
             atomic_store(&tx_run, true);
@@ -683,6 +695,29 @@ static bool command(char *line)
             }
         } else if (!v) {
             atomic_store(&tx_stop, true);
+        }
+    } else if (!strncmp(line, "sds ", 4)) {
+        char *end;
+        unsigned long dst = strtoul(line + 4, &end, 10);
+
+        if (tx_active || end == line + 4 || *end != ' ' || !end[1] ||
+            dst == 0 || dst > 0xffffff) {
+            say("ERR sds");
+        } else if (cfg.s.freq < F_MIN_TX || cfg.s.freq > F_MAX_TX) {
+            say("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
+        } else {
+            snprintf(sds_text, sizeof(sds_text), "%s", end + 1);
+            cfg.s.sds = sds_text;
+            cfg.s.sds_dst = (uint32_t)dst;
+            rx_stop();
+            atomic_store(&tx_stop, false);
+            atomic_store(&tx_run, true);
+            tx_active = pthread_create(&tx_t, NULL, tx_thread, NULL) == 0;
+            if (!tx_active) {
+                atomic_store(&tx_run, false);
+                cfg.s.sds = NULL;
+                rx_start();
+            }
         }
     } else if (sscanf(line, "freq %u", &v) == 1) {
         if (v < F_MIN || v > F_MAX || tx_active) {

@@ -22,7 +22,12 @@ struct slots_cfg {
     uint8_t cc;        /* TMO colour code */
     uint32_t src, dst; /* DMO: own SSI and group */
     uint32_t freq;     /* TMO: downlink frequency for SYSINFO, Hz */
+    /* a text message (SDS) instead of a voice call: to sds_dst, Latin-1 */
+    const char *sds;
+    uint32_t sds_dst;
 };
+
+#define SDS_MAX 140 /* characters */
 
 struct slots {
     struct slots_cfg c;
@@ -34,6 +39,9 @@ struct slots {
     int state;
     unsigned count;
     bool stop;
+    /* the message, one bit per byte: TMO the MLE PDU, DMO the layer 3 PDU */
+    uint8_t l3[64 + 8 * SDS_MAX + 64];
+    unsigned l3_bits, sent, nfrag;
 };
 
 void slots_init(struct slots *s, const struct slots_cfg *c, speech_cb cb,

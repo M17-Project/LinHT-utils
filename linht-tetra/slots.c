@@ -8,15 +8,17 @@
 #define TCH_TN 2 /* TMO traffic timeslot */
 #define USAGE 4  /* TMO usage marker */
 
-enum { ST_SETUP, ST_TALK, ST_CEASED, ST_RESERVE, ST_DONE };
+enum { ST_SETUP, ST_TALK, ST_CEASED, ST_RESERVE, ST_DONE, ST_SDS_SETUP, ST_SDS_FRAG };
 /* DMO message types */
-enum { DM_RESERVED = 0, DM_SETUP = 8, DM_OCCUPIED = 13, DM_TX_CEASED = 15 };
+enum { DM_RESERVED = 0, DM_SETUP = 8, DM_OCCUPIED = 13, DM_TX_CEASED = 15, DM_SDS_UDATA = 22 };
 
 static void put(uint8_t *b, unsigned *pos, uint32_t v, unsigned n)
 {
     while (n--)
         b[(*pos)++] = (v >> n) & 1;
 }
+
+static void sds_build(struct slots *s);
 
 void slots_init(struct slots *s, const struct slots_cfg *c, speech_cb cb,
                 void *user)
@@ -34,6 +36,10 @@ void slots_init(struct slots *s, const struct slots_cfg *c, speech_cb cb,
     if (!c->dmo)
         s->fn = 18;
     s->state = ST_SETUP;
+    if (c->sds && c->sds[0]) {
+        sds_build(s);
+        s->state = ST_SDS_SETUP;
+    }
     s->band = (uint8_t)(c->freq / 100000000);
     for (unsigned i = 0; i < 4; i++) {
         long rel = (long)(c->freq % 100000000) - off[i];
@@ -48,6 +54,59 @@ void slots_init(struct slots *s, const struct slots_cfg *c, speech_cb cb,
             s->offset = (uint8_t)i;
         }
     }
+}
+
+/* SDS-TL text (EN 300 392-2 clause 29), ISO 8859-1 */
+static unsigned sdstl_text(uint8_t *b, unsigned pos, const char *t, unsigned n)
+{
+    put(b, &pos, 0x82, 8); /* text messaging, SDS-TL */
+    put(b, &pos, 0, 4);    /* SDS-TRANSFER */
+    put(b, &pos, 0, 2);    /* no delivery report */
+    put(b, &pos, 0, 1);
+    put(b, &pos, 0, 1);    /* no storage */
+    put(b, &pos, 1, 8);    /* message reference */
+    put(b, &pos, 0, 1);    /* no time stamp */
+    put(b, &pos, 1, 7);    /* ISO 8859-1 */
+    for (unsigned i = 0; i < n; i++)
+        put(b, &pos, (uint8_t)t[i], 8);
+    return pos;
+}
+
+static void sds_build(struct slots *s)
+{
+    const char *t = s->c.sds;
+    unsigned n = (unsigned)strlen(t), pos = 0, len_at, data;
+
+    if (n > SDS_MAX)
+        n = SDS_MAX;
+    if (!s->c.dmo) {
+        /* MLE: CMCE, D-SDS-DATA (clause 14.7.1.11), sent in BL-UDATA */
+        put(s->l3, &pos, 2, 4);  /* LLC: BL-UDATA, no FCS */
+        put(s->l3, &pos, 2, 3);  /* MLE: CMCE */
+        put(s->l3, &pos, 15, 5); /* D-SDS-DATA */
+        put(s->l3, &pos, 1, 2);  /* calling party: SSI */
+        put(s->l3, &pos, s->c.src, 24);
+    } else {
+        /* DM-SDS UDATA (EN 300 396-3): SDS message dependent elements */
+        put(s->l3, &pos, 0, 4); /* SDS time remaining */
+        put(s->l3, &pos, 0, 1); /* stand-alone */
+        put(s->l3, &pos, 0, 2); /* priority */
+        put(s->l3, &pos, 0, 1); /* no FCS */
+        put(s->l3, &pos, 0, 1); /* no additional addressing */
+    }
+    put(s->l3, &pos, 3, s->c.dmo ? 4 : 2); /* user defined data 4 */
+    len_at = pos;
+    put(s->l3, &pos, 0, 11);
+    data = pos;
+    pos = sdstl_text(s->l3, pos, t, n);
+    {
+        unsigned p = len_at;
+
+        put(s->l3, &p, pos - data, 11);
+    }
+    if (!s->c.dmo)
+        put(s->l3, &pos, 0, 1); /* no type 3 elements */
+    s->l3_bits = pos;
 }
 
 void slots_stop(struct slots *s)
@@ -79,12 +138,97 @@ static void null_block(uint8_t t1[124])
     put(t1, &pos, 1, 1); /* fill bit */
 }
 
+/*
+ * The next SCH/F block of a TMO SDS (268 bits): MAC-RESOURCE, alone or as
+ * the first fragment, then MAC-FRAG and MAC-END (clause 21.4.3). The rest of
+ * the block is a null PDU. Returns false when nothing is left to send.
+ */
+static bool tmo_sds_block(struct slots *s, uint8_t t1[268])
+{
+    const unsigned left = s->l3_bits - s->sent;
+    unsigned pos = 0, li_at, n, start;
+    bool first = s->sent == 0, last;
+
+    if (!first && left == 0)
+        return false;
+    memset(t1, 0, 268);
+    start = pos;
+    if (first) {
+        put(t1, &pos, 0, 2); /* MAC-RESOURCE */
+        put(t1, &pos, 0, 1); /* fill bits, set below */
+        put(t1, &pos, 0, 1); /* position of grant */
+        put(t1, &pos, 0, 2); /* not encrypted */
+        put(t1, &pos, 0, 1); /* random access flag */
+        li_at = pos;
+        put(t1, &pos, 0, 6);
+        put(t1, &pos, 1, 3); /* address: SSI */
+        put(t1, &pos, s->c.sds_dst, 24);
+        put(t1, &pos, 0, 3); /* no power control, slot granting, channel */
+        last = left + pos <= 268 && (left + pos + 7) / 8 <= 0x3a;
+        if (!last) {
+            /* first fragment: the SDU fills the block, no fill bits */
+            unsigned p = li_at;
+
+            put(t1, &p, 0x3f, 6);
+            n = 268 - pos;
+            memcpy(t1 + pos, s->l3, n);
+            s->sent = n;
+            return true;
+        }
+    } else {
+        last = left + 13 <= 268;
+        put(t1, &pos, 1, 2); /* MAC-FRAG or MAC-END */
+        put(t1, &pos, last, 1);
+        put(t1, &pos, 0, 1); /* fill bits, set below */
+        if (!last) {
+            n = 268 - pos < left ? 268 - pos : left;
+            memcpy(t1 + pos, s->l3 + s->sent, n);
+            s->sent += n;
+            pos += n;
+            if (pos < 268) { /* the end of the message: fill bits */
+                t1[3] = 1;
+                t1[pos] = 1;
+            }
+            return true;
+        }
+        put(t1, &pos, 0, 1); /* position of grant */
+        li_at = pos;
+        put(t1, &pos, 0, 6);
+        put(t1, &pos, 0, 2); /* no slot granting, channel allocation */
+    }
+    memcpy(t1 + pos, s->l3 + s->sent, left);
+    s->sent = s->l3_bits;
+    pos += left;
+    {
+        unsigned li = (pos - start + 7) / 8, p = li_at;
+
+        if (pos - start < li * 8) { /* fill bits up to the octet */
+            t1[first ? 2 : 3] = 1;
+            t1[pos] = 1;
+        }
+        put(t1, &p, li, 6);
+        pos = start + li * 8;
+    }
+    /* null PDU */
+    if (pos + 16 <= 268) {
+        unsigned p = pos;
+
+        put(t1, &p, 0, 2);
+        put(t1, &p, 1, 1);
+        put(t1, &p, 0, 4);
+        put(t1, &p, 2, 6);
+        put(t1, &p, 0, 3);
+        put(t1, &p, 1, 1);
+    }
+    return true;
+}
+
 static void tmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
 {
     const struct slots_cfg *c = &s->c;
     const uint32_t sc =
         tetra_scramb_init(tetra_tmo_colour_code(c->mcc, c->mnc, c->cc));
-    const bool tch = s->tn == TCH_TN && s->fn != 18;
+    const bool tch = s->tn == TCH_TN && s->fn != 18 && s->state != ST_SDS_SETUP;
     uint8_t bb[30], b1[216], b2[216], t5[432], t1[124];
 
     tetra_encode_aach(tch ? (uint16_t)((1u << 12) | (USAGE << 6)) : 0, sc, bb);
@@ -120,7 +264,13 @@ static void tmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
         put(t1, &pos, 0xd70, 12);
         tetra_encode_sch(TETRA_SCH_H, t1, sc, b2);
         tetra_tmo_build_sb(slot, sb, bb, b2);
-    } else if (tch) {
+    } else if (s->state == ST_SDS_SETUP && s->tn == 1 && s->fn != 18 &&
+               s->count >= 18 && tmo_sds_block(s, t5)) {
+        uint8_t f[432];
+
+        tetra_encode_sch(TETRA_SCH_F, t5, sc, f);
+        tetra_tmo_build_ndb(slot, f, bb, f + 216, false);
+    } else if (tch && s->state != ST_SDS_SETUP) {
         speech_slot(s, t5);
         tetra_scramble(t5, 432, sc);
         tetra_tmo_build_ndb(slot, t5, bb, t5 + 216, false);
@@ -204,9 +354,22 @@ static unsigned l3_reserved(uint8_t *b, unsigned remaining)
     return pos;
 }
 
-/* DM synchronisation burst with a DMAC-SYNC */
+/* DM synchronisation burst with a DMAC-SYNC; nfrag > 0: the first of a
+ * fragmented message, then n is what is left and the bits taken are
+ * returned */
+static unsigned dsb_frag(struct slots *s, unsigned type, unsigned countdown,
+                         const uint8_t *l3, unsigned n, unsigned nfrag,
+                         uint8_t slot[SLOT_BITS]);
+
 static void dsb(struct slots *s, unsigned type, unsigned countdown,
                 const uint8_t *l3, unsigned n, uint8_t slot[SLOT_BITS])
+{
+    dsb_frag(s, type, countdown, l3, n, 0, slot);
+}
+
+static unsigned dsb_frag(struct slots *s, unsigned type, unsigned countdown,
+                         const uint8_t *l3, unsigned n, unsigned nfrag,
+                         uint8_t slot[SLOT_BITS])
 {
     uint8_t b[184], sb[120], b2[216], burst[470];
     const uint32_t zero = tetra_scramb_init(0);
@@ -224,16 +387,42 @@ static void dsb(struct slots *s, unsigned type, unsigned countdown,
     put(b, &pos, 0, 10); /* SCH/H from here */
     fillpos = pos;
     put(b, &pos, 0, 1);
-    put(b, &pos, 0, 1); /* not fragmented */
+    put(b, &pos, nfrag > 0, 1); /* fragmented */
+    if (nfrag)
+        put(b, &pos, nfrag, 4);
     put(b, &pos, countdown, 2);
     put_addr(s, b, &pos);
     put(b, &pos, type, 5);
+    if (n > 184 - pos)
+        n = 184 - pos;
     memcpy(b + pos, l3, n);
     pos += n;
     b[fillpos] = fill(b, pos, 184);
     tetra_encode_sch(TETRA_SCH_S, b, zero, sb);
     tetra_encode_sch(TETRA_SCH_H, b + 60, zero, b2);
     tetra_dmo_build_dsb(burst, sb, b2);
+    place(slot, burst);
+    return n;
+}
+
+/* SCH/F with DMAC-FRAG, or DMAC-END for the last part */
+static void dnb_frag(struct slots *s, uint8_t slot[SLOT_BITS])
+{
+    uint8_t b[268], t5[432], burst[470];
+    unsigned pos = 0, n = s->l3_bits - s->sent;
+    bool end = n <= 264;
+
+    if (!end)
+        n = 264;
+    put(b, &pos, 1, 2);
+    put(b, &pos, end, 1);
+    put(b, &pos, 0, 1); /* fill, set below */
+    memcpy(b + pos, s->l3 + s->sent, n);
+    pos += n;
+    s->sent += n;
+    b[3] = fill(b, pos, 268);
+    tetra_encode_sch(TETRA_SCH_F, b, dcc(s), t5);
+    tetra_dmo_build_dnb(burst, t5, t5 + 216, false);
     place(slot, burst);
 }
 
@@ -288,6 +477,32 @@ static bool dmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
 
     memset(slot, 0, SLOT_BITS);
     switch (s->state) {
+    case ST_SDS_SETUP: { /* slots 1 and 3 of two frames, as a call set-up */
+        unsigned head;
+
+        if (s->tn % 2) {
+            if (s->nfrag == 0 && s->count == 0 && s->tn == 1) {
+                /* what does not fit in the DSB goes in SCH/F fragments */
+                head = 184 - (60 + 10 + 1 + 1 + 4 + 2 + 2 + 24 + 2 + 24 + 24 + 5);
+                s->nfrag = s->l3_bits > head ? (s->l3_bits - head + 263) / 264 : 0;
+            }
+            head = dsb_frag(s, DM_SDS_UDATA, 1 - s->count, s->l3, s->l3_bits,
+                            s->nfrag, slot);
+            if (s->tn == 1 && s->count == 0)
+                s->sent = head;
+            return true;
+        }
+        if (s->tn == 4 && ++s->count == 2)
+            s->state = s->sent < s->l3_bits ? ST_SDS_FRAG : ST_DONE;
+        return false;
+    }
+    case ST_SDS_FRAG: /* slot 1 of the next frames, not frame 18 */
+        if (!first || s->fn == 18)
+            return false;
+        dnb_frag(s, slot);
+        if (s->sent >= s->l3_bits)
+            s->state = ST_DONE;
+        return true;
     case ST_SETUP: /* slots 1 and 3 of two frames */
         if (s->tn % 2) {
             dsb(s, DM_SETUP, 1 - s->count, l3, l3_setup(l3), slot);
@@ -343,9 +558,15 @@ bool slots_next(struct slots *s, uint8_t bits[SLOT_BITS], bool *active)
             return false;
         *active = dmo_slot(s, bits);
     } else {
-        if (s->stop && s->tn == 1)
+        if (s->tn == 1 && (s->stop || s->state == ST_DONE))
             return false;
         tmo_slot(s, bits);
+        /* the cell alone for one multiframe, so that receivers are locked
+         * when the message comes */
+        if (s->state == ST_SDS_SETUP && s->tn == 4)
+            s->count++;
+        if (s->state == ST_SDS_SETUP && s->sent >= s->l3_bits && s->l3_bits)
+            s->state = ST_DONE; /* the frame ends, then the transmission */
         *active = true;
     }
     if (++s->tn > 4) {

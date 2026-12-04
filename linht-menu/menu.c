@@ -49,6 +49,7 @@
 
 #include "font6x12.h"
 #include "keypad.h"
+#include "sms_edit.h"
 #include "lcd_backlight.h"
 
 #define W 160
@@ -69,7 +70,9 @@
 #define GPIO_CHIP "/dev/gpiochip0"
 #define SX_RST_PIN 22
 
-#define F_MIN 400000000L
+#define F_MIN 356000000L /* receive: the SX1255 PLL locks down to 356 MHz */
+#define TETRA_CONF "/var/lib/linht/tetra.conf"
+#define SDS_TEXT_MAX 140 /* as linht-tetra sends */
 #define F_MAX 510000000L
 
 /* FART field UI palette (UX.md) */
@@ -666,7 +669,36 @@ static struct {
     bool tx, locked;
     float level;
     char info[4][27];  /* cell or channel, call, talker, text or error */
+    long issi, gssi;   /* own identity and the default group */
+    char sending[SMS_MAX + 1]; /* text message on its way */
+    long sending_dst;
 } tt = { .in = -1, .out = -1 };
+
+static void say(const char *s);
+
+/* text messages go to the database of gui_test, protocol TETRA */
+static void tetra_store(long src, long dst, const char *text, bool read)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    char a[16], b[16];
+
+    snprintf(a, sizeof(a), "%ld", src);
+    snprintf(b, sizeof(b), "%ld", dst);
+    if (sqlite3_open(MSG_DB, &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "INSERT INTO messages (timestamp, protocol, source, destination, "
+                           "meta, message, read) VALUES (?, 'TETRA', ?, ?, NULL, ?, ?)",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, (sqlite3_int64)time(NULL));
+        sqlite3_bind_text(q, 2, a, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, b, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 4, text, -1, SQLITE_STATIC);
+        sqlite3_bind_int(q, 5, read);
+        sqlite3_step(q);
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+}
 
 static bool is_tetra(int m)
 {
@@ -675,7 +707,7 @@ static bool is_tetra(int m)
 
 static void tetra_cmd(const char *fmt, ...)
 {
-    char b[64];
+    char b[256];
     va_list ap;
     int n;
 
@@ -722,13 +754,23 @@ static void tetra_start(int mode)
     snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
     snprintf(lna, sizeof(lna), "%d", (int)cfg.lna);
     snprintf(pga, sizeof(pga), "%d", (int)cfg.pga);
+    /* the identity: tetra.conf, else the defaults of linht-tetra */
+    char *tc = read_file(TETRA_CONF), cell[32], issi[16], gssi[16];
+    snprintf(cell, sizeof(cell), "%d:%d:%d", (int)yaml_num(tc, "mcc", 260),
+             (int)yaml_num(tc, "mnc", 1717), (int)yaml_num(tc, "colour_code", 1));
+    tt.issi = (long)yaml_num(tc, "issi", 2605336);
+    tt.gssi = (long)yaml_num(tc, "gssi", 1000);
+    snprintf(issi, sizeof(issi), "%ld", tt.issi);
+    snprintf(gssi, sizeof(gssi), "%ld", tt.gssi);
+    free(tc);
     tt.pid = fork();
     if (tt.pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
         execl(TETRA_BIN, "linht-tetra", "-m", mode == M_DMO ? "dmo" : "tmo",
-              "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, (char *)NULL);
+              "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, "-c", cell,
+              "-u", issi, "-g", gssi, (char *)NULL);
         _exit(127);
     }
     close(a[0]);
@@ -763,8 +805,26 @@ static void tetra_line(char *l)
         snprintf(tt.info[1], sizeof(tt.info[1]), "%.20s", l + 5);
     } else if (!strncmp(l, "TALK ", 5)) {
         snprintf(tt.info[2], sizeof(tt.info[2]), "%.20s", l + 5);
-    } else if (!strncmp(l, "TEXT ", 5) || !strncmp(l, "ERR ", 4)) {
+    } else if (!strncmp(l, "TEXT ", 5)) {
+        long src, dst;
+        int n = 0;
+
+        /* TEXT src > dst the text */
+        if (sscanf(l + 5, "%ld > %ld %n", &src, &dst, &n) == 2 && n > 0) {
+            tetra_store(src, dst, l + 5 + n, false);
+            snprintf(tt.info[3], sizeof(tt.info[3]), "%ld: %s", src, l + 5 + n);
+            say("message received");
+        }
+    } else if (!strncmp(l, "SENT ", 5)) {
+        bool ok = strstr(l, " ok") != NULL;
+
+        if (ok && tt.sending[0])
+            tetra_store(tt.issi, tt.sending_dst, tt.sending, true);
+        tt.sending[0] = '\0';
+        say(ok ? "message sent" : "sending failed");
+    } else if (!strncmp(l, "ERR ", 4)) {
         snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
+        tt.sending[0] = '\0';
     }
 }
 
@@ -823,7 +883,10 @@ static void tetra_stop(void)
 
 /* ---- screens --------------------------------------------------------- */
 
-enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM };
+enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND };
+
+static sms_edit_t tsms;   /* TETRA text message being written */
+static char tsend_to[10]; /* its destination, digits */
 
 static enum screen scr = S_MAIN;
 static int sel_main;     /* 0..8 */
@@ -1152,7 +1215,7 @@ static void draw_rx(void)
 static void set_freq(long hz)
 {
     if (hz < F_MIN || hz > F_MAX) {
-        say("400-510 MHz only");
+        say("356-510 MHz only");
         return;
     }
     if (tt.tx) {
@@ -1165,6 +1228,93 @@ static void set_freq(long hz)
     else
         sx_tune(hz);
     save_state();
+}
+
+static uint32_t mono_ms(void)
+{
+    return (uint32_t)(now_s() * 1000);
+}
+
+static void keys_twrite(enum key k)
+{
+    char c = 0;
+
+    if (k >= K_0 && k <= K_9)
+        c = (char)('0' + (k - K_0));
+    else if (k == K_STAR)
+        c = '*';
+    else if (k == K_HASH)
+        c = '#';
+    else if (k == K_LEFT)
+        c = '<';
+    if (c) {
+        sms_key(&tsms, c, mono_ms());
+    } else if (k == K_ENT) {
+        sms_commit(&tsms);
+        if (tsms.text[0]) {
+            snprintf(tsend_to, sizeof(tsend_to), "%ld", tt.gssi);
+            scr = S_TSEND;
+        }
+    } else if (k == K_ESC) {
+        sms_commit(&tsms); /* the draft is kept */
+        scr = S_RX;
+    }
+}
+
+static void keys_tsend(enum key k)
+{
+    size_t n = strlen(tsend_to);
+
+    if (k >= K_0 && k <= K_9 && n < 8) {
+        tsend_to[n] = (char)('0' + (k - K_0));
+        tsend_to[n + 1] = '\0';
+    } else if (k == K_LEFT && n) {
+        tsend_to[n - 1] = '\0';
+    } else if (k == K_ESC) {
+        scr = S_TWRITE;
+    } else if (k == K_ENT && n && tt.pid > 0 && !tt.tx && !tt.sending[0]) {
+        tt.sending_dst = atol(tsend_to);
+        snprintf(tt.sending, sizeof(tt.sending), "%s", tsms.text);
+        tetra_cmd("sds %ld %s\n", tt.sending_dst, tsms.text);
+        sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
+        scr = S_RX;
+    }
+}
+
+static void draw_lines(const char *t, int row, int rows, Color c, bool cursor)
+{
+    const int cols = 26;
+    char buf[SMS_MAX + SMS_WORD_MAX + 4], line[32];
+
+    snprintf(buf, sizeof(buf), "%s%s", t, cursor ? "_" : "");
+    int lines = ((int)strlen(buf) + cols - 1) / cols;
+    int first = lines > rows ? lines - rows : 0;
+    for (int i = first; i < lines; i++) {
+        snprintf(line, sizeof(line), "%.*s", cols, buf + i * cols);
+        text(2, 14 + 12 * (row + i - first), c, line);
+    }
+}
+
+static void draw_twrite(void)
+{
+    static const char *const mode[] = { "T9", "abc", "123" };
+    char v[SMS_MAX + SMS_WORD_MAX + 1], n[16];
+
+    header("TETRA SDS");
+    snprintf(n, sizeof(n), "%d/%d", (int)strlen(tsms.text), SDS_TEXT_MAX);
+    text(2, 14, C_OK, mode[tsms.mode]);
+    rtext(158, 14, C_DIM, n);
+    sms_view(&tsms, v, sizeof(v));
+    draw_lines(v, 1, 7, C_TXT, true);
+    footer(sms_word_known(&tsms) ? "ENT ok P1 del # mode ESC" : "no such word, # for abc", NULL);
+}
+
+static void draw_tsend(void)
+{
+    header("SEND?");
+    kv(0, false, "To", C_VAL, "%s%s", tsend_to, atol(tsend_to) == tt.gssi ? " (group)" : "");
+    draw_lines(tsms.text, 1, 7, C_TXT, false);
+    footer("0-9 to  ENT send  ESC back", NULL);
 }
 
 static void keys_rx(enum key k)
@@ -1185,6 +1335,10 @@ static void keys_rx(enum key k)
         if (k == K_ESC && !n) {
             tetra_stop();
             scr = S_MODES;
+            return;
+        }
+        if (k == K_HASH && !n && tt.pid > 0) {
+            scr = S_TWRITE;
             return;
         }
     }
@@ -1337,6 +1491,7 @@ int main(void)
     InitWindow(W, H, "linht-menu");
     SetTargetFPS(10);
     font = make_bitmap_font();
+    sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
     /* the backlight comes on after the first frame (below), so the change
      * from gui_test shows black, not the white of the idle panel */
     bool first_frame = true;
@@ -1366,6 +1521,8 @@ int main(void)
             case S_RX: keys_rx(k); break;
             case S_POWER: keys_power(k); break;
             case S_SYSTEM: if (k == K_ESC) scr = S_MAIN; break;
+            case S_TWRITE: keys_twrite(k); break;
+            case S_TSEND: keys_tsend(k); break;
             }
         }
         if (lit && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
@@ -1378,6 +1535,11 @@ int main(void)
         }
         rx_poll();
         tetra_poll();
+        if (scr == S_TWRITE)
+            sms_tick(&tsms, mono_ms());
+        /* the TETRA program ended: back from its message screens */
+        if ((scr == S_TWRITE || scr == S_TSEND) && tt.pid <= 0)
+            scr = S_RX;
         /* systemd stops the menu when this stays away (WatchdogSec) */
         if (now_s() - wd_last > 1) {
             wd_last = now_s();
@@ -1392,6 +1554,8 @@ int main(void)
         case S_RX: draw_rx(); break;
         case S_POWER: draw_power(); break;
         case S_SYSTEM: draw_system(); break;
+        case S_TWRITE: draw_twrite(); break;
+        case S_TSEND: draw_tsend(); break;
         }
         EndDrawing();
         if (first_frame) {

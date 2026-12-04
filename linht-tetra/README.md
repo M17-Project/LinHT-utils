@@ -9,8 +9,10 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
   `dem.c` is the demodulator. These three have no hardware in them.
 - Without a matching entry in `tx_cal.yaml` the transmitter works with half
   the amplitude and no correction.
-- TMO: a cell 901-9999, colour code 1, speech in timeslot 2. DMO: a group
-  call from 2002 to 1001. These are placeholders, see the options.
+- Identity (options -c, -u, -g): MNI 260-1717, colour code 1, group 1000,
+  own ISSI 2605336 (a DMR ID). TMO: speech in timeslot 2. DMO: a group call.
+- Receives from 356 MHz (where the SX1255 PLL still locks) to 510 MHz,
+  transmits only from 420 to 450 MHz.
 - The transmitter goes off at the end, on SIGTERM, after 180 s and when a
   thread hangs. After a crash linht-tx-off does it, called by linht-menu and
   its service.
