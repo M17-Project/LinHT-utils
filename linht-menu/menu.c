@@ -276,9 +276,43 @@ static struct {
     int disp_timeout;
 } cfg;
 
+/* the lines below "name:" (at any depth) that are indented deeper, as a
+ * copy, or NULL: keys that appear in several blocks, such as timeout */
+static char *yaml_block(const char *txt, const char *name)
+{
+    size_t nl = strlen(name);
+
+    for (const char *l = txt; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL) {
+        const char *k = l;
+        while (*k == ' ')
+            k++;
+        if (strncmp(k, name, nl) || k[nl] != ':')
+            continue;
+        size_t ind = (size_t)(k - l);
+        const char *b = strchr(l, '\n'), *e;
+        if (!b)
+            return NULL;
+        b++;
+        for (e = b; *e;) {
+            const char *c = e;
+            while (*c == ' ')
+                c++;
+            if (*c != '\n' && *c != '#' && (size_t)(c - e) <= ind)
+                break;
+            const char *n = strchr(e, '\n');
+            e = n ? n + 1 : e + strlen(e);
+        }
+        return strndup(b, (size_t)(e - b));
+    }
+    return NULL;
+}
+
 static void load_settings(void)
 {
     char *t = read_file(SETTINGS_FILE);
+    char *disp = t ? yaml_block(t, "display") : NULL;
+    char *kbd = t ? yaml_block(t, "keyboard") : NULL;
+    char v[16];
 
     snprintf(cfg.call, sizeof(cfg.call), "LinHT");
     if (t) {
@@ -296,7 +330,13 @@ static void load_settings(void)
     cfg.lna = yaml_num(t, "lna_gain", 20);
     cfg.pga = yaml_num(t, "pga_gain", 24);
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
-    cfg.disp_timeout = (int)yaml_num(t, "timeout", 15);
+    cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
+    /* the keypad backlight follows the display */
+    kbd_backlight_config(!(kbd && yaml_first(kbd, "backlight", v, sizeof(v)) &&
+                           !strcmp(v, "false")),
+                         (int)yaml_num(kbd, "brightness", 255));
+    free(kbd);
+    free(disp);
     free(t);
 }
 

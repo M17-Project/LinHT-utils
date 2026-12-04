@@ -1729,10 +1729,13 @@ int main(void)
 	signal(SIGINT, on_quit);
 
 	// load settings
+	// other programs have their own sections in settings.yaml (tetra:):
+	// keys this schema does not know are skipped, not an error
 	cyaml_config_t cfg =
 		{
 			.log_level = CYAML_LOG_DEBUG,
 			.mem_fn = cyaml_mem,
+			.flags = CYAML_CFG_IGNORE_UNKNOWN_KEYS,
 		};
 
 	cyaml_err_t err = cyaml_load_file(settings_file, &cfg, &config_schema, (cyaml_data_t **)&conf, NULL);
@@ -1741,6 +1744,8 @@ int main(void)
 		fprintf(stderr, "Failed to load: %s\n", cyaml_strerror(err));
 		return -1;
 	}
+	// the keypad backlight follows the display
+	kbd_backlight_config(conf->settings.keyboard.backlight, conf->settings.keyboard.brightness);
 
 	// settings (clean this up)
 	uint32_t vfo_a_rx_f = conf->channels.vfo_0.rx_freq;
