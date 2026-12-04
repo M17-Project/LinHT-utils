@@ -12,6 +12,7 @@ linht-menu: menu.c keypad.c keypad.h lcd_backlight.h font6x12.h ../tests/gui_tes
 install: all
 	install -D -m 0755 linht-menu $(DESTDIR)$(PREFIX)/bin/linht-menu
 	install -D -m 0644 linht-menu.service $(DESTDIR)/lib/systemd/system/linht-menu.service
+	install -D -m 0644 linht-keypad-dark.service $(DESTDIR)/lib/systemd/system/linht-keypad-dark.service
 	install -D -m 0644 linht-gui-test-menu.conf $(DESTDIR)/lib/systemd/system/linht-gui-test.service.d/50-linht-menu.conf
 
 clean:

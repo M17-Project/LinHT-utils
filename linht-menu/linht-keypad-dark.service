@@ -1,0 +1,17 @@
+# The keypad backlight dark from early boot on. Its PWM channel (TPM4 CH3,
+# 424f0000.pwm) is never written before a program does, and the pad leaves
+# the keypad lit until then. linht-menu and gui_test light it together with
+# the display (lcd_backlight.h). The PWM driver is built into the kernel, so
+# the chip is there before userspace. It is found by its device: the number
+# of pwmchipN depends on the kernel.
+[Unit]
+Description=LinHT keypad backlight off until a program lights it
+DefaultDependencies=no
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for c in /sys/class/pwm/pwmchip*; do case "$$(readlink -f "$$c")" in */424f0000.pwm/*) [ -d "$$c/pwm3" ] || echo 3 > "$$c/export"; echo 50000 > "$$c/pwm3/period"; echo 0 > "$$c/pwm3/duty_cycle"; echo 1 > "$$c/pwm3/enable";; esac; done'
+
+[Install]
+WantedBy=sysinit.target
