@@ -26,9 +26,16 @@ typedef struct
 	char tap_key; // multi-tap key in progress, 0 if none
 	uint8_t tap_n;
 	uint32_t tap_ms;
+	uint16_t max; // characters, at most SMS_MAX
+	bool call;	  // an M17 address: A-Z 0-9 - / . with # or @ALL
 } sms_edit_t;
 
 void sms_init(sms_edit_t *e);
+// with a limit (max <= SMS_MAX) and in the M17 address mode if call
+void sms_init_as(sms_edit_t *e, unsigned max, bool call, const char *text);
+// an M17 address as libm17 encodes it: @ALL, or up to 9 characters
+// A-Z 0-9 - / . with an optional leading #
+bool sms_call_valid(const char *c);
 // a key: '0'..'9', '*', '#' (next mode) or '<' (delete). now is in ms.
 void sms_key(sms_edit_t *e, char key, uint32_t now);
 // take over a multi-tap letter after its time, true if the state changed

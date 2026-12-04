@@ -7,12 +7,40 @@
 #include <t9/dict_en_sorted.h>
 #include <t9/dict_en_offsets.h>
 
+static const char *const call_chars[10] = {
+	"0", "-/.1", "abc2", "def3", "ghi4", "jkl5", "mno6", "pqrs7", "tuv8", "wxyz9"};
 static const char *const tap_chars[10] = {
 	" 0", ".,?!-/'@1", "abc2", "def3", "ghi4", "jkl5", "mno6", "pqrs7", "tuv8", "wxyz9"};
 
 void sms_init(sms_edit_t *e)
 {
 	memset(e, 0, sizeof(*e));
+	e->max = SMS_MAX;
+}
+
+void sms_init_as(sms_edit_t *e, unsigned max, bool call, const char *text)
+{
+	sms_init(e);
+	e->max = (uint16_t)(max < SMS_MAX ? max : SMS_MAX);
+	e->call = call;
+	if (call)
+		e->mode = SMS_ABC;
+	snprintf(e->text, (size_t)e->max + 1, "%s", text ? text : "");
+}
+
+bool sms_call_valid(const char *c)
+{
+	size_t n = strlen(c);
+
+	if (!strcmp(c, "@ALL"))
+		return true;
+	if (n == 0 || n > 9 || (c[0] == '#' && n == 1))
+		return false;
+	for (size_t i = c[0] == '#'; i < n; i++)
+		if (!((c[i] >= 'A' && c[i] <= 'Z') || (c[i] >= '0' && c[i] <= '9') ||
+			  c[i] == '-' || c[i] == '/' || c[i] == '.'))
+			return false;
+	return true;
 }
 
 // the word for the typed code, "" if the dictionary has none
@@ -54,9 +82,9 @@ static void put(sms_edit_t *e, char c)
 {
 	size_t n = strlen(e->text);
 
-	if (n >= SMS_MAX)
+	if (n >= e->max)
 		return;
-	if (c >= 'a' && c <= 'z' && sentence_start(e->text))
+	if (c >= 'a' && c <= 'z' && (e->call || sentence_start(e->text)))
 		c = (char)(c - 'a' + 'A');
 	e->text[n] = c;
 	e->text[n + 1] = 0;
@@ -87,7 +115,7 @@ bool sms_tick(sms_edit_t *e, uint32_t now)
 // next character of a key, or a new one when the key or the time differs
 static void tap(sms_edit_t *e, char key, uint32_t now)
 {
-	const char *set = tap_chars[key - '0'];
+	const char *set = (e->call ? call_chars : tap_chars)[key - '0'];
 	size_t n;
 
 	if (e->tap_key == key && now - e->tap_ms < SMS_TAP_MS)
@@ -109,12 +137,24 @@ void sms_key(sms_edit_t *e, char key, uint32_t now)
 {
 	size_t n;
 
+	if (e->call)
+	{
+		/* addresses: # and @ALL only at the start, then multi-tap */
+		if (key == '#' && !e->text[0])
+			put(e, '#');
+		else if (key == '*' && !e->text[0] && e->max >= 4)
+			snprintf(e->text, sizeof(e->text), "@ALL");
+		else if (key == '<' || (key >= '0' && key <= '9'))
+			goto keys;
+		return;
+	}
 	if (key == '#')
 	{
 		sms_commit(e);
 		e->mode = (enum sms_mode)((e->mode + 1) % 3);
 		return;
 	}
+keys:
 	if (key == '<')
 	{
 		e->tap_key = 0;
@@ -165,7 +205,7 @@ void sms_key(sms_edit_t *e, char key, uint32_t now)
 	}
 	e->tap_key = 0;
 	n = strlen(e->code);
-	if (n < SMS_WORD_MAX && strlen(e->text) + n < SMS_MAX)
+	if (n < SMS_WORD_MAX && strlen(e->text) + n < e->max)
 	{
 		e->code[n] = key;
 		e->code[n + 1] = 0;
@@ -183,7 +223,7 @@ void sms_view(const sms_edit_t *e, char *out, unsigned size)
 	char w[SMS_WORD_MAX + 1];
 
 	snprintf(w, sizeof(w), "%s", cur_word(e));
-	if (w[0] >= 'a' && w[0] <= 'z' && sentence_start(e->text))
+	if (w[0] >= 'a' && w[0] <= 'z' && (e->call || sentence_start(e->text)))
 		w[0] = (char)(w[0] - 'a' + 'A');
 	snprintf(out, size, "%s%s", e->text, w);
 }

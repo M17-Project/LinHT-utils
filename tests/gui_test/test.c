@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/file.h>
 #include <linux/i2c.h>
 #include <linux/i2c-dev.h>
@@ -69,7 +70,8 @@ enum
 	DISP_LIST,	 // the messages, newest first
 	DISP_WRITE,	 // text entry
 	DISP_CONFIRM, // send it?
-	DISP_DELETE	 // delete it?
+	DISP_DELETE, // delete it?
+	DISP_SET	 // M17 settings
 };
 
 uint8_t disp_state = DISP_VFO;
@@ -79,6 +81,7 @@ Font customFont, customFont10, customFont12, customFont38, customFont14;
 // settings
 config_t *conf;
 const char *settings_file = "/usr/share/linht/settings.yaml";
+#define SETTINGS_TMP "/usr/share/linht/settings.yaml.tmp"
 char offs_str[24], can_str[4]; // for M17
 
 // return value
@@ -718,8 +721,179 @@ static void delete_ask(int id, const char *src, const char *text)
 	disp_state = DISP_DELETE;
 }
 
+// ---------------------------------------------------------------------
+// M17 settings: CAN, destination and META. linht-m17-fg starts the flowgraph
+// and applies them between transmissions, without a restart.
+#define M17_LAUNCHER "/usr/bin/linht-m17-fg"
+#define META_TEXT_FILE "/var/lib/linht/m17-meta-text"
+#define META_MAX 52 // M17 Text Data: 4 blocks of 13 bytes
+
+enum { W_SMS, W_DST, W_META }; // what the write screen edits
+static int write_target = W_SMS;
+static const char *const meta_kind[] = {"NONE", "TEXT", "GNSS"};
+static struct
+{
+	int sel, can, meta;
+	char dst[10];
+	char text[META_MAX + 1];
+	bool dirty;
+	char note[27]; // shown in the footer
+} set;
+static bool fg_launcher; // the flowgraph runs through linht-m17-fg
+
+static void meta_text_read(char *out, size_t n)
+{
+	FILE *f = fopen(META_TEXT_FILE, "r");
+
+	out[0] = '\0';
+	if (!f)
+		return;
+	if (fgets(out, (int)n, f))
+		out[strcspn(out, "\n")] = '\0';
+	fclose(f);
+}
+
+static int meta_text_write(const char *t)
+{
+	FILE *f = fopen(META_TEXT_FILE ".tmp", "w");
+
+	if (!f)
+		return -1;
+	fprintf(f, "%s\n", t);
+	if (fclose(f) != 0)
+		return -1;
+	return rename(META_TEXT_FILE ".tmp", META_TEXT_FILE);
+}
+
+/*
+ * Set "key: value" in the vfo_0 block of settings.yaml, in place: the other
+ * lines, the indentation and the comment stay as they are.
+ */
+static int settings_set(const char *key, const char *value)
+{
+	char *buf = NULL, tmp[300];
+	long len;
+	FILE *f = fopen(settings_file, "r");
+	int ret = -1;
+
+	if (!f)
+		return -1;
+	fseek(f, 0, SEEK_END);
+	len = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	buf = malloc((size_t)len + 1);
+	if (!buf || fread(buf, 1, (size_t)len, f) != (size_t)len)
+	{
+		fclose(f);
+		free(buf);
+		return -1;
+	}
+	fclose(f);
+	buf[len] = '\0';
+
+	char *vfo = strstr(buf, "\n  vfo_0:");
+	char *end = vfo ? strstr(vfo + 1, "\n  vfo_1:") : NULL;
+	size_t kl = strlen(key);
+	for (char *l = vfo ? vfo + 1 : NULL; l && (!end || l < end); l = strchr(l, '\n'), l = l ? l + 1 : NULL)
+	{
+		char *k = l;
+
+		while (*k == ' ')
+			k++;
+		if (strncmp(k, key, kl) || k[kl] != ':')
+			continue;
+		char *eol = strchr(l, '\n'), *hash = memchr(k, '#', (size_t)((eol ? eol : buf + len) - k));
+		int col = hash ? (int)(hash - l) : 0;
+		int n = snprintf(tmp, sizeof(tmp), "%.*s%s: %s", (int)(k - l), l, key, value);
+		if (hash)
+			n += snprintf(tmp + n, sizeof(tmp) - (size_t)n, "%*s%.*s", n < col ? col - n : 1, "",
+						  (int)((eol ? eol : buf + len) - hash), hash);
+		FILE *o = fopen(SETTINGS_TMP, "w");
+		if (!o)
+			break;
+		fwrite(buf, 1, (size_t)(l - buf), o);
+		fputs(tmp, o);
+		if (eol)
+			fputs(eol, o);
+		ret = fclose(o) == 0 ? rename(SETTINGS_TMP, settings_file) : -1;
+		break;
+	}
+	free(buf);
+	return ret;
+}
+
+static void set_open(void)
+{
+	const char *m = conf->channels.vfo_0.extra.meta;
+
+	memset(&set, 0, sizeof(set));
+	set.can = conf->channels.vfo_0.extra.can;
+	snprintf(set.dst, sizeof(set.dst), "%s", conf->channels.vfo_0.extra.dst);
+	for (int i = 0; i < 3; i++)
+		if (m && !strcasecmp(m, meta_kind[i]))
+			set.meta = i;
+	meta_text_read(set.text, sizeof(set.text));
+	disp_state = DISP_SET;
+}
+
+static void kill_fg(void);
+
+// keep what changed: settings.yaml, the META text, the running settings
+static void set_close(void)
+{
+	char v[32];
+	bool ok = true;
+
+	if (set.dirty)
+	{
+		snprintf(v, sizeof(v), "%d", set.can);
+		ok &= settings_set("can", v) == 0;
+		snprintf(v, sizeof(v), "\"%s\"", set.dst);
+		ok &= settings_set("dst", v) == 0;
+		snprintf(v, sizeof(v), "\"%s\"", meta_kind[set.meta]);
+		ok &= settings_set("meta", v) == 0;
+		ok &= meta_text_write(set.text) == 0;
+		conf->channels.vfo_0.extra.can = (uint8_t)set.can;
+		free(conf->channels.vfo_0.extra.dst);
+		conf->channels.vfo_0.extra.dst = strdup(set.dst);
+		free(conf->channels.vfo_0.extra.meta);
+		conf->channels.vfo_0.extra.meta = strdup(meta_kind[set.meta]);
+		snprintf(can_str, sizeof(can_str), "%d", set.can);
+		fprintf(stderr, "M17 settings %s: CAN %d, destination %s, META %s\n", ok ? "saved" : "NOT saved",
+				set.can, set.dst, meta_kind[set.meta]);
+		// without linht-m17-fg only a new flowgraph takes them
+		if (!fg_launcher)
+			kill_fg();
+	}
+	disp_state = DISP_VFO;
+}
+
+static void fu_draw_set(void)
+{
+	static const char *const meta_name[] = {"off", "text", "GNSS"};
+	char t[20];
+
+	fu_header("M17 SETUP");
+	for (int r = 0; r < 5; r++)
+		if (r == set.sel)
+			DrawRectangle(0, 14 + 12 * r - 1, RES_X, 12, (Color){0, 70, 170, 255});
+	snprintf(t, sizeof(t), "%d", set.can);
+	fu_kv(0, "CAN", C_VAL, t);
+	fu_kv(1, "Destination", C_VAL, set.dst);
+	fu_kv(2, "META", C_VAL, meta_name[set.meta]);
+	snprintf(t, sizeof(t), "%.13s%s", set.text, strlen(set.text) > 13 ? "." : "");
+	fu_kv(3, "META text", set.text[0] ? C_VAL : C_DIM, set.text[0] ? t : "--");
+	fu_kv(4, "Source", C_DIM, conf->channels.vfo_0.extra.src);
+	if (set.note[0])
+		fu_footer(C_BAR, C_WARN, set.note);
+	else if (set.sel == 0 || set.sel == 2)
+		fu_footer(C_BAR, C_DIM, "</> change  ESC save");
+	else
+		fu_footer(C_BAR, C_DIM, "ENT edit  ESC save");
+}
+
 // keep to what the font has
-static void ascii_only(char *t)
+void ascii_only(char *t)
 {
 	for (; *t; t++)
 		if (*t < 32 || *t > 126)
@@ -782,14 +956,18 @@ static void fu_draw_write(void)
 	static const char *const mode[] = {"T9", "abc", "123"};
 	char v[SMS_MAX + SMS_WORD_MAX + 1], line[40];
 
-	fu_header("WRITE");
-	snprintf(line, sizeof(line), "%d/%d", (int)strlen(sms.text), SMS_MAX);
+	fu_header(write_target == W_DST ? "DEST" : write_target == W_META ? "META TEXT" : "WRITE");
+	snprintf(line, sizeof(line), "%d/%d", (int)strlen(sms.text), sms.max);
 	fu_text(2, 14, C_OK, mode[sms.mode]);
 	fu_rtext(158, 14, C_DIM, line);
 	sms_view(&sms, v, sizeof(v));
 	fu_draw_text_tail(v, 1, 7, C_TXT, true);
-	if (!sms_word_known(&sms))
+	if (write_target == W_DST)
+		fu_footer(C_BAR, C_DIM, "*@ALL #hash ENT ok ESC");
+	else if (!sms_word_known(&sms))
 		fu_footer(C_BAR, C_WARN, "no such word, # for abc");
+	else if (write_target == W_META)
+		fu_footer(C_BAR, C_DIM, "ENT ok P1 del # mode ESC");
 	else
 		fu_footer(C_BAR, C_DIM, "ENT send P1 del # mode ESC");
 }
@@ -1266,6 +1444,31 @@ void m17_send_sms(const char *msg)
 	linht_ctrl_red_led_set(false);
 }
 
+// in the child: the flowgraph, the M17 one through linht-m17-fg if it is there
+static void fg_exec(const char *fg)
+{
+	if (strstr(fg, "som_m17_ptt") && access(M17_LAUNCHER, X_OK) == 0)
+		execlp("python3", "python3", M17_LAUNCHER, fg,
+			   "-o", offs_str,
+			   "-S", conf->channels.vfo_0.extra.src,
+			   "-D", conf->channels.vfo_0.extra.dst,
+			   "-C", can_str,
+			   (char *)NULL);
+	execlp("python", "python", fg,
+		   "-o", offs_str,
+		   "-S", conf->channels.vfo_0.extra.src,
+		   "-D", conf->channels.vfo_0.extra.dst,
+		   "-C", can_str,
+		   (char *)NULL);
+}
+
+// a new flowgraph with the new settings: fg_check() starts it again
+static void kill_fg(void)
+{
+	if (fg_pid > 0)
+		kill(fg_pid, SIGTERM);
+}
+
 void fg_check(void)
 {
 	if (fg_pid <= 0)
@@ -1318,13 +1521,7 @@ void fg_check(void)
 
 		prctl(PR_SET_PDEATHSIG, SIGTERM);
 
-		execlp("python", "python",
-			   conf->channels.vfo_0.fg,
-			   "-o", offs_str,
-			   "-S", conf->channels.vfo_0.extra.src,
-			   "-D", conf->channels.vfo_0.extra.dst,
-			   "-C", can_str,
-			   (char *)NULL);
+		fg_exec(conf->channels.vfo_0.fg);
 
 		fprintf(stderr, "Failed to execute GNU Radio flowgraph\n");
 		exit(EXIT_FAILURE);
@@ -1336,6 +1533,42 @@ static bool msg_key(int code)
 {
 	char k = 0;
 
+	if (disp_state == DISP_VFO && code == KEY_KPASTERISK)
+	{
+		set_open();
+		return true;
+	}
+	if (disp_state == DISP_SET)
+	{
+		set.note[0] = '\0';
+		if (code == KEY_UP && set.sel > 0)
+			set.sel--;
+		else if (code == KEY_DOWN && set.sel < 3)
+			set.sel++;
+		else if ((code == KEY_LEFT || code == KEY_RIGHT) && set.sel == 0)
+		{
+			set.can = (set.can + (code == KEY_RIGHT ? 1 : 15)) % 16;
+			set.dirty = true;
+		}
+		else if ((code == KEY_LEFT || code == KEY_RIGHT) && set.sel == 2)
+		{
+			set.meta = (set.meta + (code == KEY_RIGHT ? 1 : 2)) % 3;
+			set.dirty = true;
+		}
+		else if (code == KEY_ENTER && set.sel == 1)
+		{
+			sms_init_as(&sms, 9, true, set.dst);
+			write_target = W_DST;
+			disp_state = DISP_WRITE;
+		}
+		else if (code == KEY_ENTER && set.sel == 3)
+		{
+			sms_init_as(&sms, META_MAX, false, set.text);
+			write_target = W_META;
+			disp_state = DISP_WRITE;
+		}
+		return true;
+	}
 	if (disp_state == DISP_VFO)
 	{
 		if (code != KEY_BACKSLASH) // '#'
@@ -1356,7 +1589,12 @@ static bool msg_key(int code)
 		else if (code == KEY_LEFT && list_sel > 0)
 			delete_ask(list[list_sel - 1].id, list[list_sel - 1].src, list[list_sel - 1].text);
 		else if (code == KEY_ENTER && list_sel == 0)
+		{
+			if (write_target != W_SMS)
+				sms_init(&sms); // not an address or a META text as message
+			write_target = W_SMS;
 			disp_state = DISP_WRITE;
+		}
 		else if (code == KEY_ENTER && list_open(list[list_sel - 1].id))
 		{
 			msg_back = DISP_LIST;
@@ -1379,7 +1617,24 @@ static bool msg_key(int code)
 		else if (code == KEY_ENTER)
 		{
 			sms_commit(&sms);
-			if (sms.text[0])
+			if (write_target == W_DST && !sms_call_valid(sms.text))
+			{
+				snprintf(set.note, sizeof(set.note), "not an M17 address");
+				disp_state = DISP_SET;
+			}
+			else if (write_target == W_DST)
+			{
+				snprintf(set.dst, sizeof(set.dst), "%s", sms.text);
+				set.dirty = true;
+				disp_state = DISP_SET;
+			}
+			else if (write_target == W_META)
+			{
+				snprintf(set.text, sizeof(set.text), "%s", sms.text);
+				set.dirty = true;
+				disp_state = DISP_SET;
+			}
+			else if (sms.text[0])
 				disp_state = DISP_CONFIRM;
 		}
 		if (k)
@@ -1670,6 +1925,7 @@ int main(void)
 
 	// execute FG, TODO: the parameters are only OK for M17 FG
 	fg_path = conf->channels.vfo_0.fg;
+	fg_launcher = strstr(fg_path, "som_m17_ptt") && access(M17_LAUNCHER, X_OK) == 0;
 	fprintf(stderr, "Executing GNU Radio flowgraph (%s)\n", fg_path);
 
 	snprintf(offs_str, sizeof(offs_str), "%.4f%+.4fj", conf->settings.rf.i_dc, conf->settings.rf.q_dc);
@@ -1696,13 +1952,7 @@ int main(void)
 		close(devnull); // close /dev/null
 
 		prctl(PR_SET_PDEATHSIG, SIGTERM);
-		execlp("python", "python",
-			   fg_path,
-			   "-o", offs_str,
-			   "-S", conf->channels.vfo_0.extra.src,
-			   "-D", conf->channels.vfo_0.extra.dst,
-			   "-C", can_str,
-			   (char *)NULL);
+		fg_exec(fg_path);
 
 		// if execp fails
 		fprintf(stderr, "Failed to execute GNU Radio flowgraph\n");
@@ -1899,12 +2149,21 @@ int main(void)
 					}
 					else if (disp_state == DISP_LIST)
 						disp_state = DISP_VFO;
+					else if (disp_state == DISP_WRITE && write_target != W_SMS)
+					{
+						// an address or META text: not taken
+						sms_init(&sms);
+						write_target = W_SMS;
+						disp_state = DISP_SET;
+					}
 					else if (disp_state == DISP_WRITE)
 					{
 						// the draft is kept
 						sms_commit(&sms);
 						disp_state = DISP_LIST;
 					}
+					else if (disp_state == DISP_SET)
+						set_close();
 					else if (disp_state == DISP_CONFIRM)
 						disp_state = DISP_WRITE;
 					else if (disp_state == DISP_DELETE)
@@ -2079,6 +2338,8 @@ int main(void)
 				fu_draw_confirm();
 			else if (disp_state == DISP_DELETE)
 				fu_draw_delete();
+			else if (disp_state == DISP_SET)
+				fu_draw_set();
 
 			EndDrawing();
 			// the backlight comes on after the first frame, so the change from

@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+'''
+linht-m17-fg: start the M17 flowgraph (som_m17_ptt.py, unchanged) and keep
+its M17 Encoder up to date between transmissions:
+
+  - CAN and destination from settings.yaml (channels.vfo_0.extra)
+  - META from settings.yaml extra.meta: NONE, TEXT (the text in
+    /var/lib/linht/m17-meta-text) or GNSS (position from linht-gnssd, the
+    last known one when there is no fix)
+
+Every transmission starts with values at most UPDATE_S old and keeps them
+until it ends: nothing is changed between SOT and EOT. gui_test sends those
+on ipc:///tmp/ptt_msg.
+
+  linht-m17-fg FLOWGRAPH.py [flowgraph options]
+
+Without the M17 Encoder (another flowgraph, another block name) the
+flowgraph runs as it is, without the updates.
+'''
+import importlib.util
+import inspect
+import math
+import os
+import signal
+import sys
+import threading
+import time
+
+SETTINGS = '/usr/share/linht/settings.yaml'
+META_TEXT = '/var/lib/linht/m17-meta-text'
+PTT = 'ipc:///tmp/ptt_msg'
+UPDATE_S = 2.0
+
+
+def log(*a):
+    print('linht-m17-fg:', *a, file=sys.stderr, flush=True)
+
+
+def load_flowgraph(path):
+    spec = importlib.util.spec_from_file_location('m17_flowgraph', path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.argv = [path] + sys.argv[2:]
+    spec.loader.exec_module(mod)
+    from gnuradio import gr
+    cls = [c for c in vars(mod).values() if inspect.isclass(c) and
+           issubclass(c, gr.top_block) and c is not gr.top_block][0]
+    opts = mod.argument_parser().parse_args(sys.argv[1:])
+    names = inspect.signature(cls.__init__).parameters
+    return cls(**{k: getattr(opts, k) for k in names if hasattr(opts, k)})
+
+
+def find_coder(tb):
+    from gnuradio import m17
+    c = getattr(tb, 'm17_m17_coder_0', None)
+    if c is None:
+        for v in vars(tb).values():
+            if type(v).__name__ == 'm17_coder' or isinstance(v, getattr(m17, 'm17_coder', ())):
+                c = v
+                break
+    return c
+
+
+class Gnss:
+    '''position from linht-gnssd, keeping the last good one'''
+
+    def __init__(self):
+        self.last = None
+        self.props = None
+
+    def read(self):
+        try:
+            if self.props is None:
+                import dbus
+                o = dbus.SystemBus().get_object('org.m17project.linht.Gnss1',
+                                                '/org/m17project/linht/Gnss1')
+                self.props = dbus.Interface(o, 'org.freedesktop.DBus.Properties')
+            g = self.props.GetAll('org.m17project.linht.Gnss1')
+            lat, lon = float(g['Latitude']), float(g['Longitude'])
+            if str(g.get('Fix', 'none')) != 'none' and not (math.isnan(lat) or math.isnan(lon)):
+                self.last = {k: float(g.get(k, math.nan)) for k in
+                             ('Latitude', 'Longitude', 'Altitude', 'Speed', 'Course')}
+        except Exception as e:
+            self.props = None
+            log('GNSS:', e)
+        return self.last
+
+
+def wanted(gnss):
+    '''(can, dst, meta kind, meta value) from the settings'''
+    import yaml
+    from gnuradio.m17 import meta as M
+    with open(SETTINGS) as f:
+        x = yaml.safe_load(f)['channels']['vfo_0']['extra']
+    kind = str(x.get('meta') or 'NONE').upper()
+    meta = ''
+    if kind == 'TEXT':
+        try:
+            with open(META_TEXT, encoding='utf-8') as f:
+                meta = M.meta_text(f.read().strip())
+        except (OSError, ValueError) as e:
+            log('META text:', e)
+    elif kind == 'GNSS':
+        p = gnss.read()
+        if p:
+            valid = M.VALID_LAT_LON
+            alt = p['Altitude']
+            spd, crs = p['Speed'], p['Course']
+            if not math.isnan(alt):
+                valid |= M.VALID_ALTITUDE
+            if not (math.isnan(spd) or math.isnan(crs)):
+                valid |= M.VALID_VELOCITY
+            meta = M.meta_position(p['Latitude'], p['Longitude'],
+                                     0.0 if math.isnan(alt) else alt,
+                                     0.0 if math.isnan(spd) else spd * 3.6,
+                                     0 if math.isnan(crs) else round(crs) % 360,
+                                     M.STATION_HANDHELD, M.SOURCE_OTHER, valid)
+    else:
+        kind = 'NONE'
+    return int(x.get('can') or 0) & 15, str(x.get('dst') or '@ALL'), kind, meta
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit('usage: linht-m17-fg FLOWGRAPH.py [options]')
+    tb = load_flowgraph(sys.argv[1])
+    coder = find_coder(tb)
+    if coder is None:
+        log('no M17 Encoder in the flowgraph, running it without updates')
+
+    stop = threading.Event()
+    tx = threading.Event()
+
+    def on_signal(sig, frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    def ptt_watch():
+        import zmq
+        s = zmq.Context.instance().socket(zmq.SUB)
+        s.setsockopt(zmq.SUBSCRIBE, b'')
+        s.setsockopt(zmq.RCVTIMEO, 500)
+        s.connect(PTT)
+        while not stop.is_set():
+            try:
+                m = s.recv()
+            except zmq.Again:
+                continue
+            if b'SOT' in m:
+                tx.set()
+            elif b'EOT' in m:
+                tx.clear()
+        s.close(0)
+
+    def update():
+        gnss = Gnss()
+        now = None
+        while not stop.wait(UPDATE_S):
+            if tx.is_set():
+                continue
+            try:
+                want = wanted(gnss)
+            except Exception as e:
+                log('settings:', e)
+                continue
+            if want == now or tx.is_set():
+                continue
+            can, dst, kind, meta = want
+            if now is None or (can, dst) != now[:2]:
+                coder.set_can(can)
+                coder.set_dst_id(dst)
+            if now is None or (kind, meta) != now[2:]:
+                coder.set_encr_subtype(M.SUBTYPE_POSITION if kind == 'GNSS' else M.SUBTYPE_TEXT)
+                coder.set_meta(meta)
+            if now is None or kind != now[2] or (can, dst) != now[:2]:
+                log('CAN %d, destination %s, META %s%s' % (can, dst, kind, '' if meta or kind == 'NONE' else ' (nothing yet)'))
+            now = want
+
+    from gnuradio.m17 import meta as M
+    tb.start()
+    threads = [threading.Thread(target=ptt_watch, daemon=True)]
+    if coder is not None:
+        threads.append(threading.Thread(target=update, daemon=True))
+    for t in threads:
+        t.start()
+    while not stop.wait(1):
+        pass
+    tb.stop()
+    tb.wait()
+
+
+if __name__ == '__main__':
+    main()
