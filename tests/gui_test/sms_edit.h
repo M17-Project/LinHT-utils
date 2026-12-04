@@ -1,4 +1,4 @@
-// Text entry with the LinHT keypad: T9, multi-tap (abc) and digits.
+// Text entry with the LinHT keypad: multi-tap (Abc, abc, ABC), digits and T9.
 // No display and no radio code in here, so that it can be tested on a PC.
 #ifndef SMS_EDIT_H
 #define SMS_EDIT_H
@@ -10,11 +10,15 @@
 #define SMS_WORD_MAX 24 // digits of one T9 word
 #define SMS_TAP_MS 900	// a multi-tap letter is taken over after this
 
+// in the order of the # key, the first is the default
 enum sms_mode
 {
-	SMS_T9,
-	SMS_ABC,
-	SMS_123
+	SMS_ABC_CAP, // multi-tap, a capital at the start of a sentence
+	SMS_ABC,	 // multi-tap, lower case
+	SMS_ABC_UP,	 // multi-tap, upper case
+	SMS_123,
+	SMS_T9,		 // a capital at the start of a sentence
+	SMS_MODES
 };
 
 typedef struct
@@ -46,5 +50,7 @@ void sms_commit(sms_edit_t *e);
 void sms_view(const sms_edit_t *e, char *out, unsigned size);
 // false while a T9 code has no word in the dictionary
 bool sms_word_known(const sms_edit_t *e);
+// the name of the mode as shown: "Abc", "abc", "ABC", "123", "T9"
+const char *sms_mode_name(const sms_edit_t *e);
 
 #endif

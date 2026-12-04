@@ -1474,16 +1474,15 @@ static void draw_lines(const char *t, int row, int rows, Color c, bool cursor)
 
 static void draw_twrite(void)
 {
-    static const char *const mode[] = { "T9", "abc", "123" };
     char v[SMS_MAX + SMS_WORD_MAX + 1], n[16];
 
     header("TETRA SDS");
     snprintf(n, sizeof(n), "%d/%d", (int)strlen(tsms.text), SDS_TEXT_MAX);
-    text(2, 14, C_OK, mode[tsms.mode]);
+    text(2, 14, C_OK, sms_mode_name(&tsms));
     rtext(158, 14, C_DIM, n);
     sms_view(&tsms, v, sizeof(v));
     draw_lines(v, 1, 7, C_TXT, true);
-    footer(sms_word_known(&tsms) ? "ENT ok P1 del # mode ESC" : "no such word, # for abc", NULL);
+    footer(sms_word_known(&tsms) ? "ENT ok P1 del # mode ESC" : "no such word, # for Abc", NULL);
 }
 
 static void draw_tsend(void)

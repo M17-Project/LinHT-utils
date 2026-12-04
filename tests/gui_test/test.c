@@ -953,19 +953,18 @@ static void fu_draw_text_tail(const char *t, int row, int rows, Color c, bool cu
 
 static void fu_draw_write(void)
 {
-	static const char *const mode[] = {"T9", "abc", "123"};
 	char v[SMS_MAX + SMS_WORD_MAX + 1], line[40];
 
 	fu_header(write_target == W_DST ? "DEST" : write_target == W_META ? "META TEXT" : "WRITE");
 	snprintf(line, sizeof(line), "%d/%d", (int)strlen(sms.text), sms.max);
-	fu_text(2, 14, C_OK, mode[sms.mode]);
+	fu_text(2, 14, C_OK, sms_mode_name(&sms));
 	fu_rtext(158, 14, C_DIM, line);
 	sms_view(&sms, v, sizeof(v));
 	fu_draw_text_tail(v, 1, 7, C_TXT, true);
 	if (write_target == W_DST)
 		fu_footer(C_BAR, C_DIM, "*@ALL #hash ENT ok ESC");
 	else if (!sms_word_known(&sms))
-		fu_footer(C_BAR, C_WARN, "no such word, # for abc");
+		fu_footer(C_BAR, C_WARN, "no such word, # for Abc");
 	else if (write_target == W_META)
 		fu_footer(C_BAR, C_DIM, "ENT ok P1 del # mode ESC");
 	else

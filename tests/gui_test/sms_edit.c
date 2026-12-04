@@ -24,7 +24,7 @@ void sms_init_as(sms_edit_t *e, unsigned max, bool call, const char *text)
 	e->max = (uint16_t)(max < SMS_MAX ? max : SMS_MAX);
 	e->call = call;
 	if (call)
-		e->mode = SMS_ABC;
+		e->mode = SMS_ABC_UP; // addresses are upper case
 	snprintf(e->text, (size_t)e->max + 1, "%s", text ? text : "");
 }
 
@@ -78,13 +78,21 @@ static bool sentence_start(const char *t)
 	return n == 0 || t[n - 1] == '.' || t[n - 1] == '?' || t[n - 1] == '!';
 }
 
+// whether the next letter is a capital
+static bool capital(const sms_edit_t *e)
+{
+	if (e->call || e->mode == SMS_ABC_UP)
+		return true;
+	return (e->mode == SMS_ABC_CAP || e->mode == SMS_T9) && sentence_start(e->text);
+}
+
 static void put(sms_edit_t *e, char c)
 {
 	size_t n = strlen(e->text);
 
 	if (n >= e->max)
 		return;
-	if (c >= 'a' && c <= 'z' && (e->call || sentence_start(e->text)))
+	if (c >= 'a' && c <= 'z' && capital(e))
 		c = (char)(c - 'a' + 'A');
 	e->text[n] = c;
 	e->text[n + 1] = 0;
@@ -151,7 +159,7 @@ void sms_key(sms_edit_t *e, char key, uint32_t now)
 	if (key == '#')
 	{
 		sms_commit(e);
-		e->mode = (enum sms_mode)((e->mode + 1) % 3);
+		e->mode = (enum sms_mode)((e->mode + 1) % SMS_MODES);
 		return;
 	}
 keys:
@@ -184,7 +192,7 @@ keys:
 		put(e, key);
 		return;
 	}
-	if (e->mode == SMS_ABC)
+	if (e->mode != SMS_T9)
 	{
 		tap(e, key, now);
 		return;
@@ -223,7 +231,14 @@ void sms_view(const sms_edit_t *e, char *out, unsigned size)
 	char w[SMS_WORD_MAX + 1];
 
 	snprintf(w, sizeof(w), "%s", cur_word(e));
-	if (w[0] >= 'a' && w[0] <= 'z' && (e->call || sentence_start(e->text)))
+	if (w[0] >= 'a' && w[0] <= 'z' && capital(e))
 		w[0] = (char)(w[0] - 'a' + 'A');
 	snprintf(out, size, "%s%s", e->text, w);
+}
+
+const char *sms_mode_name(const sms_edit_t *e)
+{
+	static const char *const name[SMS_MODES] = {"Abc", "abc", "ABC", "123", "T9"};
+
+	return e->mode < SMS_MODES ? name[e->mode] : "?";
 }
