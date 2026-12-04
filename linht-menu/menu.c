@@ -51,6 +51,7 @@
 #include "keypad.h"
 #include "sms_edit.h"
 #include "lcd_backlight.h"
+#include "spectrum.h"
 
 #define W 160
 #define H 128
@@ -85,6 +86,7 @@ static const Color C_VAL = { 80, 230, 255, 255 };
 static const Color C_OK = { 60, 255, 60, 255 };
 static const Color C_WARN = { 255, 200, 0, 255 };
 static const Color C_BAD = { 255, 60, 50, 255 };
+static const Color C_GRID = { 70, 70, 70, 255 };
 
 /* ---- drawing --------------------------------------------------------- */
 
@@ -357,7 +359,8 @@ static const struct {
 static struct {
     int mode;
     long freq[M_COUNT];
-} st = { M_M17, { 433475000, 433500000, 432200000, 432200000, 433625000, 433625000 } };
+    long f_spec; /* centre of the spectrum screen */
+} st = { M_M17, { 433475000, 433500000, 432200000, 432200000, 433625000, 433625000 }, 433475000 };
 
 static void load_state(void)
 {
@@ -374,6 +377,9 @@ static void load_state(void)
         if (f >= F_MIN && f <= F_MAX)
             st.freq[i] = f;
     }
+    long fs = (long)yaml_num(t, "f_spec", st.f_spec);
+    if (fs >= F_MIN && fs <= F_MAX)
+        st.f_spec = fs;
     free(t);
 }
 
@@ -383,9 +389,9 @@ static void save_state(void)
 
     if (!f)
         return;
-    fprintf(f, "mode: %d\nf_m17: %ld\nf_fm: %ld\nf_usb: %ld\nf_lsb: %ld\nf_tetra: %ld\nf_dmo: %ld\n",
+    fprintf(f, "mode: %d\nf_m17: %ld\nf_fm: %ld\nf_usb: %ld\nf_lsb: %ld\nf_tetra: %ld\nf_dmo: %ld\nf_spec: %ld\n",
             st.mode, st.freq[M_M17], st.freq[M_FM], st.freq[M_USB],
-            st.freq[M_LSB], st.freq[M_TETRA], st.freq[M_DMO]);
+            st.freq[M_LSB], st.freq[M_TETRA], st.freq[M_DMO], st.f_spec);
     fclose(f);
     rename(STATE_FILE ".tmp", STATE_FILE);
 }
@@ -573,13 +579,12 @@ static void sx_tune(long f)
     sx1255_set_tx_freq(hz);
 }
 
-static int rf_rx_open(long f)
+/* the receiver from a reset: a rate change alone leaves the decimation
+ * filters of the SX1255 half set up (the spectrum showed it at 125 kHz) */
+static void rf_rx_config(long f, sx1255_rate_t rate)
 {
-    system("systemctl stop linht-zmq-proxy.service");
-    if (sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0)
-        return -1;
     sx1255_reset();
-    sx1255_set_rate(SX1255_RATE_500K);
+    sx1255_set_rate(rate);
     sx_tune(f);
     sx1255_set_lna_gain((uint8_t)cfg.lna);
     sx1255_set_pga_gain((uint8_t)cfg.pga);
@@ -587,6 +592,14 @@ static int rf_rx_open(long f)
     sx1255_enable_tx_pa(false);
     sx1255_enable_tx(false);
     sx1255_enable_rx(true);
+}
+
+static int rf_rx_open(long f)
+{
+    system("systemctl stop linht-zmq-proxy.service");
+    if (sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0)
+        return -1;
+    rf_rx_config(f, SX1255_RATE_500K);
     linht_ctrl_pa_enable_set(false);
     linht_ctrl_tx_rx_switch_set(false);
     if (linht_ctrl_atten_init() == 0) {
@@ -1135,7 +1148,7 @@ static void tetra_stop(void)
 
 /* ---- screens --------------------------------------------------------- */
 
-enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP };
+enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1178,6 +1191,9 @@ static void header(const char *title)
         rtext(bx, 0, C_DIM, "--");
         bx -= 2 * FW;
     }
+    /* no icon while GNSS is off (standby) */
+    if (gns.ok && !strcmp(gns.power, "standby"))
+        return;
     Color sc = !gns.ok || !strcmp(gns.power, "off") ? C_DIM : gnss_fix() ? C_OK : C_WARN;
     int sx = bx - 3 - 10;
     for (int r = 0; r < 10; r++)
@@ -1249,6 +1265,14 @@ static void cell_status(int i, char *s, size_t n, Color *c)
             *c = C_WARN;
         }
         break;
+    case 4:
+        snprintf(s, n, "%d.%03d", (int)(st.f_spec / 1000000 % 1000), (int)(st.f_spec / 1000 % 1000));
+        *c = C_VAL;
+        break;
+    case 6:
+        snprintf(s, n, "GNSS %s", gns.ok && strcmp(gns.power, "standby") ? "on" : "off");
+        *c = C_VAL;
+        break;
     case 7:
         snprintf(s, n, "%.8s", image_version());
         *c = C_VAL;
@@ -1298,6 +1322,198 @@ static void draw_main(void)
 }
 
 static void start_mode(int m);
+
+/*
+ * SPECTRUM: the receive spectrum around st.f_spec. The menu takes the
+ * SX1255 as for FM and SSB (zmq_proxy stopped, receive only), the span is
+ * its sample rate. A curve on top, a waterfall below, the scale follows the
+ * noise floor. spectrum.c reads and transforms the samples.
+ */
+static const struct {
+    sx1255_rate_t rate;
+    long hz;
+    const char *name;
+} spans[] = {
+    { SX1255_RATE_500K, 500000, "500k" },
+    { SX1255_RATE_250K, 250000, "250k" },
+    { SX1255_RATE_125K, 125000, "125k" },
+};
+#define SP_Y 26  /* the drawing area, below line 1 */
+#define SP_H 88
+#define WF_ROWS SP_H /* waterfall history, the full height */
+#define SPEC_RANGE 50.0f /* dB from the bottom to the top of the scale */
+static int span_idx;
+static float spec_db[SPEC_W], spec_floor;
+/* the bottom of the scale, a multiple of 10 dB: it moves in whole steps and
+ * only when the noise floor leaves its band, so that the grid stays still */
+static float spec_lo;
+static bool spec_have;
+static uint8_t wf[WF_ROWS][SPEC_W];
+static int spec_view; /* # key: 0 both, 1 the curve only, 2 the waterfall only */
+static char spec_entry[16];
+
+static void spec_restart(void)
+{
+    spec_stop();
+    rf_rx_config(st.f_spec, spans[span_idx].rate);
+    spec_have = false;
+    if (spec_start(span_idx) != 0)
+        say("receiver busy");
+}
+
+static void spec_open(void)
+{
+    if (rf_rx_open(st.f_spec) != 0) {
+        rf_close();
+        say("no receiver");
+        return;
+    }
+    memset(wf, 0, sizeof(wf));
+    spec_entry[0] = '\0';
+    spec_restart();
+    scr = S_SPEC;
+}
+
+static void spec_close(void)
+{
+    spec_stop();
+    rf_close();
+    save_state();
+    scr = S_MAIN;
+}
+
+static void spec_tune(long hz)
+{
+    if (hz < F_MIN || hz > F_MAX) {
+        say("356-510 MHz only");
+        return;
+    }
+    st.f_spec = hz;
+    sx_tune(hz);
+}
+
+static void keys_spec(enum key k)
+{
+    size_t n = strlen(spec_entry);
+
+    if (n) { /* a frequency being typed, as on the radio screen */
+        if (k >= K_0 && k <= K_9 && n < 10) {
+            spec_entry[n] = (char)('0' + (k - K_0));
+            spec_entry[n + 1] = '\0';
+        } else if (k == K_STAR && !strchr(spec_entry, '.') && n < 10) {
+            spec_entry[n] = '.';
+            spec_entry[n + 1] = '\0';
+        } else if (k == K_LEFT) {
+            spec_entry[n - 1] = '\0';
+        } else if (k == K_ESC) {
+            spec_entry[0] = '\0';
+        } else if (k == K_ENT) {
+            double mhz = atof(spec_entry);
+            if (!strchr(spec_entry, '.') && mhz >= 1000) /* typed in kHz */
+                mhz /= 1000.0;
+            spec_tune(llround(mhz * 1e6));
+            spec_entry[0] = '\0';
+        }
+        return;
+    }
+    switch (k) {
+    case K_UP: spec_tune(st.f_spec + steps[step_idx]); break;
+    case K_DOWN: spec_tune(st.f_spec - steps[step_idx]); break;
+    case K_LEFT: if (step_idx > 0) step_idx--; break;
+    case K_RIGHT: if (step_idx < (int)(sizeof(steps) / sizeof(steps[0])) - 1) step_idx++; break;
+    case K_STAR:
+        span_idx = (span_idx + 1) % (int)(sizeof(spans) / sizeof(spans[0]));
+        spec_restart();
+        break;
+    case K_HASH: spec_view = (spec_view + 1) % 3; break;
+    case K_ESC: spec_close(); break;
+    default:
+        if (k >= K_0 && k <= K_9) {
+            spec_entry[0] = (char)('0' + (k - K_0));
+            spec_entry[1] = '\0';
+        }
+        break;
+    }
+}
+
+static int cmp_float(const void *a, const void *b)
+{
+    float x = *(const float *)a, y = *(const float *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* waterfall colours: black, blue, cyan, yellow, red */
+static Color wf_color(int v)
+{
+    static const Color p[5] = { { 0, 0, 0, 255 }, { 0, 0, 200, 255 }, { 0, 220, 255, 255 },
+                                { 255, 230, 0, 255 }, { 255, 30, 0, 255 } };
+    float x = v / 64.0f;
+    int i = x >= 4 ? 3 : (int)x;
+    float f = x - i;
+    return (Color){ (unsigned char)(p[i].r + f * (p[i + 1].r - p[i].r)),
+                    (unsigned char)(p[i].g + f * (p[i + 1].g - p[i].g)),
+                    (unsigned char)(p[i].b + f * (p[i + 1].b - p[i].b)), 255 };
+}
+
+static void draw_spec(void)
+{
+    char t[32];
+    /* the curve and the waterfall: together, or one of them on the full height */
+    int gr_h = spec_view == 0 ? 44 : spec_view == 1 ? SP_H : 0;
+    int gr_y = SP_Y, wf_y = SP_Y + (gr_h ? gr_h + 1 : 0), wf_h = SP_Y + SP_H - wf_y;
+
+    header("SPECTRUM");
+    if (spec_take(spec_db)) {
+        float sorted[SPEC_W];
+        memcpy(sorted, spec_db, sizeof(sorted));
+        qsort(sorted, SPEC_W, sizeof(float), cmp_float);
+        float med = sorted[SPEC_W / 2];
+        spec_floor = spec_have ? 0.9f * spec_floor + 0.1f * med : med;
+        float want = floorf((spec_floor - 3) / 10) * 10;
+        if (!spec_have || spec_floor < spec_lo + 1 || spec_floor > spec_lo + 16)
+            spec_lo = want;
+        spec_have = true;
+        memmove(wf[1], wf[0], sizeof(wf) - sizeof(wf[0]));
+        for (int c = 0; c < SPEC_W; c++) {
+            float v = (spec_db[c] - spec_lo) / SPEC_RANGE * 255;
+            wf[0][c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+    }
+    if (spec_entry[0]) {
+        snprintf(t, sizeof(t), "%s_", spec_entry);
+        text(2, 14, C_WARN, t);
+    } else {
+        snprintf(t, sizeof(t), "%ld.%04ld %s", st.f_spec / 1000000, st.f_spec / 100 % 10000,
+                 spans[span_idx].name);
+        text(2, 14, C_VAL, t);
+    }
+    if (spec_have) {
+        /* grid: every 10 dB of the scale, dotted */
+        for (int v = 10; gr_h && v < SPEC_RANGE; v += 10) {
+            int y = gr_y + gr_h - (int)(v / SPEC_RANGE * gr_h);
+            for (int x = 0; x < SPEC_W; x += 3)
+                DrawPixel(x, y, C_GRID);
+        }
+        /* the curve, column to column */
+        int prev = 0;
+        for (int c = 0; gr_h && c < SPEC_W; c++) {
+            float h = (spec_db[c] - spec_lo) / SPEC_RANGE * gr_h;
+            int y = gr_y + gr_h - (h < 0 ? 0 : h > gr_h ? gr_h : (int)h);
+            if (c)
+                DrawLine(c - 1, prev, c, y, C_VAL);
+            prev = y;
+        }
+    }
+    /* grid: a quarter, the middle and three quarters of the span */
+    for (int q = 1; q <= 3; q++)
+        for (int y = SP_Y; y < SP_Y + SP_H; y += 3)
+            DrawPixel(q * SPEC_W / 4, y, C_GRID);
+    for (int r = 0; r < wf_h; r++)
+        for (int c = 0; c < SPEC_W; c++)
+            if (wf[r][c])
+                DrawPixel(c, wf_y + r, wf_color(wf[r][c]));
+    footer(spec_entry[0] ? "* .  ENT tune  ESC cancel" : "* span  # view  </> step", NULL);
+}
 
 /*
  * SETUP: settings of the LinHT, saved in settings.yaml on ESC and applied
@@ -1423,6 +1639,9 @@ static void open_cell(int i)
     case 0:
         sel_mode = st.mode;
         scr = S_MODES;
+        break;
+    case 4:
+        spec_open();
         break;
     case 6:
         setup_open();
@@ -1991,6 +2210,7 @@ int main(void)
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
             case S_SETUP: keys_setup(k); break;
+            case S_SPEC: keys_spec(k); break;
             }
         }
         if (lit && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
@@ -2026,6 +2246,7 @@ int main(void)
         case S_TSEND: draw_tsend(); break;
         case S_TSET: draw_tset(); break;
         case S_SETUP: draw_setup(); break;
+        case S_SPEC: draw_spec(); break;
         }
         EndDrawing();
         if (first_frame) {
@@ -2034,6 +2255,10 @@ int main(void)
         }
     }
 
+    /* the spectrum first: rx_stop hands the SX1255 back to zmq_proxy,
+     * which cannot open the sound card while the spectrum holds it */
+    if (scr == S_SPEC)
+        spec_close();
     rx_stop();
     if (tt.pid > 0)
         tetra_stop();
