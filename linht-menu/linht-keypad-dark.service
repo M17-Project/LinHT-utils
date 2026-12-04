@@ -11,6 +11,8 @@ Before=sysinit.target
 
 [Service]
 Type=oneshot
+# once per boot, also when sysinit.target is pulled in again
+RemainAfterExit=yes
 ExecStart=/bin/sh -c 'for c in /sys/class/pwm/pwmchip*; do case "$$(readlink -f "$$c")" in */424f0000.pwm/*) [ -d "$$c/pwm3" ] || echo 3 > "$$c/export"; echo 50000 > "$$c/pwm3/period"; echo 0 > "$$c/pwm3/duty_cycle"; echo 1 > "$$c/pwm3/enable";; esac; done'
 
 [Install]

@@ -228,7 +228,10 @@ static void tmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
     const uint32_t sc =
         tetra_scramb_init(tetra_tmo_colour_code(c->mcc, c->mnc, c->cc));
     const uint8_t tch_tn = c->tn >= 2 && c->tn <= 4 ? c->tn : 2;
-    const bool tch = s->tn == tch_tn && s->fn != 18 && s->state != ST_SDS_SETUP;
+    /* speech only in a call: an SDS ends mid-frame (ST_DONE), the rest of
+     * that frame must not carry a traffic slot */
+    const bool call = !(c->sds && c->sds[0]);
+    const bool tch = call && s->tn == tch_tn && s->fn != 18;
     uint8_t bb[30], b1[216], b2[216], t5[432], t1[124];
 
     tetra_encode_aach(tch ? (uint16_t)((1u << 12) | (USAGE << 6)) : 0, sc, bb);
@@ -270,7 +273,7 @@ static void tmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
 
         tetra_encode_sch(TETRA_SCH_F, t5, sc, f);
         tetra_tmo_build_ndb(slot, f, bb, f + 216, false);
-    } else if (tch && s->state != ST_SDS_SETUP) {
+    } else if (tch) {
         speech_slot(s, t5);
         tetra_scramble(t5, 432, sc);
         tetra_tmo_build_ndb(slot, t5, bb, t5 + 216, false);
