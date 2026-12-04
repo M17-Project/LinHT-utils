@@ -30,6 +30,8 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
   settings.yaml. DMO: a group call.
 - Receives from 356 MHz (where the SX1255 PLL still locks) to 510 MHz,
   transmits only from 420 to 450 MHz.
-- The transmitter goes off at the end, on SIGTERM, after 180 s and when a
-  thread hangs. After a crash linht-tx-off does it, called by linht-menu and
+- The transmitter goes off at the end, on SIGTERM, after 180 s, when a
+  thread hangs, and at any key pressed after the transmission started (a
+  local stop that works also when nothing else reads the keypad). After a
+  crash linht-tx-off does it, called by linht-menu and
   its service.

@@ -14,10 +14,15 @@
  * Lines on stdout: RX, TX, SYNC, CELL, CALL, CHANNEL, TALK, TEXT, STAT, ERR.
  *
  * The transmitter is switched off when the program ends, on SIGTERM, after
- * TX_MAX_S and when one of its threads hangs.
+ * TX_MAX_S, when one of its threads hangs, and at a press of any key of the
+ * LinHT after the transmission was started: the local stop also works when
+ * nothing else reads the keypad.
  */
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
 #include <complex.h>
 #include <errno.h>
 #include <math.h>
@@ -75,6 +80,7 @@ static struct {
 static volatile sig_atomic_t quit_sig;
 static atomic_bool rx_run, tx_run, tx_stop, tx_on;
 static atomic_long beat_main, beat_tx, tx_since;
+static atomic_llong tx_req_us; /* when the transmission was asked for */
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
 static char sds_text[SDS_MAX + 1]; /* the message being sent */
 
@@ -84,6 +90,14 @@ static long now_s(void)
 
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec;
+}
+
+static long long mono_us(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1079,6 +1093,40 @@ static void on_signal(int s)
     quit_sig = s;
 }
 
+/*
+ * The local stop: a key pressed after the transmission was asked for ends
+ * it. The press that started it (PTT in the menu) is older and does not
+ * count. The keypad is shared, the menu still gets every key.
+ */
+#define KEYPAD "/dev/input/keypad"
+
+static void *keypad_thread(void *arg)
+{
+    struct input_event ev;
+    int clk = CLOCK_MONOTONIC;
+    int fd = open(KEYPAD, O_RDONLY | O_CLOEXEC);
+
+    (void)arg;
+    if (fd < 0) {
+        say("ERR %s: no local stop", KEYPAD);
+        return NULL;
+    }
+    ioctl(fd, EVIOCSCLOCKID, &clk); /* the times of mono_us() */
+    while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+        long long t = (long long)ev.input_event_sec * 1000000 + ev.input_event_usec;
+
+        if (ev.type != EV_KEY || ev.value != 1)
+            continue; /* presses only, no releases or repeats */
+        if (atomic_load(&tx_run) && !atomic_load(&tx_stop) &&
+            t > atomic_load(&tx_req_us)) {
+            atomic_store(&tx_stop, true);
+            say("TX stopped by key %u", ev.code);
+        }
+    }
+    close(fd);
+    return NULL;
+}
+
 static bool command(char *line)
 {
     unsigned v;
@@ -1091,6 +1139,7 @@ static bool command(char *line)
             say("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
         } else if (v && !tx_active) {
             rx_stop();
+            atomic_store(&tx_req_us, mono_us());
             atomic_store(&tx_stop, false);
             atomic_store(&tx_run, true);
             tx_active = pthread_create(&tx_t, NULL, tx_thread, NULL) == 0;
@@ -1117,6 +1166,7 @@ static bool command(char *line)
             cfg.s.sds = sds_text;
             cfg.s.sds_dst = (uint32_t)dst;
             rx_stop();
+            atomic_store(&tx_req_us, mono_us());
             atomic_store(&tx_stop, false);
             atomic_store(&tx_run, true);
             tx_active = pthread_create(&tx_t, NULL, tx_thread, NULL) == 0;
@@ -1167,7 +1217,7 @@ int main(int argc, char **argv)
     size_t len = 0;
     int opt, ret = 0;
     bool go = true;
-    pthread_t wt, st;
+    pthread_t wt, st, kt;
 
     while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPt:")) != -1) {
         unsigned a, b, c;
@@ -1225,7 +1275,8 @@ int main(int argc, char **argv)
     }
     atomic_store(&beat_main, now_s());
     if (pthread_create(&wt, NULL, watchdog, NULL) != 0 ||
-        pthread_create(&st, NULL, speaker, NULL) != 0) {
+        pthread_create(&st, NULL, speaker, NULL) != 0 ||
+        pthread_create(&kt, NULL, keypad_thread, NULL) != 0) {
         say("ERR threads");
         rf_off();
         return 1;

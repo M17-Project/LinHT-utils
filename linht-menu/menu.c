@@ -348,10 +348,10 @@ static const struct {
 } modes[M_COUNT] = {
     [M_M17] = { "M17", "voice, gui_test", 12500 },
     [M_FM] = { "FM", "receive", 12500 },
-    [M_USB] = { "SSB USB", "receive", 500 },
-    [M_LSB] = { "SSB LSB", "receive", 500 },
-    [M_TETRA] = { "TETRA TMO", "voice, base station", 12500 },
-    [M_DMO] = { "TETRA DMO", "voice, direct", 12500 },
+    [M_USB] = { "USB", "SSB receive", 500 },
+    [M_LSB] = { "LSB", "SSB receive", 500 },
+    [M_TETRA] = { "T/TMO", "TETRA voice, base station", 12500 },
+    [M_DMO] = { "T/DMO", "TETRA voice, direct", 12500 },
 };
 
 static struct {
