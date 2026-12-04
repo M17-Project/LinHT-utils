@@ -12,7 +12,9 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
 - Before each transmission the LO leakage is measured in the SX1255's own
   RF loopback, with the board PA off, and the correction from `tx_cal.yaml`
   is improved (about 0.35 s, option -K skips it). On the bench the carrier
-  between DMO bursts went from -37 to -56 dBc.
+  between DMO bursts went from -37 to -56 dBc. Without `tx_cal.yaml` it
+  starts from no correction with a coarse round first (0.7 s, the first
+  transmission only) and finds the same value.
 - DMO: the board PA is on only from 3 ms before to 3 ms after each burst
   (option -P keeps it on). Between the bursts nothing measurable is left,
   the PA is off for about 70 % of a call. It costs about 2 dB of adjacent

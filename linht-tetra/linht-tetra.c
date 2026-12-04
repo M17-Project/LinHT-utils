@@ -873,17 +873,42 @@ static bool cal_vertex(const double p[6], double *x, double *y)
     return fabs(*x) <= 4 && fabs(*y) <= 4; /* not far outside the points */
 }
 
-static void lo_cal(struct mod *m)
+/* one round around *dc with the given step: the leakage there (p0) and,
+ * if the vertex is better, after; *dc moves only then. false on errors. */
+static bool cal_round(float complex *dc, float step, double *p0, double *after)
 {
     static const int px[6] = { 0, 1, -1, 0, 0, 1 }, py[6] = { 0, 0, 0, 1, -1, 1 };
-    static float complex dc;
-    static bool have;
-    double p[6], x, y, after = -1;
-    float complex c;
-    bool ok = true;
+    double p[6], x, y;
 
-    if (!have) { /* the first time: from the calibration file */
+    *after = -1;
+    for (int k = 0; k < 6; k++) {
+        p[k] = cal_level(*dc + step * (px[k] + I * py[k]));
+        if (p[k] < 0)
+            return false;
+    }
+    *p0 = p[0];
+    if (cal_vertex(p, &x, &y)) {
+        float complex c = *dc + step * (float)x + I * step * (float)y;
+
+        *after = cal_level(c);
+        if (*after >= 0 && *after < p[0])
+            *dc = c;
+    }
+    return true;
+}
+
+/* The first time from the calibration file. Without one the correction is
+ * about 0.1 away from 0: a coarse round first. */
+static void lo_cal(struct mod *m, bool from_file)
+{
+    static float complex dc;
+    static bool have, coarse;
+    double p0 = 0, after = -1, first = 0;
+    bool ok;
+
+    if (!have) {
         dc = m->dc;
+        coarse = !from_file;
         have = true;
     }
     linht_ctrl_pa_enable_set(false);
@@ -905,21 +930,20 @@ static void lo_cal(struct mod *m)
     if (!cal_pl || !cal_cp)
         goto out;
     snd_pcm_start(cal_cp);
-    for (int k = 0; ok && k < 6; k++) {
-        p[k] = cal_level(dc + CAL_STEP * (px[k] + I * py[k]));
-        ok = p[k] >= 0;
+    ok = true;
+    if (coarse) {
+        ok = cal_round(&dc, 4 * CAL_STEP, &first, &after);
+        coarse = !(ok && after >= 0 && after < first); /* again next time */
     }
-    if (ok && cal_vertex(p, &x, &y)) {
-        c = dc + CAL_STEP * (float)x + I * CAL_STEP * (float)y;
-        after = cal_level(c);
-        if (after >= 0 && after < p[0])
-            dc = c;
+    if (ok && cal_round(&dc, CAL_STEP, &p0, &after)) {
+        if (first <= 0)
+            first = p0;
+        if (after > 0)
+            say("CAL lo %.4f %.4f, %+.1f dB", crealf(dc), cimagf(dc),
+                10 * log10(fmin(after, p0) / first));
+        else
+            say("CAL lo %.4f %.4f, unchanged", crealf(dc), cimagf(dc));
     }
-    if (after > 0)
-        say("CAL lo %.4f %.4f, %+.1f dB", crealf(dc), cimagf(dc),
-            10 * log10(fmin(after, p[0]) / p[0]));
-    else
-        say("CAL lo %.4f %.4f, unchanged", crealf(dc), cimagf(dc));
 out:
     if (cal_pl)
         snd_pcm_close(cal_pl);
@@ -966,8 +990,8 @@ static void *tx_thread(void *arg)
     mic.head = mic.n = mic.empty = mic.dropped = mic.used = 0;
     pthread_mutex_unlock(&mic.lock);
     slots_init(&s, &cfg.s, next_speech, NULL);
-    if (have_cal && !cfg.nocal)
-        lo_cal(&m);
+    if (!cfg.nocal)
+        lo_cal(&m, have_cal);
 
     p = pcm_open(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, SND_PCM_FORMAT_S32_LE, 2,
                  96000, 1024, 8192, 4096);
