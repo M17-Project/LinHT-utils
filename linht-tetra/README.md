@@ -21,8 +21,11 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
 - Option -W takes the speech from a file (raw 16-bit, 8 kHz, mono) instead
   of the microphone, for tests. The microphone goes through a 200 Hz
   high-pass, received speech is played 6 dB louder.
-- Identity (options -c, -u, -g): MNI 260-1717, colour code 1, group 1000,
-  own ISSI 2605336 (a DMR ID). TMO: speech in timeslot 2. DMO: a group call.
+- Identity (options -c, -u, -g, -t): MNI 260-1717, colour code 1, group
+  1000, TMO speech in timeslot 2 (2 to 4, TN1 is the control channel). The
+  own ISSI, by convention the DMR ID, has no default: without -u nothing is
+  transmitted. linht-menu takes all of them from the `tetra:` section of
+  settings.yaml. DMO: a group call.
 - Receives from 356 MHz (where the SX1255 PLL still locks) to 510 MHz,
   transmits only from 420 to 450 MHz.
 - The transmitter goes off at the end, on SIGTERM, after 180 s and when a

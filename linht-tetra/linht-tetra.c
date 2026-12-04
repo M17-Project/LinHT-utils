@@ -64,9 +64,10 @@ static struct {
     bool nogate; /* DMO: board PA on between bursts too */
     const char *wav; /* speech from a file instead of the microphone */
 } cfg = {
-    /* MNI 260-1717 (Poland, no convention there yet), group 1000, ISSI =
-     * the DMR ID. Options -c, -u and -g change them. */
-    .s = { false, 260, 1717, 1, 2605336, 1000, 433475000 },
+    /* MNI 260-1717, group 1000, speech in timeslot 2. The ISSI (by
+     * convention the DMR ID) is not set: no transmitting until -u gives it.
+     * Options -c, -u, -g and -t change them. */
+    .s = { false, 260, 1717, 1, 0, 1000, 433475000, .tn = 2 },
     .mix = -19.5f, .amplitude = 0.8f, .lna = 20, .pga = 24,
     .cal = "/var/lib/linht/factory/tx_cal.yaml",
 };
@@ -1060,7 +1061,9 @@ static bool command(char *line)
     char w[8];
 
     if (sscanf(line, "ptt %u", &v) == 1) {
-        if (v && !tx_active && (cfg.s.freq < F_MIN_TX || cfg.s.freq > F_MAX_TX)) {
+        if (v && !tx_active && cfg.s.src == 0) {
+            say("ERR no ISSI set");
+        } else if (v && !tx_active && (cfg.s.freq < F_MIN_TX || cfg.s.freq > F_MAX_TX)) {
             say("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
         } else if (v && !tx_active) {
             rx_stop();
@@ -1081,6 +1084,8 @@ static bool command(char *line)
         if (tx_active || end == line + 4 || *end != ' ' || !end[1] ||
             dst == 0 || dst > 0xffffff) {
             say("ERR sds");
+        } else if (cfg.s.src == 0) {
+            say("ERR no ISSI set");
         } else if (cfg.s.freq < F_MIN_TX || cfg.s.freq > F_MAX_TX) {
             say("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
         } else {
@@ -1119,9 +1124,11 @@ static bool command(char *line)
 static void usage(const char *p)
 {
     fprintf(stderr,
-            "usage: %s [-m tmo|dmo] [-f hz] [-c mcc:mnc:cc] [-u ssi] [-g gssi]\n"
+            "usage: %s [-m tmo|dmo] [-f hz] [-c mcc:mnc:cc] [-u ssi] [-g gssi] [-t 2..4]\n"
             "          [-M mixer_db] [-A amplitude] [-C tx_cal.yaml]\n"
             "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T] [-W file] [-K] [-P]\n"
+            "  -u  own ISSI, without it nothing is transmitted\n"
+            "  -t  TMO speech timeslot, 2 to 4\n"
             "  -T  1 kHz tone instead of the microphone\n"
             "  -K  no LO leakage calibration before each transmission\n"
             "  -P  DMO: keep the board PA on between bursts\n"
@@ -1138,7 +1145,7 @@ int main(int argc, char **argv)
     bool go = true;
     pthread_t wt, st;
 
-    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KP")) != -1) {
+    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPt:")) != -1) {
         unsigned a, b, c;
 
         switch (opt) {
@@ -1154,6 +1161,11 @@ int main(int argc, char **argv)
             break;
         case 'u': cfg.s.src = (uint32_t)strtoul(optarg, NULL, 10) & 0xffffff; break;
         case 'g': cfg.s.dst = (uint32_t)strtoul(optarg, NULL, 10) & 0xffffff; break;
+        case 't':
+            cfg.s.tn = (uint8_t)atoi(optarg);
+            if (cfg.s.tn < 2 || cfg.s.tn > 4)
+                usage(argv[0]);
+            break;
         case 'M': cfg.mix = (float)atof(optarg); break;
         case 'A': cfg.amplitude = (float)atof(optarg); break;
         case 'C': cfg.cal = optarg; break;

@@ -5,7 +5,6 @@
 #include <tetra/tetra_coding.h>
 #include <tetra/tetra_tx.h>
 
-#define TCH_TN 2 /* TMO traffic timeslot */
 #define USAGE 4  /* TMO usage marker */
 
 enum { ST_SETUP, ST_TALK, ST_CEASED, ST_RESERVE, ST_DONE, ST_SDS_SETUP, ST_SDS_FRAG };
@@ -228,7 +227,8 @@ static void tmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
     const struct slots_cfg *c = &s->c;
     const uint32_t sc =
         tetra_scramb_init(tetra_tmo_colour_code(c->mcc, c->mnc, c->cc));
-    const bool tch = s->tn == TCH_TN && s->fn != 18 && s->state != ST_SDS_SETUP;
+    const uint8_t tch_tn = c->tn >= 2 && c->tn <= 4 ? c->tn : 2;
+    const bool tch = s->tn == tch_tn && s->fn != 18 && s->state != ST_SDS_SETUP;
     uint8_t bb[30], b1[216], b2[216], t5[432], t1[124];
 
     tetra_encode_aach(tch ? (uint16_t)((1u << 12) | (USAGE << 6)) : 0, sc, bb);

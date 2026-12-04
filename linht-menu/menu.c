@@ -71,7 +71,7 @@
 #define SX_RST_PIN 22
 
 #define F_MIN 356000000L /* receive: the SX1255 PLL locks down to 356 MHz */
-#define TETRA_CONF "/var/lib/linht/tetra.conf"
+#define SETTINGS_TMP "/usr/share/linht/settings.yaml.tmp"
 #define SDS_TEXT_MAX 140 /* as linht-tetra sends */
 #define F_MAX 510000000L
 
@@ -734,6 +734,141 @@ static void tetra_gone(void)
     system(TX_OFF);
 }
 
+/*
+ * TETRA identity, the "tetra:" section of settings.yaml. Missing keys take
+ * the defaults, the ISSI has none: 0 means not set, and linht-tetra then
+ * does not transmit.
+ */
+enum { TI_MCC, TI_MNC, TI_CC, TI_ISSI, TI_GSSI, TI_TN, TI_N };
+
+static const struct {
+    const char *key, *label, *comment;
+    long def, min, max;
+} ti[TI_N] = {
+    { "mcc", "MCC", "#Mobile Country Code", 260, 0, 999 },
+    { "mnc", "MNC", "#Mobile Network Code", 1717, 0, 16383 },
+    { "colour_code", "Colour code", "#TMO colour code", 1, 1, 63 },
+    { "issi", "Own ISSI", "#own ISSI, by convention the DMR ID, 0: not set, no TX", 0, 0, 16777215 },
+    { "gssi", "Group", "#talkgroup", 1000, 1, 16777214 },
+    { "timeslot", "TMO slot", "#TMO speech timeslot, 2..4", 2, 2, 4 },
+};
+
+static struct {
+    long v[TI_N];
+} tid;
+
+/* the text from the line after "name:" (top level) to the next top level line */
+static const char *yaml_section(const char *txt, const char *name, size_t *len)
+{
+    size_t nl = strlen(name);
+
+    for (const char *l = txt; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL) {
+        if (strncmp(l, name, nl) || l[nl] != ':')
+            continue;
+        const char *b = strchr(l, '\n'), *e;
+        if (!b)
+            return NULL;
+        b++;
+        for (e = b; *e; ) {
+            if (*e != ' ' && *e != '#' && *e != '\n')
+                break; /* the next top level key */
+            const char *n = strchr(e, '\n');
+            e = n ? n + 1 : e + strlen(e);
+        }
+        *len = (size_t)(e - b);
+        return b;
+    }
+    return NULL;
+}
+
+static void tetra_ident_load(void)
+{
+    char *t = read_file(SETTINGS_FILE);
+    size_t len = 0;
+    const char *sec = t ? yaml_section(t, "tetra", &len) : NULL;
+    char *part = sec ? strndup(sec, len) : NULL;
+
+    for (int i = 0; i < TI_N; i++) {
+        long v = (long)yaml_num(part, ti[i].key, (double)ti[i].def);
+        tid.v[i] = v < ti[i].min || v > ti[i].max ? ti[i].def : v;
+    }
+    free(part);
+    free(t);
+}
+
+/* "  key: value", the comment in column 32 as in the rest of the file */
+static void yaml_line(char *out, size_t n, const char *key, const char *value,
+                      const char *comment)
+{
+    int k = snprintf(out, n, "  %s: %s", key, value);
+
+    snprintf(out + k, n - (size_t)k, "%*s%s\n", k < 32 ? 32 - k : 1, "", comment);
+}
+
+/*
+ * Set "key: value" in a top level section of settings.yaml, in place: the
+ * other lines, the indentation and the comment stay. A missing key is added
+ * to the section, a missing section at the end of the file.
+ */
+static int yaml_set(const char *section, const char *key, const char *value,
+                    const char *comment)
+{
+    char *t = read_file(SETTINGS_FILE), line[160];
+    size_t len, kl = strlen(key);
+    const char *sec, *at = NULL, *rest = NULL;
+    FILE *o;
+    int r;
+
+    if (!t)
+        return -1;
+    sec = yaml_section(t, section, &len);
+    if (sec) {
+        for (const char *l = sec; l < sec + len; l = strchr(l, '\n') + 1) {
+            const char *k = l, *eol = strchr(l, '\n');
+            while (*k == ' ')
+                k++;
+            if (!eol)
+                break;
+            if (strncmp(k, key, kl) || k[kl] != ':')
+                continue;
+            /* the same line, the comment where it was */
+            const char *hash = memchr(k, '#', (size_t)(eol - k));
+            int n = snprintf(line, sizeof(line), "%.*s%s: %s", (int)(k - l), l, key, value);
+            if (hash) {
+                int col = (int)(hash - l);
+                snprintf(line + n, sizeof(line) - (size_t)n, "%*s%.*s",
+                         n < col ? col - n : 1, "", (int)(eol - hash), hash);
+            }
+            at = l;
+            rest = eol;
+            break;
+        }
+        if (!at) { /* a new key, first in the section */
+            yaml_line(line, sizeof(line), key, value, comment);
+            at = rest = sec;
+        }
+    } else { /* a new section */
+        size_t n = strlen(t);
+        char kv[120];
+
+        yaml_line(kv, sizeof(kv), key, value, comment);
+        snprintf(line, sizeof(line), "%s\n#TETRA identity (linht-tetra)\n%s:\n%s",
+                 n && t[n - 1] != '\n' ? "\n" : "", section, kv);
+        at = rest = t + n;
+    }
+    o = fopen(SETTINGS_TMP, "w");
+    if (!o) {
+        free(t);
+        return -1;
+    }
+    fwrite(t, 1, (size_t)(at - t), o);
+    fputs(line, o);
+    fputs(rest, o);
+    r = fclose(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
+    free(t);
+    return r;
+}
+
 static void tetra_start(int mode)
 {
     int a[2], b[2];
@@ -754,15 +889,15 @@ static void tetra_start(int mode)
     snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
     snprintf(lna, sizeof(lna), "%d", (int)cfg.lna);
     snprintf(pga, sizeof(pga), "%d", (int)cfg.pga);
-    /* the identity: tetra.conf, else the defaults of linht-tetra */
-    char *tc = read_file(TETRA_CONF), cell[32], issi[16], gssi[16];
-    snprintf(cell, sizeof(cell), "%d:%d:%d", (int)yaml_num(tc, "mcc", 260),
-             (int)yaml_num(tc, "mnc", 1717), (int)yaml_num(tc, "colour_code", 1));
-    tt.issi = (long)yaml_num(tc, "issi", 2605336);
-    tt.gssi = (long)yaml_num(tc, "gssi", 1000);
+    /* the identity: the tetra section of settings.yaml */
+    char cell[32], issi[16], gssi[16], tn[4];
+    tetra_ident_load();
+    snprintf(cell, sizeof(cell), "%ld:%ld:%ld", tid.v[TI_MCC], tid.v[TI_MNC], tid.v[TI_CC]);
+    tt.issi = tid.v[TI_ISSI];
+    tt.gssi = tid.v[TI_GSSI];
     snprintf(issi, sizeof(issi), "%ld", tt.issi);
     snprintf(gssi, sizeof(gssi), "%ld", tt.gssi);
-    free(tc);
+    snprintf(tn, sizeof(tn), "%ld", tid.v[TI_TN]);
     tt.pid = fork();
     if (tt.pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -770,7 +905,7 @@ static void tetra_start(int mode)
         dup2(b[1], STDOUT_FILENO);
         execl(TETRA_BIN, "linht-tetra", "-m", mode == M_DMO ? "dmo" : "tmo",
               "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, "-c", cell,
-              "-u", issi, "-g", gssi, (char *)NULL);
+              "-u", issi, "-g", gssi, "-t", tn, (char *)NULL);
         _exit(127);
     }
     close(a[0]);
@@ -883,7 +1018,7 @@ static void tetra_stop(void)
 
 /* ---- screens --------------------------------------------------------- */
 
-enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND };
+enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1195,6 +1330,8 @@ static void draw_rx(void)
         kv(6, false, "Call", C_VAL, "%s", tt.info[1][0] ? tt.info[1] : "--");
         if (tt.info[3][0])
             text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
+        else if (tt.pid > 0 && tt.issi == 0)
+            text(2, 14 + 12 * 7, C_WARN, "No ISSI: * settings");
         else
             kv(7, false, "Talk", C_VAL, "%s", tt.info[2][0] ? tt.info[2] : "--");
         if (tt.tx) {
@@ -1209,7 +1346,7 @@ static void draw_rx(void)
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
         kv(5, false, "TX", C_DIM, "off");
     }
-    footer(entry[0] ? "* .  ENT save  ESC cancel" : is_tetra(st.mode) ? "PTT talk 0-9 freq </> step" : "0-9 freq  </> step", NULL);
+    footer(entry[0] ? "* .  ENT save  ESC cancel" : is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" : "0-9 freq  </> step", NULL);
 }
 
 static void set_freq(long hz)
@@ -1317,6 +1454,92 @@ static void draw_tsend(void)
     footer("0-9 to  ENT send  ESC back", NULL);
 }
 
+/* TETRA settings: the identity and the TMO timeslot, saved on ESC */
+static struct {
+    char v[TI_N][10];
+    int sel;
+    bool typed;
+} tset;
+
+static void tset_open(void)
+{
+    tetra_ident_load();
+    for (int i = 0; i < TI_N; i++)
+        snprintf(tset.v[i], sizeof(tset.v[i]), "%ld", tid.v[i]);
+    tset.sel = tid.v[TI_ISSI] ? 0 : TI_ISSI;
+    tset.typed = false;
+    scr = S_TSET;
+}
+
+static void keys_tset(enum key k)
+{
+    char *v = tset.v[tset.sel];
+    size_t n = strlen(v), max = (size_t)snprintf(NULL, 0, "%ld", ti[tset.sel].max);
+
+    if (k == K_UP || k == K_DOWN) {
+        tset.sel = (tset.sel + (k == K_UP ? TI_N - 1 : 1)) % TI_N;
+        tset.typed = false;
+    } else if (k >= K_0 && k <= K_9) {
+        if (!tset.typed)
+            v[0] = '\0', n = 0;
+        tset.typed = true;
+        if (n < max && !(n == 1 && v[0] == '0')) {
+            v[n] = (char)('0' + (k - K_0));
+            v[n + 1] = '\0';
+        } else if (n == 1 && v[0] == '0') {
+            v[0] = (char)('0' + (k - K_0));
+        }
+    } else if (k == K_LEFT && n) {
+        v[n - 1] = '\0';
+        tset.typed = true;
+    } else if (k == K_ESC) {
+        char msg[32];
+        bool ok = true, changed = false;
+
+        for (int i = 0; i < TI_N; i++) {
+            char *e;
+            long x = strtol(tset.v[i], &e, 10);
+            if (!tset.v[i][0] || *e || x < ti[i].min || x > ti[i].max) {
+                snprintf(msg, sizeof(msg), "%s: %ld-%ld", ti[i].label, ti[i].min, ti[i].max);
+                say(msg);
+                tset.sel = i;
+                tset.typed = false;
+                return;
+            }
+        }
+        tetra_ident_load();
+        for (int i = 0; ok && i < TI_N; i++) {
+            if (atol(tset.v[i]) == tid.v[i])
+                continue;
+            changed = true;
+            ok = yaml_set("tetra", ti[i].key, tset.v[i], ti[i].comment) == 0;
+        }
+        scr = S_RX;
+        if (!ok) {
+            say("saving failed");
+        } else if (changed) {
+            say("saved");
+            if (tt.pid > 0 && !tt.tx) { /* takes the new identity */
+                tetra_stop();
+                tetra_start(st.mode);
+            }
+        }
+    }
+}
+
+static void draw_tset(void)
+{
+    header("TETRA SETTINGS");
+    for (int i = 0; i < TI_N; i++) {
+        bool sel = i == tset.sel;
+        bool unset = i == TI_ISSI && atol(tset.v[i]) == 0 && !(sel && tset.typed);
+        kv(i, sel, ti[i].label, unset ? C_BAD : C_VAL, "%s%s", unset ? "not set" : tset.v[i],
+           sel && tset.typed ? "_" : "");
+    }
+    text(2, 14 + 12 * 7, C_DIM, "ISSI: by convention DMR ID");
+    footer("0-9 set  P1 del  ESC save", NULL);
+}
+
 static void keys_rx(enum key k)
 {
     size_t n = strlen(entry);
@@ -1339,6 +1562,10 @@ static void keys_rx(enum key k)
         }
         if (k == K_HASH && !n && tt.pid > 0) {
             scr = S_TWRITE;
+            return;
+        }
+        if (k == K_STAR && !n && !tt.tx) {
+            tset_open();
             return;
         }
     }
@@ -1523,6 +1750,7 @@ int main(void)
             case S_SYSTEM: if (k == K_ESC) scr = S_MAIN; break;
             case S_TWRITE: keys_twrite(k); break;
             case S_TSEND: keys_tsend(k); break;
+            case S_TSET: keys_tset(k); break;
             }
         }
         if (lit && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
@@ -1556,6 +1784,7 @@ int main(void)
         case S_SYSTEM: draw_system(); break;
         case S_TWRITE: draw_twrite(); break;
         case S_TSEND: draw_tsend(); break;
+        case S_TSET: draw_tset(); break;
         }
         EndDrawing();
         if (first_frame) {

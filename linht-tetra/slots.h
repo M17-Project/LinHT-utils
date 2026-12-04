@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * TETRA transmit slots, one at a time: a TMO downlink with speech in
- * timeslot 2, or a DMO group call (DM-SETUP, speech, DM-TX CEASED,
+ * timeslot 2, 3 or 4, or a DMO group call (DM-SETUP, speech, DM-TX CEASED,
  * reservation). After tetra_tmo_gen and dmo_scenario of libtetra.
  */
 #ifndef SLOTS_H
@@ -25,6 +25,7 @@ struct slots_cfg {
     /* a text message (SDS) instead of a voice call: to sds_dst, Latin-1 */
     const char *sds;
     uint32_t sds_dst;
+    uint8_t tn; /* TMO speech timeslot, 2..4 (TN1 is the control channel), 0: 2 */
 };
 
 #define SDS_MAX 140 /* characters */
