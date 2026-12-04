@@ -60,6 +60,9 @@ static struct {
     int lna, pga;
     const char *cal;
     bool tone;
+    bool nocal; /* no LO leakage calibration before TX */
+    bool nogate; /* DMO: board PA on between bursts too */
+    const char *wav; /* speech from a file instead of the microphone */
 } cfg = {
     /* MNI 260-1717 (Poland, no convention there yet), group 1000, ISSI =
      * the DMR ID. Options -c, -u and -g change them. */
@@ -111,7 +114,7 @@ static void rf_off(void)
 
 static void sx_setup(void);
 
-static int rf_on(void)
+static int rf_on(bool pa)
 {
     sx1255_enable_rx(false);
     /* Without the reset, all but the first transmission are noise. Leaving
@@ -126,17 +129,21 @@ static int rf_on(void)
     atomic_store(&tx_on, true);
     sx1255_enable_tx_pa(true);
     linht_ctrl_tx_rx_switch_set(true);
-    linht_ctrl_pa_enable_set(true); /* board PA last */
+    if (pa) /* in DMO the gate thread switches it, burst by burst */
+        linht_ctrl_pa_enable_set(true); /* board PA last */
     linht_ctrl_red_led_set(true);
     return 0;
 }
 
+static uint32_t rf_hz(uint32_t f)
+{
+    return (uint32_t)llround(f * (1.0 + cfg.ppm * 1e-6));
+}
+
 static void rf_tune(uint32_t f)
 {
-    uint32_t hz = (uint32_t)llround(f * (1.0 + cfg.ppm * 1e-6));
-
-    sx1255_set_rx_freq(hz);
-    sx1255_set_tx_freq(hz);
+    sx1255_set_rx_freq(rf_hz(f));
+    sx1255_set_tx_freq(rf_hz(f));
 }
 
 static void sx_setup(void)
@@ -274,6 +281,8 @@ static void *speaker(void *arg)
         }
         if (spk_pop(pcm)) {
             idle = 0;
+            for (int i = 0; i < OA_FRAME_SAMPLES; i++) /* +6 dB */
+                pcm[i] = (int16_t)(pcm[i] > 16383 ? 32767 : pcm[i] < -16384 ? -32768 : 2 * pcm[i]);
         } else {
             memset(pcm, 0, sizeof(pcm));
             idle++;
@@ -450,16 +459,72 @@ static struct {
 } mic = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static uint8_t silence[SPEECH_BITS];
 
+/*
+ * High-pass for the microphone, 2nd order Butterworth at 200 Hz (8 kHz): the
+ * LinHT microphone has a DC offset and a strong wander below 20 Hz, which
+ * the ACELP encoder turns into rumble.
+ */
+struct hpf {
+    double x1, x2, y1, y2;
+};
+
+static int16_t hpf_run(struct hpf *h, int16_t in)
+{
+    static const double b0 = 0.89485861, b1 = -1.78971721, b2 = 0.89485861;
+    static const double a1 = -1.77863178, a2 = 0.80080265;
+    double y = b0 * in + b1 * h->x1 + b2 * h->x2 - a1 * h->y1 - a2 * h->y2;
+
+    h->x2 = h->x1;
+    h->x1 = in;
+    h->y2 = h->y1;
+    h->y1 = y;
+    return (int16_t)fmax(-32768.0, fmin(32767.0, y));
+}
+
 static void *mic_thread(void *arg)
 {
     static oa_enc_t enc;
     int16_t pcm[OA_FRAME_SAMPLES];
     uint8_t bits[SPEECH_BITS];
     unsigned long t = 0;
+    struct hpf hp = { 0 };
     snd_pcm_t *p;
 
     (void)arg;
     oa_enc_init(&enc, &oa_tables_tetra);
+    if (cfg.wav) {
+        /* raw 16-bit 8 kHz mono, looped, one frame every 30 ms */
+        FILE *f = fopen(cfg.wav, "rb");
+        struct timespec next;
+
+        clock_gettime(CLOCK_MONOTONIC, &next);
+        while (f && atomic_load(&tx_run)) {
+            if (fread(pcm, sizeof(pcm[0]), OA_FRAME_SAMPLES, f) != OA_FRAME_SAMPLES) {
+                rewind(f);
+                continue;
+            }
+            for (int i = 0; i < OA_FRAME_SAMPLES; i++)
+                pcm[i] = hpf_run(&hp, pcm[i]);
+            oa_enc_frame(&enc, pcm, bits);
+            pthread_mutex_lock(&mic.lock);
+            if (mic.n >= 10) {
+                mic.head = (mic.head + 1) % MIC_FRAMES;
+                mic.n--;
+                mic.dropped++;
+            }
+            memcpy(mic.bits[(mic.head + mic.n++) % MIC_FRAMES], bits, SPEECH_BITS);
+            pthread_mutex_unlock(&mic.lock);
+            next.tv_nsec += 30000000;
+            if (next.tv_nsec >= 1000000000) {
+                next.tv_nsec -= 1000000000;
+                next.tv_sec++;
+            }
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        }
+        if (f)
+            fclose(f);
+        return NULL;
+    }
     p = pcm_open(AUDIO_DEV, SND_PCM_STREAM_CAPTURE, SND_PCM_FORMAT_S16_LE, 1,
                  8000, 240, 1920, 1);
     if (p)
@@ -487,6 +552,8 @@ static void *mic_thread(void *arg)
             }
             got += r;
         }
+        for (int i = 0; i < OA_FRAME_SAMPLES; i++)
+            pcm[i] = hpf_run(&hp, pcm[i]);
         if (cfg.tone) /* 1 kHz, for tests */
             for (int i = 0; i < OA_FRAME_SAMPLES; i++, t++)
                 pcm[i] = (int16_t)(8000 * sin(2 * M_PI * 1000 * t / 8000.0));
@@ -526,11 +593,152 @@ static void next_speech(void *user, uint8_t bits[SPEECH_BITS])
 
 /* ---- transmitter ------------------------------------------------------ */
 
+/*
+ * DMO: the board PA is on only around the bursts. Between them the SX1255
+ * still puts out its LO leakage and its noise, more than 40 dB above what
+ * is left with the PA off. The bursts are found in the samples as they are
+ * written, and snd_pcm_delay() tells when a sample is played; a thread
+ * switches the PA at those times. The PA switches in about 0.1 ms, the GPIO
+ * call takes 0.1 to 0.35 ms.
+ */
+#define GATE_GUARD 375   /* samples (3 ms) of PA before and after a burst */
+#define GATE_BRIDGE 500  /* gaps shorter than this (4 ms) keep the PA on */
+#define GATE_Q 64
+
+static struct {
+    pthread_mutex_t lock;
+    long long ev[GATE_Q]; /* sample numbers, in order */
+    bool on[GATE_Q];
+    unsigned head, n;
+    long long written, apos; /* sample apos plays at time at */
+    double at;
+    bool use, burst, anchored, run;
+    pthread_t t;
+} gate = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static double mono(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+/* with gate.lock held */
+static void gate_push(long long pos, bool on)
+{
+    if (on && gate.n) {
+        unsigned last = (gate.head + gate.n - 1) % GATE_Q;
+
+        if (!gate.on[last] && pos - gate.ev[last] < GATE_BRIDGE) {
+            gate.n--; /* bridge the short gap: drop its "off" */
+            return;
+        }
+    }
+    if (gate.n == GATE_Q)
+        return; /* cannot happen with 8192 samples of buffer */
+    gate.ev[(gate.head + gate.n) % GATE_Q] = pos;
+    gate.on[(gate.head + gate.n) % GATE_Q] = on;
+    gate.n++;
+}
+
+static void *gate_thread(void *arg)
+{
+    struct sched_param sp = { .sched_priority = 50 };
+
+    (void)arg;
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    pthread_mutex_lock(&gate.lock);
+    while (gate.run) {
+        double dt = 0.002;
+
+        if (gate.n && gate.anchored) {
+            dt = gate.at + (gate.ev[gate.head] - gate.apos) / (double)MOD_RATE - mono();
+            if (dt <= 0.0001) {
+                bool on = gate.on[gate.head];
+
+                gate.head = (gate.head + 1) % GATE_Q;
+                gate.n--;
+                pthread_mutex_unlock(&gate.lock);
+                linht_ctrl_pa_enable_set(on);
+                pthread_mutex_lock(&gate.lock);
+                continue;
+            }
+        }
+        pthread_mutex_unlock(&gate.lock);
+        usleep((useconds_t)(fmin(dt, 0.002) * 1e6)); /* the anchor moves: look again */
+        pthread_mutex_lock(&gate.lock);
+    }
+    pthread_mutex_unlock(&gate.lock);
+    return NULL;
+}
+
+static void gate_begin(bool use)
+{
+    pthread_mutex_lock(&gate.lock);
+    gate.head = gate.n = 0;
+    gate.written = 0;
+    gate.use = use;
+    gate.burst = gate.anchored = false;
+    gate.run = use;
+    pthread_mutex_unlock(&gate.lock);
+    if (use && pthread_create(&gate.t, NULL, gate_thread, NULL) != 0) {
+        gate.use = gate.run = false;
+        say("ERR PA gate");
+    }
+}
+
+/* before rf_off(): afterwards nothing may switch the PA on again */
+static void gate_end(void)
+{
+    if (!gate.use)
+        return;
+    pthread_mutex_lock(&gate.lock);
+    gate.run = false;
+    pthread_mutex_unlock(&gate.lock);
+    pthread_join(gate.t, NULL);
+    linht_ctrl_pa_enable_set(false);
+    gate.use = false;
+}
+
+/* the burst edges in what is about to be written; dc is the idle level */
+static void gate_scan(const float complex *x, unsigned n, float complex dc)
+{
+    if (!gate.use)
+        return;
+    pthread_mutex_lock(&gate.lock);
+    for (unsigned i = 0; i < n; i++) {
+        bool b = cabsf(x[i] - dc) > 1e-4f;
+
+        if (b != gate.burst) {
+            gate.burst = b;
+            gate_push(gate.written + i + (b ? -GATE_GUARD : GATE_GUARD), b);
+        }
+    }
+    gate.written += n;
+    pthread_mutex_unlock(&gate.lock);
+}
+
+static void gate_anchor(snd_pcm_t *p)
+{
+    snd_pcm_sframes_t d;
+
+    if (!gate.use || snd_pcm_delay(p, &d) < 0)
+        return;
+    pthread_mutex_lock(&gate.lock);
+    gate.apos = gate.written - d;
+    gate.at = mono();
+    gate.anchored = snd_pcm_state(p) == SND_PCM_STATE_RUNNING;
+    pthread_mutex_unlock(&gate.lock);
+}
+
 static bool tx_write(snd_pcm_t *p, const float complex *x, unsigned n,
-                     unsigned *under)
+                     unsigned *under, float complex dc)
 {
     static int32_t raw[2 * MOD_MAX];
     unsigned done = 0;
+
+    gate_scan(x, n, dc);
 
     for (unsigned i = 0; i < n; i++) {
         float re = fminf(0.99f, fmaxf(-0.99f, crealf(x[i])));
@@ -555,7 +763,173 @@ static bool tx_write(snd_pcm_t *p, const float complex *x, unsigned n,
         }
         done += (unsigned)w;
     }
+    gate_anchor(p);
     return true;
+}
+
+/*
+ * LO leakage, measured before each transmission in the SX1255's own RF
+ * loopback, with the board PA off and the switch on receive: nothing goes on
+ * air. RX is tuned 20 kHz above TX, so the leakage lands at -20 kHz in the
+ * RX baseband. Its power over the DC correction (di, dq) is a paraboloid: six
+ * points fix it and its vertex is the new correction. About 0.35 s. On the
+ * bench this took the carrier between DMO bursts from -37 to -51 dBc.
+ */
+#define CAL_OFS 20000.0
+#define CAL_N 512
+#define CAL_STEP 0.01f
+
+static snd_pcm_t *cal_pl, *cal_cp;
+
+/* power of the leakage while the DAC sends v, < 0 on error */
+static double cal_level(float complex v)
+{
+    static int32_t ob[2 * CAL_N], ib[2 * CAL_N];
+    double complex acc = 0;
+    int k = 0;
+
+    for (int i = 0; i < CAL_N; i++) {
+        ob[2 * i] = (int32_t)(fminf(0.99f, fmaxf(-0.99f, crealf(v))) * 2147483647.f);
+        ob[2 * i + 1] = (int32_t)(fminf(0.99f, fmaxf(-0.99f, cimagf(v))) * 2147483647.f);
+    }
+    /* 8 blocks (33 ms) settle through the 16 ms buffer, 4 are measured */
+    for (int b = 0; b < 12; b++) {
+        for (int done = 0, tries = 0; done < CAL_N; tries++) {
+            snd_pcm_sframes_t w = snd_pcm_writei(cal_pl, ob + 2 * done, CAL_N - done);
+
+            if (tries > 4)
+                return -1;
+            if (w < 0 && snd_pcm_recover(cal_pl, (int)w, 1) < 0)
+                return -1;
+            done += w > 0 ? (int)w : 0;
+        }
+        for (int done = 0, tries = 0; done < CAL_N; tries++) {
+            snd_pcm_sframes_t r = snd_pcm_readi(cal_cp, ib + 2 * done, CAL_N - done);
+
+            if (tries > 4)
+                return -1;
+            if (r < 0) {
+                if (snd_pcm_recover(cal_cp, (int)r, 1) < 0)
+                    return -1;
+                snd_pcm_start(cal_cp);
+                continue;
+            }
+            done += (int)r;
+        }
+        if (b < 8)
+            continue;
+        for (int i = 0; i < CAL_N; i++, k++) {
+            double complex x = (ib[2 * i] + I * (double)ib[2 * i + 1]) / 2147483648.0;
+
+            acc += x * cexp(I * 2 * M_PI * CAL_OFS * k / MOD_RATE);
+        }
+    }
+    return pow(cabs(acc) / k, 2);
+}
+
+/* vertex of p = A x^2 + B y^2 + C xy + D x + E y + F through six points */
+static bool cal_vertex(const double p[6], double *x, double *y)
+{
+    static const int px[6] = { 0, 1, -1, 0, 0, 1 }, py[6] = { 0, 0, 0, 1, -1, 1 };
+    double m[6][7], c[6];
+
+    for (int k = 0; k < 6; k++) {
+        double a = px[k], b = py[k];
+        double row[7] = { a * a, b * b, a * b, a, b, 1, p[k] };
+
+        memcpy(m[k], row, sizeof(row));
+    }
+    for (int col = 0; col < 6; col++) {
+        int piv = col;
+
+        for (int r = col + 1; r < 6; r++)
+            if (fabs(m[r][col]) > fabs(m[piv][col]))
+                piv = r;
+        for (int k = 0; k < 7; k++) {
+            double t = m[col][k];
+
+            m[col][k] = m[piv][k];
+            m[piv][k] = t;
+        }
+        if (fabs(m[col][col]) < 1e-30)
+            return false;
+        for (int r = 0; r < 6; r++) {
+            double f = m[r][col] / m[col][col];
+
+            if (r == col)
+                continue;
+            for (int k = 0; k < 7; k++)
+                m[r][k] -= f * m[col][k];
+        }
+    }
+    for (int k = 0; k < 6; k++)
+        c[k] = m[k][6] / m[k][k];
+    double det = 4 * c[0] * c[1] - c[2] * c[2];
+    if (c[0] <= 0 || det <= 0)
+        return false; /* no bowl */
+    *x = (-2 * c[1] * c[3] + c[2] * c[4]) / det;
+    *y = (-2 * c[0] * c[4] + c[2] * c[3]) / det;
+    return fabs(*x) <= 4 && fabs(*y) <= 4; /* not far outside the points */
+}
+
+static void lo_cal(struct mod *m)
+{
+    static const int px[6] = { 0, 1, -1, 0, 0, 1 }, py[6] = { 0, 0, 0, 1, -1, 1 };
+    static float complex dc;
+    static bool have;
+    double p[6], x, y, after = -1;
+    float complex c;
+    bool ok = true;
+
+    if (!have) { /* the first time: from the calibration file */
+        dc = m->dc;
+        have = true;
+    }
+    linht_ctrl_pa_enable_set(false);
+    linht_ctrl_tx_rx_switch_set(false);
+    sx_setup();
+    sx1255_set_rx_freq(rf_hz(cfg.s.freq) + (uint32_t)CAL_OFS);
+    sx1255_enable_rx(true);
+    sx1255_enable_tx(true);
+    if (sx1255_wait_pll_lock(true, true, 200000) != 0) {
+        say("CAL no PLL lock");
+        goto out;
+    }
+    sx1255_enable_tx_pa(true); /* the chip's driver only */
+    sx1255_enable_rf_loopback(true);
+    cal_pl = pcm_open(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, SND_PCM_FORMAT_S32_LE, 2,
+                      96000, CAL_N, 4 * CAL_N, CAL_N);
+    cal_cp = pcm_open(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, SND_PCM_FORMAT_S32_LE, 2,
+                      96000, CAL_N, 16 * CAL_N, 1);
+    if (!cal_pl || !cal_cp)
+        goto out;
+    snd_pcm_start(cal_cp);
+    for (int k = 0; ok && k < 6; k++) {
+        p[k] = cal_level(dc + CAL_STEP * (px[k] + I * py[k]));
+        ok = p[k] >= 0;
+    }
+    if (ok && cal_vertex(p, &x, &y)) {
+        c = dc + CAL_STEP * (float)x + I * CAL_STEP * (float)y;
+        after = cal_level(c);
+        if (after >= 0 && after < p[0])
+            dc = c;
+    }
+    if (after > 0)
+        say("CAL lo %.4f %.4f, %+.1f dB", crealf(dc), cimagf(dc),
+            10 * log10(fmin(after, p[0]) / p[0]));
+    else
+        say("CAL lo %.4f %.4f, unchanged", crealf(dc), cimagf(dc));
+out:
+    if (cal_pl)
+        snd_pcm_close(cal_pl);
+    if (cal_cp)
+        snd_pcm_close(cal_cp);
+    cal_pl = cal_cp = NULL;
+    sx1255_enable_rf_loopback(false);
+    sx1255_enable_tx_pa(false);
+    sx1255_enable_tx(false);
+    sx1255_enable_rx(false);
+    m->dc = dc;
 }
 
 static void *tx_thread(void *arg)
@@ -591,12 +965,15 @@ static void *tx_thread(void *arg)
     mic.head = mic.n = mic.empty = mic.dropped = mic.used = 0;
     pthread_mutex_unlock(&mic.lock);
     slots_init(&s, &cfg.s, next_speech, NULL);
+    if (have_cal && !cfg.nocal)
+        lo_cal(&m);
 
     p = pcm_open(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, SND_PCM_FORMAT_S32_LE, 2,
                  96000, 1024, 8192, 4096);
     /* a text message has no speech */
     have_mic = !cfg.s.sds && pthread_create(&mt, NULL, mic_thread, NULL) == 0;
-    if (!p || rf_on() != 0) {
+    gate_begin(cfg.s.dmo && !cfg.nogate);
+    if (!p || rf_on(!gate.use) != 0) {
         say("ERR transmitter");
         ok = false;
     }
@@ -605,7 +982,7 @@ static void *tx_thread(void *arg)
     /* the first speech arrives while two silent slots are sent */
     for (int i = 0; ok && i < 2; i++) {
         n = mod_slot(&m, NULL, false, cfg.s.dmo, x);
-        ok = tx_write(p, x, n, &under);
+        ok = tx_write(p, x, n, &under, m.dc);
     }
     while (ok) {
         atomic_store(&beat_tx, now_s());
@@ -618,13 +995,13 @@ static void *tx_thread(void *arg)
         if (quit_sig || !slots_next(&s, bits, &active))
             break;
         n = mod_slot(&m, bits, active, cfg.s.dmo, x);
-        ok = tx_write(p, x, n, &under);
+        ok = tx_write(p, x, n, &under, m.dc);
         slots++;
     }
     /* what is still in the buffer (up to 8192 samples, 66 ms) */
     for (int i = 0; ok && !quit_sig && i < 2; i++) {
         n = mod_slot(&m, NULL, false, cfg.s.dmo, x);
-        ok = tx_write(p, x, n, &under);
+        ok = tx_write(p, x, n, &under, m.dc);
     }
     for (int i = 0; ok && !quit_sig && i < 40; i++) {
         snd_pcm_sframes_t left;
@@ -634,6 +1011,7 @@ static void *tx_thread(void *arg)
             break;
         usleep(3000);
     }
+    gate_end();
     rf_off();
     atomic_store(&tx_run, false);
     if (have_mic)
@@ -743,8 +1121,11 @@ static void usage(const char *p)
     fprintf(stderr,
             "usage: %s [-m tmo|dmo] [-f hz] [-c mcc:mnc:cc] [-u ssi] [-g gssi]\n"
             "          [-M mixer_db] [-A amplitude] [-C tx_cal.yaml]\n"
-            "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T]\n"
-            "  -T  1 kHz tone instead of the microphone\n",
+            "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T] [-W file] [-K] [-P]\n"
+            "  -T  1 kHz tone instead of the microphone\n"
+            "  -K  no LO leakage calibration before each transmission\n"
+            "  -P  DMO: keep the board PA on between bursts\n"
+            "  -W  speech from a file (raw 16-bit 8 kHz mono, looped), for tests\n",
             p);
     exit(2);
 }
@@ -757,7 +1138,7 @@ int main(int argc, char **argv)
     bool go = true;
     pthread_t wt, st;
 
-    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:T")) != -1) {
+    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KP")) != -1) {
         unsigned a, b, c;
 
         switch (opt) {
@@ -781,6 +1162,9 @@ int main(int argc, char **argv)
         case 'a': sscanf(optarg, "%f:%f", &cfg.atten0, &cfg.atten1); break;
         case 'x': cfg.ppm = (float)atof(optarg); break;
         case 'T': cfg.tone = true; break;
+        case 'K': cfg.nocal = true; break;
+        case 'P': cfg.nogate = true; break;
+        case 'W': cfg.wav = optarg; break;
         default: usage(argv[0]);
         }
     }

@@ -9,6 +9,18 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
   `dem.c` is the demodulator. These three have no hardware in them.
 - Without a matching entry in `tx_cal.yaml` the transmitter works with half
   the amplitude and no correction.
+- Before each transmission the LO leakage is measured in the SX1255's own
+  RF loopback, with the board PA off, and the correction from `tx_cal.yaml`
+  is improved (about 0.35 s, option -K skips it). On the bench the carrier
+  between DMO bursts went from -37 to -56 dBc.
+- DMO: the board PA is on only from 3 ms before to 3 ms after each burst
+  (option -P keeps it on). Between the bursts nothing measurable is left,
+  the PA is off for about 70 % of a call. It costs about 2 dB of adjacent
+  channel power in the bursts: the predistortion was measured with the PA
+  on all the time.
+- Option -W takes the speech from a file (raw 16-bit, 8 kHz, mono) instead
+  of the microphone, for tests. The microphone goes through a 200 Hz
+  high-pass, received speech is played 6 dB louder.
 - Identity (options -c, -u, -g): MNI 260-1717, colour code 1, group 1000,
   own ISSI 2605336 (a DMR ID). TMO: speech in timeslot 2. DMO: a group call.
 - Receives from 356 MHz (where the SX1255 PLL still locks) to 510 MHz,
