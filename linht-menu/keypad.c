@@ -64,6 +64,8 @@ enum key key_read(void)
             continue;
         if (ev.code == KEY_P && ev.value != 2)
             return ev.value ? K_PTT : K_PTT_UP;
+        if (ev.code == KEY_O && ev.value != 2) /* the button below PTT */
+            return ev.value ? K_SIDE : K_SIDE_UP;
         if (ev.value == 0 && ev.code == held)
             held = -1;
         if (ev.value != 1)

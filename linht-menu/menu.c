@@ -3897,6 +3897,26 @@ static void keys_rx(enum key k)
     if (!n && is_ssb(st.mode) && keys_ssbf(k))
         return;
     if (is_child(st.mode)) {
+        /* FM: the button below PTT sends 1750 Hz while held (3 s at most),
+         * keying the transmitter if PTT is not held */
+        static bool ptt_down, side_tx;
+        if (k == K_PTT || k == K_PTT_UP)
+            ptt_down = k == K_PTT;
+        if ((k == K_SIDE || k == K_SIDE_UP) && st.mode == M_FM && tt.pid > 0) {
+            if (k == K_SIDE) {
+                if (!ptt_down) {
+                    tetra_cmd("ptt 1\n");
+                    side_tx = true;
+                }
+                tetra_cmd("burst 3000\n");
+            } else {
+                tetra_cmd("burst 0\n");
+                if (side_tx && !ptt_down)
+                    tetra_cmd("ptt 0\n");
+                side_tx = false;
+            }
+            return;
+        }
         if (k == K_PTT || k == K_PTT_UP) {
             if (is_analog(st.mode) && st.mode != M_FM) {
                 if (k == K_PTT)
@@ -4096,13 +4116,13 @@ int main(void)
         enum key k;
         while ((k = key_read()) != K_NONE) {
             last_key = now_s();
-            if (!lit && k != K_PTT_UP && k != K_PTT) {
+            if (!lit && k != K_PTT_UP && k != K_PTT && k != K_SIDE && k != K_SIDE_UP) {
                 /* the first key only wakes the display */
                 backlight(true);
                 lit = true;
                 continue;
             }
-            if (!lit && k == K_PTT) {
+            if (!lit && (k == K_PTT || k == K_SIDE)) {
                 backlight(true);
                 lit = true;
             }

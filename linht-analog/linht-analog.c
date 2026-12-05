@@ -118,6 +118,17 @@ static atomic_bool rx_run, tx_run, tx_stop, tx_on;
 static atomic_long beat_main, beat_tx, tx_since;
 static uint32_t tx_freq;
 
+/*
+ * The loopback test (-L): the FM transmitter into the chip's own receiver,
+ * nothing to the antenna. The microphone is replaced by 3 s of silence and
+ * 3 s of a 1 kHz tone at 60 % of the peak deviation, the receiver (20 kHz
+ * above) is saved as int32 I/Q at 125 kS/s.
+ */
+#define LOOP_OFS 20000
+#define LOOP_S 6
+static bool loop_test;
+static long loop_t0;
+
 static long long mono_ns(void)
 {
     struct timespec t;
@@ -829,6 +840,12 @@ static int rf_on(uint32_t f)
     atomic_store(&tx_since, now_s());
     atomic_store(&tx_on, true);
     sx1255_enable_tx_pa(true);
+    if (loop_test) { /* the chip's driver into its receiver, the board PA off */
+        sx1255_set_rx_freq((uint32_t)llround((f + LOOP_OFS) * (1.0 + rad.ppm * 1e-6)));
+        sx1255_enable_rx(true);
+        sx1255_enable_rf_loopback(true);
+        return 0;
+    }
     linht_ctrl_tx_rx_switch_set(true);
     linht_ctrl_pa_enable_set(true); /* board PA last */
     linht_ctrl_red_led_set(true);
@@ -929,6 +946,14 @@ static void *radio_tx(void *arg)
         pthread_mutex_unlock(&mic.lock);
         for (int i = got; i < TX_CHUNK; i++)
             a[i] = 0;
+        if (loop_test) { /* silence, then the tone at 60 % deviation */
+            static double tph;
+            bool tone_on = mono_ms() - loop_t0 >= 3000;
+            for (int i = 0; i < TX_CHUNK; i++) {
+                a[i] = tone_on ? (float)(0.6 * sin(tph) / powf(10, set.mic_db / 20)) : 0;
+                tph += 2 * M_PI * 1000 / AUDIO_RATE;
+            }
+        }
 
         int k = 0;
         bool bursting = mono_ms() < burst;
@@ -1249,6 +1274,64 @@ static int radio(void)
     return 0;
 }
 
+static void *loop_capture(void *arg)
+{
+    FILE *f = arg;
+    static int32_t raw[2 * 1024];
+    snd_pcm_t *p = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
+
+    if (p)
+        snd_pcm_start(p);
+    while (p && mono_ms() - loop_t0 < LOOP_S * 1000 + 300) {
+        snd_pcm_sframes_t n = snd_pcm_readi(p, raw, 1024);
+        if (n < 0) {
+            if (snd_pcm_recover(p, (int)n, 1) < 0)
+                break;
+            snd_pcm_start(p);
+            continue;
+        }
+        fwrite(raw, 8, (size_t)n, f);
+    }
+    if (p)
+        snd_pcm_close(p);
+    return NULL;
+}
+
+static int loop(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    pthread_t c;
+
+    if (!f || sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0) {
+        ev("ERR %s", f ? "SX1255" : path);
+        return 1;
+    }
+    linht_ctrl_pa_enable_set(false); /* nothing to the antenna */
+    linht_ctrl_tx_rx_switch_set(false);
+    loop_test = true;
+    tx_freq = set.freq;
+    set.tx_tone.kind = T_NONE;
+    loop_t0 = mono_ms();
+    atomic_store(&tx_stop, false);
+    atomic_store(&tx_run, true);
+    if (pthread_create(&tx_t, NULL, radio_tx, NULL) != 0)
+        return 1;
+    usleep(300000); /* the transmitter up first */
+    loop_t0 = mono_ms();
+    pthread_create(&c, NULL, loop_capture, f);
+    pthread_join(c, NULL);
+    atomic_store(&tx_stop, true);
+    pthread_join(tx_t, NULL);
+    sx1255_enable_rf_loopback(false);
+    sx1255_enable_rx(false);
+    rf_off();
+    sx1255_cleanup();
+    fclose(f);
+    ev("LOOP %s: %d s at 125 kS/s, RX %+d Hz, silence 0-3 s, 1 kHz at 60 %% 3-6 s, dev %s kHz",
+       path, LOOP_S, LOOP_OFS, set.wide ? "5" : "2.5");
+    return 0;
+}
+
 static void on_signal(int s)
 {
     (void)s;
@@ -1263,6 +1346,8 @@ static void usage(const char *p)
             "          [-g MIC_DB] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
             "          [-o DC] [-a AUDIO] [-G]\n"
             "  -m  fm, am, usb or lsb (fm), transmit in fm only\n"
+            "  -L  loopback test of FM transmit into the chip's receiver, nothing to the\n"
+            "      antenna: the I/Q to FILE (silence 3 s, 1 kHz at 60 %% 3 s)\n"
             "  -f  receive frequency, Hz; -s transmit shift, Hz (TX = RX + shift)\n"
             "  -w  SSB audio band, Hz (300:3000)\n"
             "  -b  channel, 12.5 or 25 kHz (2.5 or 5 kHz deviation)\n"
@@ -1289,8 +1374,11 @@ int main(int argc, char **argv)
 
     tone_parse("0", &set.rx_tone);
     tone_parse("0", &set.tx_tone);
-    while ((c = getopt(argc, argv, "m:w:f:s:b:q:r:t:e:g:x:l:p:A:M:d:o:a:Gh")) != -1) {
+    const char *loop_path = NULL;
+
+    while ((c = getopt(argc, argv, "L:m:w:f:s:b:q:r:t:e:g:x:l:p:A:M:d:o:a:Gh")) != -1) {
         switch (c) {
+        case 'L': loop_path = optarg; break;
         case 'm':
             set.mode = -1;
             for (int k = 0; k < 4; k++)
@@ -1350,5 +1438,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_signal);
     signal(SIGHUP, on_signal);
     signal(SIGPIPE, SIG_IGN);
+    if (loop_path)
+        return loop(loop_path);
     return radio();
 }
