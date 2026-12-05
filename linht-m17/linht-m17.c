@@ -284,7 +284,7 @@ static void setup(struct tx_setup *s, bool stream)
     s->kind = kind;
 
     if (kind == META_TEXT_KIND) {
-        char t[64] = "";
+        char t[64] = "LinHT"; /* until the menu saves one */
         FILE *f = fopen(META_TEXT, "r");
         size_t n;
 

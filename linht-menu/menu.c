@@ -3229,8 +3229,9 @@ static void mset_load(void)
         for (int i = 0; i < 3; i++)
             if (!strcasecmp(v, meta_kind[i]))
                 mset.meta = i;
-    mset.text[0] = '\0';
+    snprintf(mset.text, sizeof(mset.text), "LinHT"); /* until one is saved */
     if ((f = fopen(M17_META_FILE, "r"))) {
+        mset.text[0] = '\0';
         size_t n = fread(mset.text, 1, M17_META_MAX, f);
         mset.text[n] = '\0';
         mset.text[strcspn(mset.text, "\r\n")] = '\0';
