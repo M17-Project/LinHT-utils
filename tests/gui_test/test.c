@@ -1730,6 +1730,9 @@ static bool agc_enabled(void)
 			in = false;
 		else if (in && !strncmp(k, "enabled:", 8))
 		{
+			char *h = strchr(k, '#'); // the comment may say "false" too
+			if (h)
+				*h = '\0';
 			on = !strstr(k + 8, "false");
 			break;
 		}
