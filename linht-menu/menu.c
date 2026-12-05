@@ -492,7 +492,6 @@ static struct {
 
 /* messages of gui_test: unread ones, -1 without a database */
 #define MSG_DB "/var/lib/linht/messages.db"
-#define OPEN_MSG_FILE RUN_DIR "/open-msg"
 static int msg_unread = -1;
 
 static void refresh_msg(void)
@@ -1265,7 +1264,7 @@ static void tetra_stop(void)
 /* ---- screens --------------------------------------------------------- */
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
-              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL };
+              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -2554,6 +2553,312 @@ static void sats_tick(void)
     }
 }
 
+/* ---- MSG: the messages of M17 and TETRA, in the database of gui_test --- */
+
+#define ML_MAX 50  /* newest messages in the list */
+#define ML_ROWS 8
+
+static struct {
+    int id;
+    bool read, sent;
+    char proto[8], src[16], dst[16];
+    char text[40];   /* the start */
+    long long ts;
+} ml[ML_MAX];
+static int ml_n, ml_sel, ml_top; /* row 0 is "New message" */
+static struct {
+    int id;
+    char proto[8], src[16], dst[16];
+    char text[SMS_MAX * 6 + 1];
+    long long ts;
+    int scroll;       /* first line shown */
+    bool sent;
+} mv;
+static char reply_to[10]; /* an M17 reply: the destination of the next SMS */
+
+/* the font has ASCII only: a UTF-8 character becomes one '?' */
+static void ascii(char *s)
+{
+    char *o = s;
+
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x80)
+            *o++ = (char)(*p < 0x20 ? ' ' : *p);
+        else if (*p >= 0xC0)
+            *o++ = '?';
+    }
+    *o = '\0';
+}
+
+static bool own_src(const char *proto, const char *src)
+{
+    if (!strcmp(proto, "TETRA")) {
+        tetra_ident_load();
+        return tid.v[TI_ISSI] && atol(src) == tid.v[TI_ISSI];
+    }
+    return !strcasecmp(src, cfg.call);
+}
+
+static void ml_load(void)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+
+    ml_n = 0;
+    if (sqlite3_open_v2(MSG_DB, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT id, protocol, source, destination, message, read, timestamp "
+                           "FROM messages ORDER BY id DESC LIMIT ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(q, 1, ML_MAX);
+        while (ml_n < ML_MAX && sqlite3_step(q) == SQLITE_ROW) {
+            const char *c[4];
+            for (int k = 0; k < 4; k++) {
+                c[k] = (const char *)sqlite3_column_text(q, k + 1);
+                if (!c[k])
+                    c[k] = "";
+            }
+            ml[ml_n].id = sqlite3_column_int(q, 0);
+            snprintf(ml[ml_n].proto, sizeof(ml[0].proto), "%.7s", c[0]);
+            snprintf(ml[ml_n].src, sizeof(ml[0].src), "%.15s", c[1]);
+            snprintf(ml[ml_n].dst, sizeof(ml[0].dst), "%.15s", c[2]);
+            snprintf(ml[ml_n].text, sizeof(ml[0].text), "%.39s", c[3]);
+            ascii(ml[ml_n].text);
+            ml[ml_n].read = sqlite3_column_int(q, 4) != 0;
+            ml[ml_n].ts = sqlite3_column_int64(q, 5);
+            ml[ml_n].sent = own_src(ml[ml_n].proto, ml[ml_n].src);
+            ml_n++;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    if (ml_sel > ml_n)
+        ml_sel = ml_n;
+}
+
+static void msgs_open(void)
+{
+    ml_sel = 0;
+    ml_top = 0;
+    ml_load();
+    scr = S_MSGS;
+}
+
+/* one message: loaded, and marked read */
+static bool mv_open(int id)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    bool ok = false;
+
+    if (sqlite3_open(MSG_DB, &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return false;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT protocol, source, destination, message, timestamp FROM messages "
+                           "WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(q, 1, id);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *c[4];
+            for (int k = 0; k < 4; k++) {
+                c[k] = (const char *)sqlite3_column_text(q, k);
+                if (!c[k])
+                    c[k] = "";
+            }
+            mv.id = id;
+            snprintf(mv.proto, sizeof(mv.proto), "%.7s", c[0]);
+            snprintf(mv.src, sizeof(mv.src), "%.15s", c[1]);
+            snprintf(mv.dst, sizeof(mv.dst), "%.15s", c[2]);
+            snprintf(mv.text, sizeof(mv.text), "%s", c[3]);
+            ascii(mv.text);
+            mv.ts = sqlite3_column_int64(q, 4);
+            mv.sent = own_src(mv.proto, mv.src);
+            mv.scroll = 0;
+            ok = true;
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (ok && sqlite3_prepare_v2(db, "UPDATE messages SET read = 1 WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(q, 1, id);
+        sqlite3_step(q);
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    refresh_msg(); /* the count on the tile */
+    return ok;
+}
+
+static bool mv_delete(int id)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    bool ok = false;
+
+    if (sqlite3_open(MSG_DB, &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "DELETE FROM messages WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(q, 1, id);
+        ok = sqlite3_step(q) == SQLITE_DONE;
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    refresh_msg();
+    return ok;
+}
+
+static void when(long long ts, char *out, size_t n)
+{
+    time_t t = (time_t)ts, now = time(NULL);
+    struct tm a, b;
+
+    localtime_r(&t, &a);
+    localtime_r(&now, &b);
+    if (a.tm_year == b.tm_year && a.tm_yday == b.tm_yday)
+        strftime(out, n, "%H:%M", &a);
+    else
+        strftime(out, n, "%d.%m. %H:%M", &a);
+}
+
+static void draw_msgs(void)
+{
+    header("MSG");
+    if (ml_sel < ml_top)
+        ml_top = ml_sel;
+    if (ml_sel >= ml_top + ML_ROWS)
+        ml_top = ml_sel - ML_ROWS + 1;
+    for (int r = 0; r < ML_ROWS && ml_top + r <= ml_n; r++) {
+        int i = ml_top + r, y = 14 + 12 * r;
+        char line[40];
+
+        if (i == ml_sel)
+            rect(0, y - 1, W, 12, C_SEL);
+        if (i == 0) {
+            text(2, y, C_OK, tsms.text[0] ? "Continue draft" : "New message");
+            continue;
+        }
+        const typeof(ml[0]) *it = &ml[i - 1];
+        snprintf(line, sizeof(line), "%s%.9s", it->sent ? ">" : "", it->sent ? it->dst : it->src);
+        text(2, y, it->read ? C_DIM : C_WARN, line);
+        snprintf(line, sizeof(line), "%.15s", it->text);
+        text(2 + 11 * FW, y, i == ml_sel || !it->read ? C_TXT : C_DIM, line);
+    }
+    footer(ml_sel ? "ENT read  P1 del  ESC" : "ENT write  ESC back", NULL);
+}
+
+/* the text wrapped at words, 26 columns: the lines, or how many */
+static int wrap(const char *t, int first, int rows, int y0)
+{
+    const int cols = 26;
+    const char *p = t;
+    int line = 0;
+    char b[32];
+
+    while (*p) {
+        while (*p == ' ')
+            p++;
+        if (!*p)
+            break;
+        int n = (int)strcspn(p, "\n");
+        if (n > cols) {
+            int k = cols;
+            while (k > 0 && p[k] != ' ')
+                k--;
+            n = k > 0 ? k : cols;
+        }
+        if (line >= first && line < first + rows) {
+            snprintf(b, sizeof(b), "%.*s", n, p);
+            text(2, y0 + 12 * (line - first), C_TXT, b);
+        }
+        line++;
+        p += n;
+        if (*p == '\n')
+            p++;
+    }
+    return line;
+}
+
+static void draw_msg(void)
+{
+    char w[24];
+
+    header(mv.proto[0] == 'T' ? "SDS" : "SMS");
+    when(mv.ts, w, sizeof(w));
+    kv(0, false, mv.sent ? "To" : "From", C_VAL, "%s", mv.sent ? mv.dst : mv.src);
+    kv(1, false, mv.sent ? "Sent" : "To", C_DIM, "%s", mv.sent ? w : mv.dst);
+    if (!mv.sent)
+        rtext(158, 14 + 12, C_DIM, w);
+    int lines = wrap(mv.text, 0, 0, 0); /* counted only */
+    if (mv.scroll > lines - 6)
+        mv.scroll = lines > 6 ? lines - 6 : 0;
+    wrap(mv.text, mv.scroll, 6, 14 + 12 * 2);
+    bool more = mv.scroll + 6 < lines;
+    bool m17 = !strcmp(mv.proto, "M17") && !mv.sent;
+    footer(m17 ? (more ? "ENT reply P1 del v more" : "ENT reply  P1 del  ESC")
+               : (more ? "P1 del  v more  ESC" : "P1 del  ESC back"), NULL);
+}
+
+static void keys_msgs(enum key k)
+{
+    switch (k) {
+    case K_UP: if (ml_sel > 0) ml_sel--; break;
+    case K_DOWN: if (ml_sel < ml_n) ml_sel++; break;
+    case K_ENT:
+        if (ml_sel == 0) { /* write: M17, to the destination of the settings */
+            reply_to[0] = '\0';
+            start_mode(M_M17);
+            scr = S_TWRITE;
+        } else if (mv_open(ml[ml_sel - 1].id)) {
+            scr = S_MSG;
+        }
+        break;
+    case K_LEFT:
+        if (ml_sel > 0 && mv_open(ml[ml_sel - 1].id))
+            scr = S_MDEL;
+        break;
+    case K_ESC: scr = S_MAIN; break;
+    default: break;
+    }
+}
+
+static void keys_msg(enum key k)
+{
+    switch (k) {
+    case K_UP: if (mv.scroll > 0) mv.scroll--; break;
+    case K_DOWN: mv.scroll++; break; /* draw_msg keeps the last lines */
+    case K_LEFT: scr = S_MDEL; break;
+    case K_ENT:
+        if (!strcmp(mv.proto, "M17") && !mv.sent && sms_call_valid(mv.src)) {
+            snprintf(reply_to, sizeof(reply_to), "%.9s", mv.src);
+            start_mode(M_M17);
+            sms_init_as(&tsms, SMS_MAX, false, "");
+            scr = S_TWRITE;
+        }
+        break;
+    case K_ESC:
+        ml_load();
+        scr = S_MSGS;
+        break;
+    default: break;
+    }
+}
+
+static void draw_mdel(void)
+{
+    header("DELETE?");
+    kv(0, false, mv.sent ? "To" : "From", C_VAL, "%s", mv.sent ? mv.dst : mv.src);
+    wrap(mv.text, 0, 6, 14 + 12);
+    footer("ENT delete  ESC keep", NULL);
+}
+
+static void keys_mdel(enum key k)
+{
+    if (k == K_ENT) {
+        say(mv_delete(mv.id) ? "deleted" : "delete failed");
+        ml_load();
+        scr = S_MSGS;
+    } else if (k == K_ESC) {
+        scr = S_MSG;
+    }
+}
+
 static void open_cell(int i)
 {
     switch (i) {
@@ -2579,16 +2884,9 @@ static void open_cell(int i)
         sel_power = 6;
         scr = S_POWER;
         break;
-    case 2: {
-        /* the messages are in gui_test, which opens its list for this file */
-        FILE *f = fopen(OPEN_MSG_FILE, "w");
-        if (f)
-            fclose(f);
-        /* gui_test conflicts with this unit, so systemd stops the menu */
-        system("systemctl --no-block start linht-zmq-proxy.service");
-        system("systemctl --no-block start linht-gui-test.service");
+    case 2:
+        msgs_open();
         break;
-    }
     case 1:
         say("FART not installed");
         break;
@@ -2918,7 +3216,7 @@ static void keys_twrite(enum key k)
             snprintf(tsend_to, sizeof(tsend_to), "%ld", tt.gssi);
             if (st.mode == M_M17) {
                 mset_load();
-                snprintf(m17_to, sizeof(m17_to), "%s", mset.dst);
+                snprintf(m17_to, sizeof(m17_to), "%s", reply_to[0] ? reply_to : mset.dst);
             }
             scr = S_TSEND;
         }
@@ -2944,6 +3242,7 @@ static void keys_tsend(enum key k)
             snprintf(tt.sending_to, sizeof(tt.sending_to), "%s", m17_to);
             tetra_cmd("sms %s %s\n", m17_to, tsms.text);
             sms_init_as(&tsms, SMS_MAX, false, "");
+            reply_to[0] = '\0';
             scr = S_RX;
         }
         return;
@@ -3434,6 +3733,9 @@ int main(void)
             case S_MSET: keys_mset(k); break;
             case S_SATS: keys_sats(k); break;
             case S_CAL: keys_cal(k); break;
+            case S_MSGS: keys_msgs(k); break;
+            case S_MSG: keys_msg(k); break;
+            case S_MDEL: keys_mdel(k); break;
             case S_SAT: keys_sat(k); break;
             case S_MEDIT: keys_medit(k); break;
             case S_SETUP: keys_setup(k); break;
@@ -3488,6 +3790,9 @@ int main(void)
         case S_MSET: draw_mset(); break;
         case S_SATS: draw_sats(); break;
         case S_CAL: draw_cal(); break;
+        case S_MSGS: draw_msgs(); break;
+        case S_MSG: draw_msg(); break;
+        case S_MDEL: draw_mdel(); break;
         case S_SAT: draw_sat(); break;
         case S_MEDIT: draw_medit(); break;
         case S_SETUP: draw_setup(); break;
