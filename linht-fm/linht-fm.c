@@ -1,0 +1,1134 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * linht-fm: an FM transceiver for the LinHT, run by linht-menu like
+ * linht-m17 -R: it owns the SX1255 and hw:SX1255, commands come on stdin,
+ * events go to stdout.
+ *
+ * Receive, 125 kS/s I/Q: DC blocker, channel filter to 25 kS/s (12.5 or
+ * 25 kHz channels), discriminator, noise squelch, CTCSS or DCS decoding,
+ * de-emphasis, 300 Hz high pass, to 48 kHz for the speaker.
+ * Transmit: microphone at 48 kHz, 300 Hz high pass, pre-emphasis, clipper,
+ * 3 kHz low pass, the CTCSS tone or the DCS code added, FM at 125 kS/s.
+ * The transmitter is on RX + shift, 420 to 450 MHz only.
+ *
+ * Tones: 0 none, 88.5 a CTCSS tone (Hz), D023N or D023I a DCS code
+ * (octal, normal or inverted). DCS: the 23-bit Golay (23,12) word of the
+ * code, polynomial 0xC75, data = 0x800 | code, check bits on top, sent
+ * LSB first at 134.4 bit/s, repeated. Normal: a 1 is a positive deviation.
+ *
+ * Emphasis: 6 dB/octave from 212 Hz (750 us, TIA-603), normalised to 1 kHz.
+ * Pre-emphasis on transmit and de-emphasis on receive can be set apart.
+ */
+#include <alsa/asoundlib.h>
+#include <complex.h>
+#include <errno.h>
+#include <getopt.h>
+#include <liblinht-ctrl.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sx1255.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../linht-m17/dsp.h"
+#include "../rxagc/rx_agc.h"
+
+#define SPI_DEV "/dev/spidev0.0"
+#define GPIO_CHIP "/dev/gpiochip0"
+#define SX_RST_PIN 22
+#define RF_CAPTURE "hw:SX1255"
+#define RF_PLAYBACK "hw:SX1255,1"
+#define F_MIN 356000000u    /* the PLL locks from 356 MHz ... */
+#define F_MAX 511999969u    /* ... to the top of the frequency register */
+#define F_MIN_TX 420000000u /* transmit: 420 to 450 MHz only */
+#define F_MAX_TX 450000000u
+#define TX_MAX_S 180
+
+#define RF_RATE 125000
+#define IF_RATE 25000 /* after the channel filter */
+#define SUB_RATE 5000 /* sub-audio, for CTCSS and DCS */
+#define AUDIO_RATE 48000
+#define DCS_BPS 134.4
+
+/* ---- settings, changed by the commands, read by the threads ------------ */
+
+enum { T_NONE, T_CTCSS, T_DCS };
+struct tone {
+    int kind;
+    float hz;      /* CTCSS */
+    uint32_t word; /* DCS, 23 bits, LSB first on air */
+    bool inv;
+    char name[8];
+};
+
+static struct {
+    uint32_t freq;
+    int shift;      /* Hz, TX = RX + shift */
+    bool wide;      /* 25 kHz channel, else 12.5 */
+    int sq;         /* 0 open, 1..9 tighter */
+    bool pre, de;   /* pre-emphasis on TX, de-emphasis on RX */
+    float mic_db;   /* microphone gain */
+    struct tone rx_tone, tx_tone;
+    int gen;        /* +1 at each change, the threads rebuild */
+    long burst_end; /* 1750 Hz until then, ms of mono_ms() */
+} set = { .freq = 433500000, .sq = 3, .pre = true, .de = true, .mic_db = 12 };
+static pthread_mutex_t setl = PTHREAD_MUTEX_INITIALIZER;
+
+static struct {
+    float ppm, mix, att0, att1;
+    int lna, pga, dac;
+    bool noagc;
+    float complex dc;
+    const char *audio;
+} rad = { .mix = -13.5f, .lna = 20, .pga = 24, .audio = "plughw:AUDIO" };
+
+static volatile sig_atomic_t quit;
+static struct rx_agc agc;
+static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool rx_run, tx_run, tx_stop, tx_on;
+static atomic_long beat_main, beat_tx, tx_since;
+static uint32_t tx_freq;
+
+static long long mono_ns(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static long now_s(void)
+{
+    return (long)(mono_ns() / 1000000000LL);
+}
+
+static long mono_ms(void)
+{
+    return (long)(mono_ns() / 1000000LL);
+}
+
+static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ev(const char *fmt, ...)
+{
+    va_list ap;
+
+    pthread_mutex_lock(&out_lock);
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    putchar('\n');
+    fflush(stdout);
+    pthread_mutex_unlock(&out_lock);
+}
+
+static int32_t full(float v)
+{
+    double x = (double)v * 2147483648.0;
+
+    return x >= 2147483647.0 ? INT32_MAX : x <= -2147483648.0 ? INT32_MIN : (int32_t)x;
+}
+
+/* ---- tones ---------------------------------------------------------------- */
+
+static uint32_t golay(uint32_t data)
+{
+    uint32_t cw = data & 0xfff, c = cw;
+
+    for (int i = 0; i < 12; i++) {
+        if (cw & 1)
+            cw ^= 0xC75;
+        cw >>= 1;
+    }
+    return (cw << 12) | c;
+}
+
+/* "0", "off", "88.5", "D023N", "D754I": false when it is none of them */
+static bool tone_parse(const char *s, struct tone *t)
+{
+    memset(t, 0, sizeof(*t));
+    if (!strcmp(s, "0") || !strcasecmp(s, "off") || !strcasecmp(s, "none")) {
+        snprintf(t->name, sizeof(t->name), "off");
+        return true;
+    }
+    if (s[0] == 'D' || s[0] == 'd') {
+        unsigned code = 0;
+        int n = 0;
+        char pol = 'N';
+
+        if (sscanf(s + 1, "%3o%n", &code, &n) != 1 || n != 3)
+            return false;
+        if (s[4])
+            pol = (char)(s[4] & ~0x20);
+        if ((pol != 'N' && pol != 'I') || (s[4] && s[5]))
+            return false;
+        t->kind = T_DCS;
+        t->word = golay(0x800 | code);
+        t->inv = pol == 'I';
+        snprintf(t->name, sizeof(t->name), "D%03o%c", code, pol);
+        return true;
+    }
+    char *e;
+    double hz = strtod(s, &e);
+    if (*e || hz < 60 || hz > 260)
+        return false;
+    t->kind = T_CTCSS;
+    t->hz = (float)hz;
+    snprintf(t->name, sizeof(t->name), "%.1f", hz);
+    return true;
+}
+
+/* the standard CTCSS tones: a decoded tone must beat its neighbours */
+static const float ctcss_std[] = {
+    67.0f, 69.3f, 71.9f, 74.4f, 77.0f, 79.7f, 82.5f, 85.4f, 88.5f, 91.5f, 94.8f, 97.4f,
+    100.0f, 103.5f, 107.2f, 110.9f, 114.8f, 118.8f, 123.0f, 127.3f, 131.8f, 136.5f,
+    141.3f, 146.2f, 151.4f, 156.7f, 159.8f, 162.2f, 165.5f, 167.9f, 171.3f, 173.8f,
+    177.3f, 179.9f, 183.5f, 186.2f, 189.9f, 192.8f, 196.6f, 199.5f, 203.5f, 206.5f,
+    210.7f, 218.1f, 225.7f, 229.1f, 233.6f, 241.8f, 250.3f, 254.1f,
+};
+#define CTCSS_N (int)(sizeof(ctcss_std) / sizeof(ctcss_std[0]))
+
+/* ---- small filters -------------------------------------------------------- */
+
+struct biquad {
+    float b0, b1, b2, a1, a2, z1, z2;
+};
+
+static float bq_run(struct biquad *q, float x)
+{
+    float y = q->b0 * x + q->z1;
+
+    q->z1 = q->b1 * x - q->a1 * y + q->z2;
+    q->z2 = q->b2 * x - q->a2 * y;
+    return y;
+}
+
+/* RBJ high pass */
+static void bq_highpass(struct biquad *q, double fs, double f, double Q)
+{
+    double w = 2 * M_PI * f / fs, c = cos(w), al = sin(w) / (2 * Q), a0 = 1 + al;
+
+    *q = (struct biquad){ (float)((1 + c) / 2 / a0), (float)(-(1 + c) / a0), (float)((1 + c) / 2 / a0),
+                          (float)(-2 * c / a0), (float)((1 - al) / a0), 0, 0 };
+}
+
+/* first order H(s) = (s / z + 1) / (s / p + 1), bilinear, scaled to gain g */
+static void bq_shelf(struct biquad *q, double fs, double fz, double fp, double g)
+{
+    double k = 2 * fs, wz = 2 * M_PI * fz, wp = 2 * M_PI * fp;
+    double b0 = k / wz + 1, b1 = -k / wz + 1, a0 = k / wp + 1, a1 = -k / wp + 1;
+
+    *q = (struct biquad){ (float)(g * b0 / a0), (float)(g * b1 / a0), 0, (float)(a1 / a0), 0, 0, 0 };
+}
+
+/* |H(f)| of a first order shelf, to normalise it to 1 kHz */
+static double shelf_gain(double f, double fz, double fp)
+{
+    return sqrt(1 + (f / fz) * (f / fz)) / sqrt(1 + (f / fp) * (f / fp));
+}
+
+/* 4th order Butterworth high pass at 300 Hz: the sub-audio out of the voice */
+static void hp300_init(struct biquad q[2], double fs)
+{
+    bq_highpass(&q[0], fs, 300, 0.5412);
+    bq_highpass(&q[1], fs, 300, 1.3066);
+}
+
+/* 750 us: 212 Hz, an upper corner well above the voice band keeps it stable */
+#define EMPH_HZ 212.2
+#define EMPH_TOP 9000.0
+
+/* ---- receiver ------------------------------------------------------------- */
+
+static snd_pcm_t *rf_pcm(const char *dev, snd_pcm_stream_t dir, snd_pcm_uframes_t period,
+                         snd_pcm_uframes_t buffer, snd_pcm_uframes_t start)
+{
+    snd_pcm_t *p;
+    snd_pcm_hw_params_t *hw;
+    snd_pcm_sw_params_t *sw;
+    unsigned rate = 96000; /* nominal, the SX1255 is the clock master */
+    int r = snd_pcm_open(&p, dev, dir, 0);
+
+    if (r < 0) {
+        ev("ERR %s: %s", dev, snd_strerror(r));
+        return NULL;
+    }
+    snd_pcm_hw_params_alloca(&hw);
+    snd_pcm_sw_params_alloca(&sw);
+    snd_pcm_hw_params_any(p, hw);
+    if ((r = snd_pcm_hw_params_set_access(p, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
+        (r = snd_pcm_hw_params_set_format(p, hw, SND_PCM_FORMAT_S32_LE)) < 0 ||
+        (r = snd_pcm_hw_params_set_channels(p, hw, 2)) < 0 ||
+        (r = snd_pcm_hw_params_set_rate_near(p, hw, &rate, NULL)) < 0 ||
+        (r = snd_pcm_hw_params_set_period_size_near(p, hw, &period, NULL)) < 0 ||
+        (r = snd_pcm_hw_params_set_buffer_size_near(p, hw, &buffer)) < 0 ||
+        (r = snd_pcm_hw_params(p, hw)) < 0) {
+        ev("ERR %s: %s", dev, snd_strerror(r));
+        snd_pcm_close(p);
+        return NULL;
+    }
+    snd_pcm_sw_params_current(p, sw);
+    snd_pcm_sw_params_set_start_threshold(p, sw, start);
+    snd_pcm_sw_params_set_avail_min(p, sw, period);
+    snd_pcm_sw_params(p, sw);
+    snd_pcm_prepare(p);
+    return p;
+}
+
+/* the speaker, 48 kHz mono, written without waiting: its clock is not ours */
+static snd_pcm_t *audio_open(snd_pcm_stream_t dir, int mode)
+{
+    snd_pcm_t *p;
+    int e = snd_pcm_open(&p, rad.audio, dir, mode);
+
+    if (e < 0) {
+        ev("ERR %s: %s", rad.audio, snd_strerror(e));
+        return NULL;
+    }
+    e = snd_pcm_set_params(p, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, AUDIO_RATE,
+                           1, 80000);
+    if (e < 0) {
+        ev("ERR %s: %s", rad.audio, snd_strerror(e));
+        snd_pcm_close(p);
+        return NULL;
+    }
+    return p;
+}
+
+struct rxdsp {
+    struct dsp_cdec chan;   /* 125k -> 25k */
+    float complex dc, prev;
+    struct dsp_rs sub1;     /* 25k -> 5k, sub-audio */
+    struct biquad sub_lp[2];
+    float sub_dc;
+    struct biquad de, hp[2];
+    struct dsp_rs up;       /* 25k -> 48k */
+    float dev;
+    /* noise squelch: the second difference of the discriminator */
+    float d1, d2;
+    double nacc;
+    int nn;
+    float noise;            /* 0 strong signal ... about 1 no signal */
+    bool open;
+    long closing;           /* ms when it began to close, 0 not */
+    /* CTCSS: Goertzel over 0.4 s at 5 kS/s, every 0.1 s */
+    float hist[2000];
+    int hn;
+    bool tone_ok;
+    int tone_hits;
+    /* DCS: bit clock, 23-bit register */
+    float ph, last;
+    uint32_t reg;
+    int dcs_run, dcs_miss;
+};
+
+static void rx_build(struct rxdsp *d, bool wide)
+{
+    static float ch[201], s1[101], up[48 * 32];
+
+    dsp_cdec_free(&d->chan);
+    dsp_rs_free(&d->sub1);
+    dsp_rs_free(&d->up);
+    memset(d, 0, sizeof(*d));
+    /* Carson: 2 x (2.5 + 3) or 2 x (5 + 3) kHz */
+    dsp_lowpass(ch, 201, (wide ? 8500.0f : 6000.0f) / RF_RATE, 1);
+    dsp_cdec_init(&d->chan, RF_RATE / IF_RATE, ch, 201);
+    dsp_lowpass(s1, 101, 800.0f / IF_RATE, 1);
+    dsp_rs_init(&d->sub1, 1, IF_RATE / SUB_RATE, s1, 101);
+    {
+        /* 4th order low pass at 300 Hz: CTCSS and DCS, no voice */
+        double w = 2 * M_PI * 300 / SUB_RATE, c = cos(w);
+        const double Q[2] = { 0.5412, 1.3066 };
+        for (int i = 0; i < 2; i++) {
+            double al = sin(w) / (2 * Q[i]), a0 = 1 + al;
+            d->sub_lp[i] = (struct biquad){ (float)((1 - c) / 2 / a0), (float)((1 - c) / a0),
+                                            (float)((1 - c) / 2 / a0), (float)(-2 * c / a0),
+                                            (float)((1 - al) / a0), 0, 0 };
+        }
+    }
+    bq_shelf(&d->de, IF_RATE, EMPH_TOP, EMPH_HZ, shelf_gain(1000, EMPH_HZ, EMPH_TOP));
+    hp300_init(d->hp, IF_RATE);
+    /* 25k -> 48k: L 48, M 25, the prototype at 1.2 MHz, 3.6 kHz audio */
+    dsp_lowpass(up, 48 * 32, 3600.0f / (IF_RATE * 48.0f), 48);
+    dsp_rs_init(&d->up, 48, 25, up, 48 * 32);
+    d->dev = wide ? 5000 : 2500;
+}
+
+static float goertzel(const float *x, int n, float hz, float fs)
+{
+    float c = 2 * cosf(2 * (float)M_PI * hz / fs), s1 = 0, s2 = 0;
+
+    for (int i = 0; i < n; i++) {
+        float s = x[i] + c * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    return s1 * s1 + s2 * s2 - c * s1 * s2;
+}
+
+/* the CTCSS tone t in the last 0.4 s: the strongest standard tone near it,
+ * and most of the sub-audio */
+static bool ctcss_check(struct rxdsp *d, float hz)
+{
+    const int n = 2000;
+    float buf[2000], e = 0, p, best = 0;
+
+    for (int i = 0; i < n; i++) {
+        buf[i] = d->hist[(d->hn + i) % n];
+        e += buf[i] * buf[i];
+    }
+    p = goertzel(buf, n, hz, SUB_RATE);
+    for (int i = 0; i < CTCSS_N; i++) {
+        if (fabsf(ctcss_std[i] - hz) < 1.0f || fabsf(ctcss_std[i] - hz) > 12)
+            continue;
+        float q = goertzel(buf, n, ctcss_std[i], SUB_RATE);
+        if (q > best)
+            best = q;
+    }
+    /* a pure tone gives p = e * n / 2 */
+    return e > 0 && p > 0.25f * e * n / 2 && p > 3 * best;
+}
+
+/* the 23 rotations of the word, or of its inverse: errors at most 2 */
+static bool dcs_match(uint32_t reg, uint32_t word)
+{
+    for (int r = 0; r < 23; r++) {
+        uint32_t w = ((word >> r) | (word << (23 - r))) & 0x7fffff;
+        if (__builtin_popcount((reg ^ w) & 0x7fffff) <= 2)
+            return true;
+    }
+    return false;
+}
+
+static void dcs_bit(struct rxdsp *d, float x, const struct tone *t)
+{
+    /* a clock of 134.4 Hz, pulled towards the zero crossings */
+    float step = (float)(DCS_BPS / SUB_RATE);
+
+    if ((x > 0) != (d->last > 0)) {
+        float err = d->ph - 0.5f; /* the crossing should fall at phase 0.5 */
+        d->ph -= 0.1f * err;
+    }
+    d->last = x;
+    d->ph += step;
+    if (d->ph < 1)
+        return;
+    d->ph -= 1; /* the middle of a bit */
+    bool b = (x > 0) != t->inv;
+    d->reg = ((d->reg >> 1) | ((uint32_t)b << 22)) & 0x7fffff;
+    if (dcs_match(d->reg, t->word)) {
+        d->dcs_miss = 0;
+        if (d->dcs_run < 1000)
+            d->dcs_run++;
+    } else if (++d->dcs_miss > 23) {
+        d->dcs_run = 0;
+    }
+}
+
+static void *radio_rx(void *arg)
+{
+    static int32_t raw[2 * 1024];
+    static struct rxdsp d;
+    snd_pcm_t *p = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
+    snd_pcm_t *spk = NULL;
+    int16_t pcm[4096];
+    int pn = 0, gen = -1, idle = 0;
+    struct tone tone = { 0 };
+    int sq = 0;
+    bool de = true;
+    long last = now_s();
+    double pw = 0;
+    long pcnt = 0;
+    const float sq_thr[10] = { 9, 0.80f, 0.60f, 0.45f, 0.33f, 0.25f, 0.18f, 0.13f, 0.09f, 0.06f };
+
+    (void)arg;
+    rx_agc_reapply(&agc);
+    if (p)
+        snd_pcm_start(p);
+    while (p && atomic_load(&rx_run)) {
+        int w = snd_pcm_wait(p, 200);
+        snd_pcm_sframes_t n;
+
+        pthread_mutex_lock(&setl);
+        if (set.gen != gen) {
+            gen = set.gen;
+            rx_build(&d, set.wide);
+            tone = set.rx_tone;
+            sq = set.sq;
+            de = set.de;
+        }
+        pthread_mutex_unlock(&setl);
+        if (w == 0)
+            continue;
+        n = w < 0 ? w : snd_pcm_readi(p, raw, 1024);
+        if (n < 0) {
+            if (snd_pcm_recover(p, (int)n, 1) < 0)
+                break;
+            snd_pcm_start(p);
+            continue;
+        }
+        rx_level_feed("linht-fm", raw, (unsigned)n);
+        rx_agc_poll(&agc);
+        for (snd_pcm_sframes_t i = 0; i < n; i++) {
+            float complex z = raw[2 * i] / 2147483648.0f + I * (raw[2 * i + 1] / 2147483648.0f), y;
+
+            pw += crealf(z) * crealf(z) + cimagf(z) * cimagf(z);
+            d.dc += 2e-4f * (z - d.dc); /* about 4 Hz */
+            if (!dsp_cdec_push(&d.chan, z - d.dc, &y))
+                continue;
+            /* the discriminator, in units of the peak deviation */
+            float f = cargf(y * conjf(d.prev)) * (IF_RATE / (2 * (float)M_PI)) / d.dev;
+            d.prev = y;
+
+            /* noise: the second difference, large on noise, small on voice */
+            float dd = f - 2 * d.d1 + d.d2;
+            d.d2 = d.d1;
+            d.d1 = f;
+            d.nacc += dd * dd;
+            if (++d.nn == IF_RATE / 50) { /* 20 ms */
+                /* no signal reads about 1 (measured 2026-12-05: 0.30 with 0.33,
+                 * the channel filter narrows the noise), full quieting 0 */
+                float ref = (float)(IF_RATE / d.dev) * (IF_RATE / d.dev) * 0.10f;
+                float v = (float)(d.nacc / d.nn) / ref;
+                d.noise += 0.3f * (v - d.noise);
+                d.nacc = 0;
+                d.nn = 0;
+                bool was = d.open;
+                if (sq == 0)
+                    d.open = true;
+                else if (d.noise < sq_thr[sq]) {
+                    d.open = true;
+                    d.closing = 0;
+                } else if (d.open && d.noise > 1.3f * sq_thr[sq]) {
+                    if (!d.closing)
+                        d.closing = mono_ms();
+                    else if (mono_ms() - d.closing > 150) /* the tail */
+                        d.open = false;
+                }
+                if (d.open != was)
+                    ev("SQ %s", d.open ? "open" : "closed");
+            }
+
+            /* sub-audio, 5 kS/s */
+            float s;
+            if (dsp_rs_push(&d.sub1, f, &s)) {
+                s = bq_run(&d.sub_lp[1], bq_run(&d.sub_lp[0], s));
+                d.sub_dc += 2e-4f * (s - d.sub_dc); /* the carrier offset */
+                s -= d.sub_dc;
+                d.hist[d.hn] = s;
+                d.hn = (d.hn + 1) % 2000;
+                if (tone.kind == T_CTCSS && d.hn % 500 == 0) {
+                    /* 0..4: on at 2, off at 0, a word of voice does not cut it */
+                    bool ok = ctcss_check(&d, tone.hz);
+                    d.tone_hits = ok ? (d.tone_hits < 4 ? d.tone_hits + 1 : 4)
+                                     : (d.tone_hits > 0 ? d.tone_hits - 1 : 0);
+                }
+                if (tone.kind == T_DCS)
+                    dcs_bit(&d, s, &tone);
+            }
+            bool tok = tone.kind == T_NONE ||
+                       (tone.kind == T_CTCSS && d.tone_hits >= (d.tone_ok ? 1 : 2)) ||
+                       (tone.kind == T_DCS && d.dcs_run >= 23);
+            if (tok != d.tone_ok) {
+                d.tone_ok = tok;
+                if (tone.kind != T_NONE)
+                    ev("TONE %s", tok ? "ok" : "no");
+            }
+
+            /* voice */
+            float a = de ? bq_run(&d.de, f) : f;
+            a = bq_run(&d.hp[1], bq_run(&d.hp[0], a));
+            if (!(d.open && d.tone_ok))
+                a = 0;
+            float o[3];
+            int m = dsp_rs_push(&d.up, a, o);
+            for (int j = 0; j < m && pn < 4096; j++) {
+                float v = o[j] * 0.45f * 32767;
+                pcm[pn++] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+            }
+        }
+        /* the speaker: open while the squelch is, closed 1 s after */
+        bool talk = d.open && d.tone_ok;
+        idle = talk ? 0 : idle + 1;
+        if (!spk && talk)
+            spk = audio_open(SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
+        if (spk && idle > 125) { /* 1024 frames at 125k: 8 ms, 125 of them */
+            snd_pcm_drop(spk);
+            snd_pcm_close(spk);
+            spk = NULL;
+        }
+        if (spk) {
+            snd_pcm_sframes_t wr = snd_pcm_writei(spk, pcm, (snd_pcm_uframes_t)pn);
+            if (wr == -EPIPE || wr == -ESTRPIPE) {
+                snd_pcm_recover(spk, (int)wr, 1);
+                int16_t z[2400] = { 0 }; /* 50 ms ahead, against the next one */
+                snd_pcm_writei(spk, z, 2400);
+                snd_pcm_writei(spk, pcm, (snd_pcm_uframes_t)pn);
+            }
+        }
+        pn = 0;
+        pcnt += n;
+        if (now_s() != last) {
+            last = now_s();
+            ev("STAT level %.1f noise %.2f sq %s tone %s", 10 * log10(pw / (pcnt ? pcnt : 1) + 1e-15),
+               d.noise, d.open ? "open" : "closed",
+               tone.kind == T_NONE ? "-" : d.tone_ok ? "ok" : "no");
+            pw = 0;
+            pcnt = 0;
+        }
+    }
+    if (spk)
+        snd_pcm_close(spk);
+    if (p) {
+        snd_pcm_drop(p);
+        snd_pcm_close(p);
+    }
+    return NULL;
+}
+
+/* ---- transmitter ---------------------------------------------------------- */
+
+#define MIC_N (AUDIO_RATE / 2) /* 0.5 s */
+static struct {
+    pthread_mutex_t lock;
+    float s[MIC_N];
+    int head, n;
+} mic = { .lock = PTHREAD_MUTEX_INITIALIZER };
+static atomic_bool mic_run;
+
+static void *mic_thread(void *arg)
+{
+    snd_pcm_t *p = audio_open(SND_PCM_STREAM_CAPTURE, 0);
+    int16_t b[480];
+
+    (void)arg;
+    while (p && atomic_load(&mic_run)) {
+        snd_pcm_sframes_t r = snd_pcm_readi(p, b, 480);
+
+        if (r < 0) {
+            if (snd_pcm_recover(p, (int)r, 1) < 0)
+                break;
+            continue;
+        }
+        pthread_mutex_lock(&mic.lock);
+        for (int i = 0; i < r; i++) {
+            if (mic.n == MIC_N) { /* the clocks drift: keep the delay short */
+                mic.head = (mic.head + 1) % MIC_N;
+                mic.n--;
+            }
+            mic.s[(mic.head + mic.n++) % MIC_N] = b[i] / 32768.0f;
+        }
+        pthread_mutex_unlock(&mic.lock);
+    }
+    if (p) {
+        snd_pcm_drop(p);
+        snd_pcm_close(p);
+    }
+    return NULL;
+}
+
+static void sx_setup(uint32_t f)
+{
+    sx1255_reset();
+    sx1255_set_rate(SX1255_RATE_125K);
+    sx1255_set_rx_freq((uint32_t)llround(f * (1.0 + rad.ppm * 1e-6)));
+    sx1255_set_tx_freq((uint32_t)llround(f * (1.0 + rad.ppm * 1e-6)));
+    sx1255_set_lna_gain((uint8_t)rad.lna);
+    sx1255_set_pga_gain((uint8_t)rad.pga);
+    sx1255_set_dac_gain((int8_t)rad.dac);
+    sx1255_set_mixer_gain(rad.mix);
+}
+
+static void rf_off(void)
+{
+    linht_ctrl_pa_enable_set(false); /* board PA first */
+    sx1255_enable_tx_pa(false);
+    sx1255_enable_tx(false);
+    linht_ctrl_tx_rx_switch_set(false);
+    linht_ctrl_red_led_set(false);
+    atomic_store(&tx_on, false);
+}
+
+static int rf_on(uint32_t f)
+{
+    sx1255_enable_rx(false);
+    sx_setup(f); /* without the reset all but the first transmission are noise */
+    sx1255_enable_tx(true);
+    if (sx1255_wait_pll_lock(true, false, 200000) != 0) {
+        sx1255_enable_tx(false);
+        return -1;
+    }
+    atomic_store(&tx_since, now_s());
+    atomic_store(&tx_on, true);
+    sx1255_enable_tx_pa(true);
+    linht_ctrl_tx_rx_switch_set(true);
+    linht_ctrl_pa_enable_set(true); /* board PA last */
+    linht_ctrl_red_led_set(true);
+    return 0;
+}
+
+static void *watchdog(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        long t;
+
+        usleep(500000);
+        t = now_s();
+        if (t - atomic_load(&beat_main) > 8 ||
+            (atomic_load(&tx_on) && (t - atomic_load(&beat_tx) > 5 ||
+                                      t - atomic_load(&tx_since) > TX_MAX_S + 10))) {
+            linht_ctrl_pa_enable_set(false);
+            linht_ctrl_tx_rx_switch_set(false);
+            linht_ctrl_red_led_set(false);
+            fprintf(stderr, "linht-fm: watchdog\n");
+            _exit(3); /* linht-tx-off does the SX1255 */
+        }
+    }
+    return NULL;
+}
+
+#define TX_CHUNK 960 /* 20 ms of audio */
+
+static void *radio_tx(void *arg)
+{
+    static float lp[101], up[125 * 40];
+    static int32_t iq[2 * (TX_CHUNK * 125 / 48 + 8)];
+    struct biquad hp[2], pre;
+    struct dsp_rs ip, flt;
+    float dev, sub_dev, mic_g, ph_sub = 0, ph_b = 0, dcs_ph = 0;
+    double ph = 0;
+    int dcs_bit = 0;
+    unsigned under = 0;
+    struct tone tone;
+    bool use_pre;
+    pthread_t mt;
+    bool have_mic;
+    snd_pcm_t *p;
+    bool ok = true;
+    long last_stat = 0;
+
+    (void)arg;
+    atomic_store(&beat_tx, now_s());
+    pthread_mutex_lock(&setl);
+    dev = set.wide ? 5000 : 2500;
+    sub_dev = set.wide ? 600 : 350;
+    mic_g = powf(10, set.mic_db / 20);
+    tone = set.tx_tone;
+    use_pre = set.pre;
+    pthread_mutex_unlock(&setl);
+    hp300_init(hp, AUDIO_RATE);
+    bq_shelf(&pre, AUDIO_RATE, EMPH_HZ, EMPH_TOP, 1 / shelf_gain(1000, EMPH_HZ, EMPH_TOP));
+    dsp_lowpass(lp, 101, 3000.0f / AUDIO_RATE, 1); /* after the clipper */
+    dsp_rs_init(&flt, 1, 1, lp, 101);
+    /* 48k -> 125k: L 125, M 48, the prototype at 6 MHz */
+    dsp_lowpass(up, 125 * 40, 4000.0f / (AUDIO_RATE * 125.0f), 125);
+    dsp_rs_init(&ip, 125, 48, up, 125 * 40);
+
+    mic.n = mic.head = 0;
+    atomic_store(&mic_run, true);
+    have_mic = pthread_create(&mt, NULL, mic_thread, NULL) == 0;
+    p = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 4096);
+    if (!p || rf_on(tx_freq) != 0) {
+        ev("ERR transmitter");
+        ok = false;
+    }
+    if (ok)
+        ev("TX on %u", tx_freq);
+    while (ok && !atomic_load(&tx_stop) && !quit) {
+        float a[TX_CHUNK];
+        int got;
+        long burst;
+
+        atomic_store(&beat_tx, now_s());
+        if (now_s() != last_stat) {
+            last_stat = now_s();
+            ev("STAT tx %ld s", last_stat - atomic_load(&tx_since));
+        }
+        pthread_mutex_lock(&setl);
+        burst = set.burst_end;
+        pthread_mutex_unlock(&setl);
+        pthread_mutex_lock(&mic.lock);
+        while (mic.n > 4 * TX_CHUNK) { /* the clocks drift: keep the delay short */
+            mic.head = (mic.head + 1) % MIC_N;
+            mic.n--;
+        }
+        got = mic.n < TX_CHUNK ? mic.n : TX_CHUNK;
+        for (int i = 0; i < got; i++)
+            a[i] = mic.s[(mic.head + i) % MIC_N];
+        mic.head = (mic.head + got) % MIC_N;
+        mic.n -= got;
+        pthread_mutex_unlock(&mic.lock);
+        for (int i = got; i < TX_CHUNK; i++)
+            a[i] = 0;
+
+        int k = 0;
+        bool bursting = mono_ms() < burst;
+        for (int i = 0; i < TX_CHUNK; i++) {
+            float v = bq_run(&hp[1], bq_run(&hp[0], a[i] * mic_g));
+            if (use_pre)
+                v = bq_run(&pre, v);
+            /* the voice may use what the sub-audio leaves */
+            float lim = 1 - sub_dev / dev;
+            v = v > lim ? lim : v < -lim ? -lim : v;
+            float y;
+            dsp_rs_push(&flt, v, &y);
+            if (bursting) {
+                y = 0.6f * sinf(ph_b);
+                ph_b += 2 * (float)M_PI * 1750 / AUDIO_RATE;
+                if (ph_b > (float)M_PI)
+                    ph_b -= 2 * (float)M_PI;
+            }
+            float hz = y * dev;
+            if (tone.kind == T_CTCSS) {
+                hz += sub_dev * sinf(ph_sub);
+                ph_sub += 2 * (float)M_PI * tone.hz / AUDIO_RATE;
+                if (ph_sub > (float)M_PI)
+                    ph_sub -= 2 * (float)M_PI;
+            } else if (tone.kind == T_DCS) {
+                bool b = (tone.word >> dcs_bit) & 1;
+                hz += (b != tone.inv ? sub_dev : -sub_dev);
+                dcs_ph += (float)(DCS_BPS / AUDIO_RATE);
+                if (dcs_ph >= 1) {
+                    dcs_ph -= 1;
+                    dcs_bit = (dcs_bit + 1) % 23;
+                }
+            }
+            float o[4];
+            int m = dsp_rs_push(&ip, hz, o);
+            for (int j = 0; j < m; j++) {
+                ph += 2 * M_PI * o[j] / RF_RATE;
+                if (ph > M_PI)
+                    ph -= 2 * M_PI;
+                else if (ph < -M_PI)
+                    ph += 2 * M_PI;
+                iq[2 * k] = full(0.5f * (float)cos(ph) + crealf(rad.dc));
+                iq[2 * k + 1] = full(0.5f * (float)sin(ph) + cimagf(rad.dc));
+                k++;
+            }
+        }
+        for (int done = 0; done < k && ok;) {
+            snd_pcm_sframes_t w = snd_pcm_writei(p, &iq[2 * done], (snd_pcm_uframes_t)(k - done));
+            if (w < 0) {
+                under++;
+                if (snd_pcm_recover(p, (int)w, 1) < 0)
+                    ok = false;
+                continue;
+            }
+            done += (int)w;
+        }
+    }
+    /* what is still in the buffer goes out before the PA is off */
+    for (int i = 0; ok && p && !quit && i < 60; i++) {
+        snd_pcm_sframes_t left;
+
+        if (snd_pcm_state(p) != SND_PCM_STATE_RUNNING || snd_pcm_delay(p, &left) < 0 || left < 300)
+            break;
+        usleep(3000);
+    }
+    rf_off();
+    if (have_mic) {
+        atomic_store(&mic_run, false);
+        pthread_join(mt, NULL);
+    }
+    if (p) {
+        snd_pcm_drop(p);
+        snd_pcm_close(p);
+    }
+    dsp_rs_free(&ip);
+    dsp_rs_free(&flt);
+    ev("TX off, underruns %u%s", under, ok ? "" : " FAILED");
+    atomic_store(&tx_run, false);
+    return NULL;
+}
+
+/* ---- control -------------------------------------------------------------- */
+
+static pthread_t rx_t, tx_t;
+static bool rx_active, tx_active;
+
+static void radio_rx_start(void)
+{
+    pthread_mutex_lock(&setl);
+    uint32_t f = set.freq;
+    set.gen++; /* the receiver starts afresh */
+    pthread_mutex_unlock(&setl);
+    sx_setup(f);
+    sx1255_enable_rx(true);
+    atomic_store(&rx_run, true);
+    rx_active = pthread_create(&rx_t, NULL, radio_rx, NULL) == 0;
+    ev("RX fm %u", f);
+}
+
+static void radio_rx_stop(void)
+{
+    atomic_store(&rx_run, false);
+    if (rx_active)
+        pthread_join(rx_t, NULL);
+    rx_active = false;
+}
+
+static void say_settings(void)
+{
+    pthread_mutex_lock(&setl);
+    ev("SET freq %u shift %d bw %s sq %d pre %d de %d rxtone %s txtone %s", set.freq, set.shift,
+       set.wide ? "25" : "12.5", set.sq, set.pre, set.de, set.rx_tone.name, set.tx_tone.name);
+    pthread_mutex_unlock(&setl);
+}
+
+static bool radio_command(char *line)
+{
+    unsigned v;
+    int i;
+    char s[16];
+    struct tone t;
+
+    if (sscanf(line, "ptt %u", &v) == 1) {
+        if (v && !tx_active) {
+            pthread_mutex_lock(&setl);
+            long f = (long)set.freq + set.shift;
+            pthread_mutex_unlock(&setl);
+            if (f < F_MIN_TX || f > F_MAX_TX) {
+                ev("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
+                return true;
+            }
+            tx_freq = (uint32_t)f;
+            radio_rx_stop();
+            atomic_store(&tx_stop, false);
+            atomic_store(&tx_run, true);
+            tx_active = pthread_create(&tx_t, NULL, radio_tx, NULL) == 0;
+            if (!tx_active) {
+                atomic_store(&tx_run, false);
+                radio_rx_start();
+            }
+        } else if (!v) {
+            atomic_store(&tx_stop, true);
+        }
+    } else if (sscanf(line, "freq %u", &v) == 1) {
+        if (v < F_MIN || v > F_MAX || tx_active) {
+            ev("ERR freq");
+        } else {
+            radio_rx_stop();
+            pthread_mutex_lock(&setl);
+            set.freq = v;
+            pthread_mutex_unlock(&setl);
+            radio_rx_start();
+        }
+    } else if (sscanf(line, "shift %d", &i) == 1) {
+        pthread_mutex_lock(&setl);
+        set.shift = i;
+        pthread_mutex_unlock(&setl);
+        say_settings();
+    } else if (sscanf(line, "bw %15s", s) == 1) {
+        pthread_mutex_lock(&setl);
+        set.wide = atof(s) > 20;
+        set.gen++;
+        pthread_mutex_unlock(&setl);
+        say_settings();
+    } else if (sscanf(line, "sq %d", &i) == 1 && i >= 0 && i <= 9) {
+        pthread_mutex_lock(&setl);
+        set.sq = i;
+        set.gen++;
+        pthread_mutex_unlock(&setl);
+        say_settings();
+    } else if (sscanf(line, "pre %u", &v) == 1) {
+        pthread_mutex_lock(&setl);
+        set.pre = v;
+        pthread_mutex_unlock(&setl);
+        say_settings();
+    } else if (sscanf(line, "de %u", &v) == 1) {
+        pthread_mutex_lock(&setl);
+        set.de = v;
+        set.gen++;
+        pthread_mutex_unlock(&setl);
+        say_settings();
+    } else if (sscanf(line, "rxtone %15s", s) == 1 || sscanf(line, "txtone %15s", s) == 1) {
+        if (!tone_parse(s, &t)) {
+            ev("ERR tone %s", s);
+            return true;
+        }
+        pthread_mutex_lock(&setl);
+        if (line[0] == 'r') {
+            set.rx_tone = t;
+            set.gen++;
+        } else {
+            set.tx_tone = t;
+        }
+        pthread_mutex_unlock(&setl);
+        say_settings();
+    } else if (sscanf(line, "burst %u", &v) == 1) {
+        pthread_mutex_lock(&setl);
+        set.burst_end = mono_ms() + (v > 3000 ? 3000 : (long)v);
+        pthread_mutex_unlock(&setl);
+    } else if (!strncmp(line, "quit", 4)) {
+        return false;
+    } else {
+        ev("ERR %s", line);
+    }
+    return true;
+}
+
+static int radio(void)
+{
+    char buf[1024];
+    size_t len = 0;
+    bool go = true;
+    pthread_t wt;
+
+    if (sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0) {
+        ev("ERR SX1255");
+        return 1;
+    }
+    sx_setup(set.freq);
+    rf_off();
+    if (linht_ctrl_atten_init() == 0) {
+        linht_ctrl_atten_set(1, rad.att0);
+        linht_ctrl_atten_set(2, rad.att1);
+    }
+    rx_agc_init(&agc, !rad.noagc, rad.lna, rad.pga, rad.att0, rad.att1);
+    atomic_store(&beat_main, now_s());
+    if (pthread_create(&wt, NULL, watchdog, NULL) != 0) {
+        ev("ERR threads");
+        rf_off();
+        return 1;
+    }
+    say_settings();
+    radio_rx_start();
+
+    while (go && !quit) {
+        struct pollfd pf = { .fd = STDIN_FILENO, .events = POLLIN };
+
+        atomic_store(&beat_main, now_s());
+        if (poll(&pf, 1, 100) > 0) {
+            ssize_t n = read(STDIN_FILENO, buf + len, sizeof(buf) - 1 - len);
+            char *nl;
+
+            if (n == 0 || (n < 0 && errno != EINTR))
+                break; /* whoever controls us is gone */
+            if (n > 0)
+                len += (size_t)n;
+            buf[len] = 0;
+            while (go && (nl = strchr(buf, '\n'))) {
+                *nl = 0;
+                go = radio_command(buf);
+                len -= (size_t)(nl + 1 - buf);
+                memmove(buf, nl + 1, len + 1);
+            }
+            if (len == sizeof(buf) - 1)
+                len = 0;
+        }
+        if (tx_active && atomic_load(&tx_on) && now_s() - atomic_load(&tx_since) >= TX_MAX_S &&
+            !atomic_load(&tx_stop)) {
+            ev("ERR TX limit %d s", TX_MAX_S);
+            atomic_store(&tx_stop, true);
+        }
+        if (tx_active && !atomic_load(&tx_run)) {
+            pthread_join(tx_t, NULL);
+            tx_active = false;
+            if (!quit)
+                radio_rx_start();
+        }
+    }
+
+    radio_rx_stop();
+    if (tx_active) {
+        atomic_store(&tx_stop, true);
+        pthread_join(tx_t, NULL);
+    }
+    rf_off();
+    sx1255_enable_rx(false);
+    sx1255_cleanup();
+    linht_ctrl_atten_cleanup();
+    return 0;
+}
+
+static void on_signal(int s)
+{
+    (void)s;
+    quit = 1;
+}
+
+static void usage(const char *p)
+{
+    fprintf(stderr,
+            "usage: %s [-f HZ] [-s SHIFT] [-b 12.5|25] [-q SQ] [-r TONE] [-t TONE] [-e EMPH]\n"
+            "          [-g MIC_DB] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
+            "          [-o DC] [-a AUDIO] [-G]\n"
+            "  -f  receive frequency, Hz; -s transmit shift, Hz (TX = RX + shift)\n"
+            "  -b  channel, 12.5 or 25 kHz (2.5 or 5 kHz deviation)\n"
+            "  -q  squelch, 0 open, 1 to 9 tighter (3)\n"
+            "  -r  receive tone, -t transmit tone: 0, a CTCSS tone (88.5), a DCS\n"
+            "      code (D023N, D023I)\n"
+            "  -e  emphasis: 0 none, 1 pre-emphasis (TX), 2 de-emphasis (RX), 3 both (3)\n"
+            "  -g  microphone gain, dB (12)\n"
+            "  -x  frequency correction, ppm; -l -p -A receive gains and attenuators;\n"
+            "      -M -d mixer and DAC gain; -o transmitter DC correction (0.04+0.03j);\n"
+            "      -G no receive AGC; -a microphone and speaker (plughw:AUDIO)\n"
+            "stdin: ptt 1|0, freq HZ, shift HZ, bw 12.5|25, sq N, pre 0|1, de 0|1,\n"
+            "       rxtone TONE, txtone TONE, burst MS (1750 Hz while transmitting), quit\n"
+            "stdout: RX fm HZ, SET ..., STAT level DB noise N sq open|closed tone ok|no|-,\n"
+            "        SQ open|closed, TONE ok|no, TX on HZ, STAT tx N s, TX off, ERR ...\n",
+            p);
+}
+
+int main(int argc, char **argv)
+{
+    int c, e;
+
+    tone_parse("0", &set.rx_tone);
+    tone_parse("0", &set.tx_tone);
+    while ((c = getopt(argc, argv, "f:s:b:q:r:t:e:g:x:l:p:A:M:d:o:a:Gh")) != -1) {
+        switch (c) {
+        case 'f': set.freq = (uint32_t)strtoul(optarg, NULL, 10); break;
+        case 's': set.shift = atoi(optarg); break;
+        case 'b': set.wide = atof(optarg) > 20; break;
+        case 'q': set.sq = atoi(optarg) < 0 ? 0 : atoi(optarg) > 9 ? 9 : atoi(optarg); break;
+        case 'r':
+        case 't':
+            if (!tone_parse(optarg, c == 'r' ? &set.rx_tone : &set.tx_tone)) {
+                fprintf(stderr, "linht-fm: bad tone %s\n", optarg);
+                return 1;
+            }
+            break;
+        case 'e':
+            e = atoi(optarg);
+            set.pre = e & 1;
+            set.de = (e & 2) != 0;
+            break;
+        case 'g': set.mic_db = (float)atof(optarg); break;
+        case 'x': rad.ppm = (float)atof(optarg); break;
+        case 'l': rad.lna = atoi(optarg); break;
+        case 'p': rad.pga = atoi(optarg); break;
+        case 'A': sscanf(optarg, "%f:%f", &rad.att0, &rad.att1); break;
+        case 'M': rad.mix = (float)atof(optarg); break;
+        case 'd': rad.dac = atoi(optarg); break;
+        case 'o': {
+            float re = 0, im = 0;
+            if (sscanf(optarg, "%f%fj", &re, &im) >= 1)
+                rad.dc = re + im * I;
+            break;
+        }
+        case 'a': rad.audio = optarg; break;
+        case 'G': rad.noagc = true; break;
+        default: usage(argv[0]); return c == 'h' ? 0 : 1;
+        }
+    }
+    if (set.freq < F_MIN || set.freq > F_MAX) {
+        usage(argv[0]);
+        return 1;
+    }
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGHUP, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+    return radio();
+}

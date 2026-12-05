@@ -2039,10 +2039,16 @@ static void keys_setup(enum key k)
     } else if (d) {
         switch (su.sel) {
         case SU_GNSS: su.gnss = !su.gnss; break;
-        case SU_KBD: su.kbd = !su.kbd; break;
+        case SU_KBD: su.kbd = !su.kbd;
+            kbd_backlight_config(su.kbd, su_bright[su.bright]); /* seen at once */
+            lcd_backlight(true);
+            break;
         case SU_AGC: su.agc = !su.agc; break;
         case SU_DISP: su.disp = su.disp + d < 0 ? 0 : su.disp + d > 6 ? 6 : su.disp + d; break;
-        case SU_BRIGHT: su.bright = su.bright + d < 0 ? 0 : su.bright + d > 4 ? 4 : su.bright + d; break;
+        case SU_BRIGHT: su.bright = su.bright + d < 0 ? 0 : su.bright + d > 4 ? 4 : su.bright + d;
+            kbd_backlight_config(su.kbd, su_bright[su.bright]); /* seen at once */
+            lcd_backlight(true);
+            break;
         case SU_PPM: su.ppm10 = su.ppm10 + d < -1000 ? -1000 : su.ppm10 + d > 1000 ? 1000 : su.ppm10 + d; break;
         case SU_DBRIGHT: su.dbright = su.dbright + d < 0 ? 0 : su.dbright + d > 4 ? 4 : su.dbright + d;
             lcd_backlight_config(su_bright[su.dbright]); /* seen at once */
