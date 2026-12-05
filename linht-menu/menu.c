@@ -66,6 +66,7 @@
 #define RUN_DIR "/run/linht-menu"
 #define TETRA_BIN "/usr/bin/linht-tetra"
 #define M17_BIN "/usr/bin/linht-m17"
+#define ANALOG_BIN "/usr/bin/linht-analog"
 #define TLE_FETCH "/usr/bin/linht-tle-fetch"
 #define M17_META_FILE "/var/lib/linht/m17-meta-text"
 #define TX_OFF "/usr/bin/linht-tx-off"
@@ -282,6 +283,10 @@ static struct {
     long m17_freq;
     int disp_timeout;
     int ssb_lo, ssb_hi; /* USB/LSB audio filter, Hz */
+    /* FM: the fm block of settings.yaml */
+    bool fm_wide, fm_pre, fm_de;
+    int fm_sq, fm_shift, fm_mic; /* 0..9, Hz, dB */
+    char fm_rxtone[8], fm_txtone[8];
 } cfg;
 
 /* the lines below "name:" (at any depth) that are indented deeper, as a
@@ -367,6 +372,26 @@ static void load_settings(void)
             cfg.ssb_hi = 3000;
         }
         free(sb);
+    }
+    {
+        char *fb = t ? yaml_block(t, "fm") : NULL, fv[16];
+        cfg.fm_wide = yaml_num(fb, "bw", 12.5) > 20;
+        cfg.fm_sq = (int)yaml_num(fb, "squelch", 3);
+        if (cfg.fm_sq < 0 || cfg.fm_sq > 9)
+            cfg.fm_sq = 3;
+        cfg.fm_shift = (int)yaml_num(fb, "shift", 0);
+        cfg.fm_mic = (int)yaml_num(fb, "mic_gain", 12);
+        if (cfg.fm_mic < 0 || cfg.fm_mic > 24)
+            cfg.fm_mic = 12;
+        cfg.fm_pre = !(fb && yaml_first(fb, "pre_emphasis", fv, sizeof(fv)) && !strcmp(fv, "false"));
+        cfg.fm_de = !(fb && yaml_first(fb, "de_emphasis", fv, sizeof(fv)) && !strcmp(fv, "false"));
+        snprintf(cfg.fm_rxtone, sizeof(cfg.fm_rxtone), "off");
+        snprintf(cfg.fm_txtone, sizeof(cfg.fm_txtone), "off");
+        if (fb && yaml_first(fb, "rx_tone", fv, sizeof(fv)) && fv[0])
+            snprintf(cfg.fm_rxtone, sizeof(cfg.fm_rxtone), "%.7s", fv);
+        if (fb && yaml_first(fb, "tx_tone", fv, sizeof(fv)) && fv[0])
+            snprintf(cfg.fm_txtone, sizeof(cfg.fm_txtone), "%.7s", fv);
+        free(fb);
     }
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
@@ -763,10 +788,14 @@ static void rx_spawn(int mode)
 }
 
 /* the SSB filter of the running receiver, at once */
+static void tetra_cmd(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 static void rx_filter(int lo, int hi)
 {
-    if (rx_in >= 0 && rx_pid > 0)
+    if (rx_in >= 0 && rx_pid > 0) /* som_rx of SATS */
         dprintf(rx_in, "lo %d\nhi %d\n", lo, hi);
+    else
+        tetra_cmd("lo %d\nhi %d\n", lo, hi); /* linht-analog */
 }
 
 static void rx_poll(void)
@@ -871,9 +900,15 @@ static bool is_ssb(int m)
 }
 
 /* a mode run by its own program over pipes: TETRA and M17 */
+static bool is_analog(int m)
+{
+    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB;
+}
+
+/* every mode of the RADIO list runs as a program of its own now */
 static bool is_child(int m)
 {
-    return is_tetra(m) || m == M_M17;
+    return is_tetra(m) || m == M_M17 || is_analog(m);
 }
 
 static void tetra_cmd(const char *fmt, ...)
@@ -1155,6 +1190,23 @@ static void tetra_start(int mode)
     tt.mode = mode;
     tt.locked = false;
     tt.pid = fork();
+    if (tt.pid == 0 && is_analog(mode)) {
+        char band[24], sq[4], sh[16], em[4], mic[8];
+        snprintf(band, sizeof(band), "%d:%d", cfg.ssb_lo, cfg.ssb_hi);
+        snprintf(sq, sizeof(sq), "%d", cfg.fm_sq);
+        snprintf(sh, sizeof(sh), "%d", cfg.fm_shift);
+        snprintf(em, sizeof(em), "%d", (cfg.fm_pre ? 1 : 0) | (cfg.fm_de ? 2 : 0));
+        snprintf(mic, sizeof(mic), "%d", cfg.fm_mic);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        dup2(a[0], STDIN_FILENO);
+        dup2(b[1], STDOUT_FILENO);
+        execl(ANALOG_BIN, "linht-analog", "-m", modes[mode].key, "-f", f, "-x", ppm, "-l", lna,
+              "-p", pga, "-A", att, "-M", mix, "-d", dac, "-o", dc, "-w", band,
+              "-b", cfg.fm_wide ? "25" : "12.5", "-q", sq, "-s", sh, "-e", em, "-g", mic,
+              "-r", cfg.fm_rxtone, "-t", cfg.fm_txtone,
+              agc.enabled ? (char *)NULL : "-G", (char *)NULL);
+        _exit(127);
+    }
     if (tt.pid == 0 && mode == M_M17) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
@@ -1225,11 +1277,36 @@ static void m17_line(char *l)
     }
 }
 
+/* linht-analog: the level, the squelch (tt.locked: open), TX, errors */
+static void analog_line(char *l)
+{
+    if (sscanf(l, "STAT level %f", &tt.level) == 1) {
+        tt.locked = strstr(l, " sq open") != NULL;
+        return;
+    }
+    if (!strncmp(l, "STAT", 4))
+        return;
+    if (!strncmp(l, "SQ ", 3)) {
+        tt.locked = !strncmp(l + 3, "open", 4);
+    } else if (!strncmp(l, "TX on", 5)) {
+        tt.tx = true;
+        tt.info[3][0] = '\0';
+    } else if (!strncmp(l, "TX off", 6) || !strncmp(l, "RX ", 3)) {
+        tt.tx = false;
+    } else if (!strncmp(l, "ERR ", 4)) {
+        snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
+    }
+}
+
 static void tetra_line(char *l)
 {
     tt.seen = now_s();
     if (tt.mode == M_M17) {
         m17_line(l);
+        return;
+    }
+    if (is_analog(tt.mode)) {
+        analog_line(l);
         return;
     }
     if (sscanf(l, "STAT level %f offset %f", &tt.level, &tt.offset) >= 1 || !strncmp(l, "STAT", 4))
@@ -1327,7 +1404,7 @@ static void tetra_stop(void)
 /* ---- screens --------------------------------------------------------- */
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
-              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL };
+              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1339,8 +1416,9 @@ static int sel_power;    /* row */
 static char toast[32];
 static double toast_until;
 static char entry[16];   /* frequency being typed on the RX screen */
-static int step_idx = 3;
-static const long steps[] = { 100, 500, 1000, 12500, 25000, 100000, 1000000 };
+static int step_idx = 4; /* 12.5 kHz */
+static const long steps[] = { 100, 500, 1000, 6250, 12500, 25000, 100000, 250000, 500000, 1000000 };
+#define STEPS_N (int)(sizeof(steps) / sizeof(steps[0]))
 static volatile sig_atomic_t quit;
 
 static void say(const char *s)
@@ -1666,7 +1744,7 @@ static void keys_spec(enum key k)
     case K_UP: spec_tune(st.f_spec + steps[step_idx]); break;
     case K_DOWN: spec_tune(st.f_spec - steps[step_idx]); break;
     case K_LEFT: if (step_idx > 0) step_idx--; break;
-    case K_RIGHT: if (step_idx < (int)(sizeof(steps) / sizeof(steps[0])) - 1) step_idx++; break;
+    case K_RIGHT: if (step_idx < STEPS_N - 1) step_idx++; break;
     case K_STAR:
         span_idx = (span_idx + 1) % (int)(sizeof(spans) / sizeof(spans[0]));
         spec_restart();
@@ -1771,6 +1849,8 @@ static void draw_spec(void)
     long sp = steps[step_idx];
     if (sp >= 1000000)
         snprintf(t, sizeof(t), "%ldM", sp / 1000000);
+    else if (sp >= 1000 && sp % 100)
+        snprintf(t, sizeof(t), "%.2fk", sp / 1000.0);
     else if (sp >= 1000 && sp % 1000)
         snprintf(t, sizeof(t), "%.1fk", sp / 1000.0);
     else if (sp >= 1000)
@@ -3017,22 +3097,15 @@ static void start_mode(int m)
     st.mode = m;
     save_state();
     entry[0] = '\0';
-    step_idx = modes[m].step == 500 ? 1 : modes[m].step == 25000 ? 4 : 3;
-    if (is_child(m)) {
-        if (m == M_M17)
-            sms_init_as(&tsms, SMS_MAX, false, tsms.text);
-        else if (strlen(tsms.text) > SDS_TEXT_MAX)
-            sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
-        tetra_start(m);
-        scr = S_RX;
-        return;
-    }
-    if (rf_rx_open(st.freq[m]) != 0) {
-        rf_close();
-        say("SX1255 init failed");
-        return;
-    }
-    rx_spawn(m);
+    for (int i = 0; i < STEPS_N; i++) /* the mode's own step */
+        if (steps[i] == modes[m].step)
+            step_idx = i;
+    /* every mode is a program of its own (linht-analog, linht-m17, linht-tetra) */
+    if (m == M_M17)
+        sms_init_as(&tsms, SMS_MAX, false, tsms.text);
+    else if (is_tetra(m) && strlen(tsms.text) > SDS_TEXT_MAX)
+        sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
+    tetra_start(m);
     scr = S_RX;
 }
 
@@ -3072,6 +3145,8 @@ static void draw_rx(void)
     long sp = steps[step_idx];
     if (sp >= 1000000)
         snprintf(s, sizeof(s), "%ld MHz", sp / 1000000);
+    else if (sp % 100)
+        snprintf(s, sizeof(s), "%.2f kHz", sp / 1000.0);
     else if (sp % 1000)
         snprintf(s, sizeof(s), "%.1f kHz", sp / 1000.0);
     else
@@ -3136,19 +3211,34 @@ static void draw_rx(void)
             return;
         }
     } else {
-        /* as in M17 and TETRA: the state only when the receiver stopped
-         * (the flowgraphs report no level, linht-fm will) */
-        if (rx_pid <= 0)
+        /* FM, AM, USB, LSB: linht-analog, laid out as M17 */
+        if (tt.tx) {
+            rect(0, 14 + 12 * 4 - 1, W, 12, C_BAD);
+            text(2, 14 + 12 * 4, C_TXT, "TRANSMITTING");
+        } else if (tt.pid > 0) {
+            kv(4, false, "Level", tt.locked ? C_OK : C_DIM, "%.0f dBFS", tt.level);
+        } else {
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
+        }
+        if (st.mode == M_FM)
+            kv(5, false, "Squelch", tt.locked ? C_OK : C_DIM, "%s", tt.locked ? "open" : "closed");
         if (is_ssb(st.mode)) {
             kv(5, ssbf_sel == 0, "Low cut", C_VAL, "%d Hz", cfg.ssb_lo);
             kv(6, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);
+        }
+        if (tt.info[3][0])
+            text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
+        if (tt.tx) {
+            rect(0, 116, W, 12, C_BAD);
+            text(2, 116, C_TXT, "TX");
+            return;
         }
     }
     footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? "PTT  # sms  * set  0-9 freq" :
            is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" :
            is_ssb(st.mode) && ssbf_sel >= 0 ? "</> 20 Hz  * next  ESC undo" :
-           is_ssb(st.mode) ? "0-9 freq  </> step  * filt" : "0-9 freq  </> step", NULL);
+           is_ssb(st.mode) ? "0-9 freq  </> step  * filt" :
+           st.mode == M_FM ? "PTT  * set  0-9 freq" : "0-9 freq  </> step", NULL);
 }
 
 /*
@@ -3645,12 +3735,174 @@ static bool keys_ssbf(enum key k)
     return true;
 }
 
+/*
+ * FM SET: the fm block of settings.yaml. Each change goes to linht-analog at
+ * once (the shift, the TX tone, the mic gain and the pre-emphasis from the
+ * next transmission on), ESC saves them.
+ */
+static const float fm_ctcss[] = {
+    67.0f, 69.3f, 71.9f, 74.4f, 77.0f, 79.7f, 82.5f, 85.4f, 88.5f, 91.5f, 94.8f, 97.4f,
+    100.0f, 103.5f, 107.2f, 110.9f, 114.8f, 118.8f, 123.0f, 127.3f, 131.8f, 136.5f,
+    141.3f, 146.2f, 151.4f, 156.7f, 159.8f, 162.2f, 165.5f, 167.9f, 171.3f, 173.8f,
+    177.3f, 179.9f, 183.5f, 186.2f, 189.9f, 192.8f, 196.6f, 199.5f, 203.5f, 206.5f,
+    210.7f, 218.1f, 225.7f, 229.1f, 233.6f, 241.8f, 250.3f, 254.1f,
+};
+static const short fm_dcs[] = { /* octal */
+    023, 025, 026, 031, 032, 036, 043, 047, 051, 053, 054, 065, 071, 072, 073, 074, 114,
+    115, 116, 122, 125, 131, 132, 134, 143, 145, 152, 155, 156, 162, 165, 172, 174, 205,
+    212, 223, 225, 226, 243, 244, 245, 246, 251, 252, 255, 261, 263, 265, 266, 271, 274,
+    306, 311, 315, 325, 331, 332, 343, 346, 351, 356, 364, 365, 371, 411, 412, 413, 423,
+    431, 432, 445, 446, 452, 454, 455, 462, 464, 465, 466, 503, 506, 516, 523, 526, 532,
+    546, 565, 606, 612, 624, 627, 631, 632, 654, 662, 664, 703, 712, 723, 731, 732, 734,
+    743, 754,
+};
+#define FM_NCTCSS (int)(sizeof(fm_ctcss) / sizeof(fm_ctcss[0]))
+#define FM_NDCS (int)(sizeof(fm_dcs) / sizeof(fm_dcs[0]))
+#define FM_NTONES (1 + FM_NCTCSS + 2 * FM_NDCS) /* off, CTCSS, DCS N, DCS I */
+static const int fm_shifts[] = { -9400000, -7600000, -5000000, -1600000, -600000, 0,
+                                 600000, 1600000, 5000000, 7600000, 9400000 };
+#define FM_NSHIFTS (int)(sizeof(fm_shifts) / sizeof(fm_shifts[0]))
+enum { FS_BW, FS_SQ, FS_SHIFT, FS_RXT, FS_TXT, FS_PRE, FS_DE, FS_MIC, FS_N };
+static int fs_sel;
+
+static void fm_tone_name(int i, char *s, size_t n)
+{
+    if (i <= 0)
+        snprintf(s, n, "off");
+    else if (i <= FM_NCTCSS)
+        snprintf(s, n, "%.1f", fm_ctcss[i - 1]);
+    else
+        snprintf(s, n, "D%03o%c", (unsigned)fm_dcs[(i - 1 - FM_NCTCSS) % FM_NDCS],
+                 i - 1 - FM_NCTCSS < FM_NDCS ? 'N' : 'I');
+}
+
+static int fm_tone_index(const char *name)
+{
+    char s[8];
+
+    for (int i = 0; i < FM_NTONES; i++) {
+        fm_tone_name(i, s, sizeof(s));
+        if (!strcasecmp(s, name))
+            return i;
+    }
+    return 0;
+}
+
+static void fset_open(void)
+{
+    fs_sel = 0;
+    scr = S_FSET;
+}
+
+static void fset_send(void)
+{
+    tetra_cmd("bw %s\nsq %d\nshift %d\nrxtone %s\ntxtone %s\npre %d\nde %d\nmic %d\n",
+              cfg.fm_wide ? "25" : "12.5", cfg.fm_sq, cfg.fm_shift, cfg.fm_rxtone, cfg.fm_txtone,
+              cfg.fm_pre, cfg.fm_de, cfg.fm_mic);
+}
+
+static void fset_save(void)
+{
+    char v[16];
+    bool ok;
+
+    snprintf(v, sizeof(v), "%d", cfg.fm_mic);
+    ok = yaml_set_sub("fm", "mic_gain", v, "#microphone gain, dB, 0..24") == 0;
+    ok &= yaml_set_sub("fm", "de_emphasis", cfg.fm_de ? "true" : "false",
+                       "#750 us on receive") == 0;
+    ok &= yaml_set_sub("fm", "pre_emphasis", cfg.fm_pre ? "true" : "false",
+                       "#750 us on transmit") == 0;
+    snprintf(v, sizeof(v), "\"%s\"", cfg.fm_txtone);
+    ok &= yaml_set_sub("fm", "tx_tone", v, "#off, CTCSS Hz (88.5), DCS (D023N, D023I)") == 0;
+    snprintf(v, sizeof(v), "\"%s\"", cfg.fm_rxtone);
+    ok &= yaml_set_sub("fm", "rx_tone", v, "#off, CTCSS Hz (88.5), DCS (D023N, D023I)") == 0;
+    snprintf(v, sizeof(v), "%d", cfg.fm_shift);
+    ok &= yaml_set_sub("fm", "shift", v, "#Hz, TX = RX + shift") == 0;
+    snprintf(v, sizeof(v), "%d", cfg.fm_sq);
+    ok &= yaml_set_sub("fm", "squelch", v, "#0 open, 1..9 tighter") == 0;
+    ok &= yaml_set_sub("fm", "bw", cfg.fm_wide ? "25.0" : "12.5", "#channel, kHz: 12.5 or 25") == 0;
+    say(ok ? "saved" : "saving failed");
+}
+
+static void draw_fset(void)
+{
+    char a[16], b[16];
+
+    header("FM SET");
+    kv(FS_BW, fs_sel == FS_BW, "Width", C_VAL, "< %s kHz >", cfg.fm_wide ? "25" : "12.5");
+    if (cfg.fm_sq)
+        kv(FS_SQ, fs_sel == FS_SQ, "Squelch", C_VAL, "< %d >", cfg.fm_sq);
+    else
+        kv(FS_SQ, fs_sel == FS_SQ, "Squelch", C_VAL, "< open >");
+    if (cfg.fm_shift)
+        kv(FS_SHIFT, fs_sel == FS_SHIFT, "Shift", C_VAL, "< %+.1f MHz >", cfg.fm_shift / 1e6);
+    else
+        kv(FS_SHIFT, fs_sel == FS_SHIFT, "Shift", C_VAL, "< off >");
+    snprintf(a, sizeof(a), "%s", cfg.fm_rxtone);
+    snprintf(b, sizeof(b), "%s", cfg.fm_txtone);
+    kv(FS_RXT, fs_sel == FS_RXT, "RX tone", C_VAL, "< %s >", a);
+    kv(FS_TXT, fs_sel == FS_TXT, "TX tone", C_VAL, "< %s >", b);
+    kv(FS_PRE, fs_sel == FS_PRE, "Pre-emphasis", C_VAL, "< %s >", cfg.fm_pre ? "on" : "off");
+    kv(FS_DE, fs_sel == FS_DE, "De-emphasis", C_VAL, "< %s >", cfg.fm_de ? "on" : "off");
+    kv(FS_MIC, fs_sel == FS_MIC, "Mic gain", C_VAL, "< %d dB >", cfg.fm_mic);
+    footer("^v row  </> change  ESC save", NULL);
+}
+
+static void keys_fset(enum key k)
+{
+    int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
+
+    if (k == K_UP || k == K_DOWN) {
+        fs_sel = (fs_sel + (k == K_UP ? FS_N - 1 : 1)) % FS_N;
+        return;
+    }
+    if (k == K_ESC) {
+        fset_save();
+        scr = S_RX;
+        return;
+    }
+    if (!d)
+        return;
+    switch (fs_sel) {
+    case FS_BW: cfg.fm_wide = !cfg.fm_wide; break;
+    case FS_SQ: cfg.fm_sq = cfg.fm_sq + d < 0 ? 0 : cfg.fm_sq + d > 9 ? 9 : cfg.fm_sq + d; break;
+    case FS_SHIFT: {
+        int i = 5;
+        for (int j = 0; j < FM_NSHIFTS; j++)
+            if (fm_shifts[j] == cfg.fm_shift)
+                i = j;
+        i = i + d < 0 ? 0 : i + d >= FM_NSHIFTS ? FM_NSHIFTS - 1 : i + d;
+        cfg.fm_shift = fm_shifts[i];
+        break;
+    }
+    case FS_RXT:
+    case FS_TXT: {
+        char *t = fs_sel == FS_RXT ? cfg.fm_rxtone : cfg.fm_txtone;
+        int i = (fm_tone_index(t) + d + FM_NTONES) % FM_NTONES;
+        fm_tone_name(i, t, sizeof(cfg.fm_rxtone));
+        break;
+    }
+    case FS_PRE: cfg.fm_pre = !cfg.fm_pre; break;
+    case FS_DE: cfg.fm_de = !cfg.fm_de; break;
+    case FS_MIC: cfg.fm_mic = cfg.fm_mic + d < 0 ? 0 : cfg.fm_mic + d > 24 ? 24 : cfg.fm_mic + d; break;
+    }
+    fset_send();
+}
+
 static void keys_rx(enum key k)
 {
     size_t n = strlen(entry);
 
+    /* SSB: * walks the filter edges, ESC undoes while one is picked */
+    if (!n && is_ssb(st.mode) && keys_ssbf(k))
+        return;
     if (is_child(st.mode)) {
         if (k == K_PTT || k == K_PTT_UP) {
+            if (is_analog(st.mode) && st.mode != M_FM) {
+                if (k == K_PTT)
+                    say("receive only");
+                return;
+            }
             entry[0] = '\0';
             tetra_cmd("ptt %d\n", k == K_PTT);
             return;
@@ -3665,11 +3917,15 @@ static void keys_rx(enum key k)
             scr = S_MODES;
             return;
         }
-        if (k == K_HASH && !n && tt.pid > 0) {
+        if (k == K_HASH && !n && tt.pid > 0 && !is_analog(st.mode)) {
             scr = S_TWRITE;
             return;
         }
-        if (k == K_STAR && !n && !tt.tx) {
+        if (k == K_STAR && !n && !tt.tx && st.mode == M_FM) {
+            fset_open();
+            return;
+        }
+        if (k == K_STAR && !n && !tt.tx && !is_analog(st.mode)) {
             if (st.mode == M_M17)
                 mset_open();
             else
@@ -3698,13 +3954,11 @@ static void keys_rx(enum key k)
         }
         return;
     }
-    if (is_ssb(st.mode) && keys_ssbf(k))
-        return;
     switch (k) {
     case K_UP: set_freq(st.freq[st.mode] + steps[step_idx]); break;
     case K_DOWN: set_freq(st.freq[st.mode] - steps[step_idx]); break;
     case K_LEFT: if (step_idx > 0) step_idx--; break;
-    case K_RIGHT: if (step_idx < (int)(sizeof(steps) / sizeof(steps[0])) - 1) step_idx++; break;
+    case K_RIGHT: if (step_idx < STEPS_N - 1) step_idx++; break;
     case K_ENT:
         if (rx_pid <= 0)
             rx_spawn(st.mode);
@@ -3867,6 +4121,7 @@ int main(void)
             case S_MSGS: keys_msgs(k); break;
             case S_MSG: keys_msg(k); break;
             case S_MDEL: keys_mdel(k); break;
+            case S_FSET: keys_fset(k); break;
             case S_SAT: keys_sat(k); break;
             case S_MEDIT: keys_medit(k); break;
             case S_SETUP: keys_setup(k); break;
@@ -3907,6 +4162,12 @@ int main(void)
             sd_notify(0, "WATCHDOG=1");
         }
 
+        /* backlight off: nothing drawn, nothing sent to the panel (its SPI
+         * traffic is heard by the receiver), the keys are still read */
+        if (!lit && !first_frame) {
+            WaitTime(0.1);
+            continue;
+        }
         BeginDrawing();
         ClearBackground(C_BG);
         switch (scr) {
@@ -3924,6 +4185,7 @@ int main(void)
         case S_MSGS: draw_msgs(); break;
         case S_MSG: draw_msg(); break;
         case S_MDEL: draw_mdel(); break;
+        case S_FSET: draw_fset(); break;
         case S_SAT: draw_sat(); break;
         case S_MEDIT: draw_medit(); break;
         case S_SETUP: draw_setup(); break;

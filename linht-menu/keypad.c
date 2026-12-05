@@ -25,14 +25,15 @@ static double kfd_retry;
 
 /*
  * The keypad (matrix-keypad) has no autorepeat of its own: an arrow held
- * down is repeated here, after HOLD_DELAY every HOLD_PERIOD, one at a time
- * so that a slow frame of the menu does not get a burst of them.
+ * down is repeated here, after HOLD_DELAY every HOLD_PERIOD, faster the
+ * longer it is held (1.5 times after 2 s, 2 after 4 s, 3 after 7 s). A slow frame
+ * of the menu catches up, but by 0.2 s at most: no burst of steps.
  */
 #define HOLD_DELAY 0.4
 #define HOLD_PERIOD 0.1
 static int held = -1; /* the code of the arrow held down, -1 none */
 static enum key held_key;
-static double next_rep;
+static double next_rep, held_since;
 
 static enum key arrow(int code)
 {
@@ -70,7 +71,8 @@ enum key key_read(void)
         if (arrow(ev.code) != K_NONE) {
             held = ev.code;
             held_key = arrow(ev.code);
-            next_rep = now_s() + HOLD_DELAY;
+            held_since = now_s();
+            next_rep = held_since + HOLD_DELAY;
             return held_key;
         }
         held = -1; /* another key ends the repeat */
@@ -94,7 +96,11 @@ enum key key_read(void)
         return K_NONE;
     }
     if (held >= 0 && now_s() >= next_rep) {
-        next_rep = now_s() + HOLD_PERIOD;
+        double t = now_s(), for_s = t - held_since;
+        if (t - next_rep > 0.2)
+            next_rep = t - 0.2;
+        next_rep += for_s > 7 ? HOLD_PERIOD / 3 : for_s > 4 ? HOLD_PERIOD / 2
+                  : for_s > 2 ? HOLD_PERIOD / 1.5 : HOLD_PERIOD;
         return held_key;
     }
     return K_NONE;
