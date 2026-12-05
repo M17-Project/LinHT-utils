@@ -3136,14 +3136,13 @@ static void draw_rx(void)
             return;
         }
     } else {
-        if (rx_pid > 0)
-            kv(4, false, "State", C_OK, "receiving");
-        else
+        /* as in M17 and TETRA: the state only when the receiver stopped
+         * (the flowgraphs report no level, linht-fm will) */
+        if (rx_pid <= 0)
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
-        kv(5, false, "TX", C_DIM, "off");
         if (is_ssb(st.mode)) {
-            kv(6, ssbf_sel == 0, "Low cut", C_VAL, "%d Hz", cfg.ssb_lo);
-            kv(7, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);
+            kv(5, ssbf_sel == 0, "Low cut", C_VAL, "%d Hz", cfg.ssb_lo);
+            kv(6, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);
         }
     }
     footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? "PTT  # sms  * set  0-9 freq" :
