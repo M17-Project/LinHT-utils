@@ -10,7 +10,9 @@
  * both backlights are fully on.
  *
  * The keypad follows the display, with the brightness of the keyboard
- * section of settings.yaml (kbd_backlight_config, 0 to 255, or off).
+ * section of settings.yaml (kbd_backlight_config, 0 to 255, or off). The
+ * display has the brightness of the display section (lcd_backlight_config,
+ * 16 to 255: never so dark that it looks off).
  *
  * Used by linht-menu and gui_test: each switches the backlight off before
  * it releases the display and on after its first frame, so the change
@@ -34,6 +36,7 @@
 #define LCD_BL_PERIOD_NS 50000
 
 static int kbd_bl_level = 255; /* 0 to 255 when the display is on */
+static int lcd_bl_level = 255; /* 16 to 255 */
 
 static int lcd_bl_put(const char *dir, const char *file, long v)
 {
@@ -103,6 +106,12 @@ static inline void kbd_backlight_config(bool enabled, int brightness)
 	kbd_bl_level = !enabled ? 0 : brightness < 0 ? 0 : brightness > 255 ? 255 : brightness;
 }
 
+/* display section of settings.yaml: its brightness */
+static inline void lcd_backlight_config(int brightness)
+{
+	lcd_bl_level = brightness < 16 ? 16 : brightness > 255 ? 255 : brightness;
+}
+
 /* both backlights; the result is the display's */
 static inline int lcd_backlight(bool on)
 {
@@ -110,7 +119,7 @@ static inline int lcd_backlight(bool on)
 	int r = -1;
 
 	if (bl_chip(LCD_BL_DEV, lcd, sizeof(lcd)) == 0)
-		r = bl_set(lcd, on ? LCD_BL_PERIOD_NS : 0);
+		r = bl_set(lcd, on ? (long)LCD_BL_PERIOD_NS * lcd_bl_level / 255 : 0);
 	if (bl_chip(KBD_BL_DEV, kbd, sizeof(kbd)) == 0)
 		bl_set(kbd, on ? (long)LCD_BL_PERIOD_NS * kbd_bl_level / 255 : 0);
 	return r;

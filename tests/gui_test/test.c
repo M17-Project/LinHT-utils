@@ -1947,6 +1947,7 @@ int main(void)
 	}
 	// the keypad backlight follows the display
 	kbd_backlight_config(conf->settings.keyboard.backlight, conf->settings.keyboard.brightness);
+	lcd_backlight_config(conf->settings.display.brightness);
 	bl_timeout = conf->settings.display.timeout;
 
 	// settings (clean this up)

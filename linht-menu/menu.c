@@ -18,6 +18,7 @@
  * POWER and SYSTEM are pages of the menu, refreshed once a second.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -51,6 +52,7 @@
 #include "sms_edit.h"
 #include "lcd_backlight.h"
 #include "spectrum.h"
+#include "sats.h"
 #include "../rxagc/rx_agc.h"
 
 #define W 160
@@ -64,6 +66,7 @@
 #define RUN_DIR "/run/linht-menu"
 #define TETRA_BIN "/usr/bin/linht-tetra"
 #define M17_BIN "/usr/bin/linht-m17"
+#define TLE_FETCH "/usr/bin/linht-tle-fetch"
 #define M17_META_FILE "/var/lib/linht/m17-meta-text"
 #define TX_OFF "/usr/bin/linht-tx-off"
 #define LPM_MODE "/sys/devices/platform/imx93-lpm/mode"
@@ -347,6 +350,7 @@ static void load_settings(void)
     }
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
+    lcd_backlight_config((int)yaml_num(disp, "brightness", 255));
     /* the keypad backlight follows the display */
     kbd_backlight_config(!(kbd && yaml_first(kbd, "backlight", v, sizeof(v)) &&
                            !strcmp(v, "false")),
@@ -1258,13 +1262,13 @@ static void tetra_stop(void)
 /* ---- screens --------------------------------------------------------- */
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
-              S_MSET, S_MEDIT };
+              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
 
 static enum screen scr = S_MAIN;
-static int sel_main;     /* 0..8 */
+static int sel_main;     /* 0..11, the 4th row is below the screen */
 static int sel_mode;     /* 0..M_COUNT-1 */
 static int sel_power;    /* row */
 static char toast[32];
@@ -1395,32 +1399,43 @@ static void cell_status(int i, char *s, size_t n, Color *c)
             snprintf(s, n, "--");
         }
         break;
+    case 9:
+        snprintf(s, n, "passes");
+        *c = C_DIM;
+        break;
     default:
         break;
     }
 }
 
-static const char *cell_name[9] = { "RADIO", "FART", "MSG", "GNSS", "SPECTR",
-                                    "APRS", "SETUP", "SYSTEM", "POWER" };
+#define CELLS 12
+static const char *cell_name[CELLS] = { "RADIO", "FART", "MSG", "GNSS", "SPECTR",
+                                        "APRS", "SETUP", "SYSTEM", "POWER",
+                                        "SATS", "", "" };
+static const char *const cell_key[CELLS] = { "1", "2", "3", "4", "5", "6", "7", "8", "9",
+                                             "*", "0", "#" };
 
 static void draw_main(void)
 {
     static const int xs[4] = { 0, 53, 106, 160 };
     static const int ys[4] = { 12, 46, 80, 116 };
+    /* three rows at a time: the 4th scrolls in when it is selected */
+    int top = sel_main / 3 == 3 ? 1 : 0;
 
     header(cfg.call);
-    for (int i = 0; i < 9; i++) {
-        int r = i / 3, c = i % 3;
+    for (int i = top * 3; i < top * 3 + 9; i++) {
+        int r = i / 3 - top, c = i % 3;
         int x0 = xs[c], x1 = xs[c + 1], y0 = ys[r], y1 = ys[r + 1];
-        char s[16], d[4];
+        char s[16];
         Color sc;
 
         if (i == sel_main)
             rect(x0, y0, x1 - x0, y1 - y0, C_SEL);
         int tx = x0 + 3, ty = y0 + (y1 - y0 - 24) / 2;
-        snprintf(d, sizeof(d), "%d", i + 1);
-        text(tx, ty, C_WARN, d);
+        text(tx, ty, C_WARN, cell_key[i]);
         text(tx + 2 * FW, ty, C_TXT, cell_name[i]);
+        s[0] = '\0';
+        sc = C_DIM;
         cell_status(i, s, sizeof(s), &sc);
         text(tx, ty + 12, sc, s);
     }
@@ -1428,7 +1443,7 @@ static void draw_main(void)
         rect(xs[k], 12, 1, 104, C_BAR);
         rect(0, ys[k], W, 1, C_BAR);
     }
-    footer("ENT select", NULL);
+    footer(top ? "ENT select  ^ more" : "ENT select  v more", NULL);
 }
 
 static void start_mode(int m);
@@ -1655,9 +1670,11 @@ static void draw_spec(void)
         snprintf(t, sizeof(t), "%ld.%04ld %s", st.f_spec / 1000000, st.f_spec / 100 % 10000,
                  spans[span_idx].name);
         text(2, 14, C_VAL, t);
+        /* the grid lines of the curve: 10 dB apart */
+        rtext(158, 14, C_DIM, "10dB/");
         if (rx_agc_reduction(&agc) > 0) {
-            snprintf(t, sizeof(t), "AGC -%.0f", rx_agc_reduction(&agc));
-            rtext(158, 14, C_WARN, t);
+            snprintf(t, sizeof(t), "AGC-%.0f", rx_agc_reduction(&agc));
+            rtext(158 - 6 * FW, 14, C_WARN, t);
         }
     }
     if (spec_have) {
@@ -1685,7 +1702,17 @@ static void draw_spec(void)
         for (int c = 0; c < SPEC_W; c++)
             if (wf[r][c])
                 DrawPixel(c, wf_y + r, wf_color(wf[r][c]));
-    footer(spec_entry[0] ? "* .  ENT tune  ESC cancel" : "* span  # view  </> step", NULL);
+    /* the step of up and down */
+    long sp = steps[step_idx];
+    if (sp >= 1000000)
+        snprintf(t, sizeof(t), "%ldM", sp / 1000000);
+    else if (sp >= 1000 && sp % 1000)
+        snprintf(t, sizeof(t), "%.1fk", sp / 1000.0);
+    else if (sp >= 1000)
+        snprintf(t, sizeof(t), "%ldk", sp / 1000);
+    else
+        snprintf(t, sizeof(t), "%ld", sp);
+    footer(spec_entry[0] ? "* .  ENT tune  ESC cancel" : "*span #view </>step", spec_entry[0] ? NULL : t);
 }
 
 /*
@@ -1693,7 +1720,8 @@ static void draw_spec(void)
  * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
  * setting at its start.
  */
-enum { SU_GNSS, SU_DISP, SU_KBD, SU_BRIGHT, SU_AGC, SU_N };
+enum { SU_GNSS, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_AGC, SU_PPM, SU_TZ, SU_QTH, SU_ALT, SU_CAL,
+       SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
 static const int su_bright[] = { 32, 64, 128, 192, 255 };
 
@@ -1703,7 +1731,52 @@ static struct {
     bool gnss0, kbd0, agc0;
     int disp0, bright0;
     int sel;
+    int ppm10, ppm10_0;          /* frequency correction, 0.1 ppm */
+    char ppm_entry[12];          /* a number being typed, for the row sel */
+    char loc[10], loc0[10];      /* QTH locator */
+    int dbright, dbright0;       /* display brightness, index into su_bright */
+    int tz, tz0;                 /* time zone, hours from UTC */
+    int alt, alt0;               /* QTH altitude, m */
 } su;
+
+static void qth_edit(void); /* the locator in the text editor, below */
+
+/* Maidenhead locator of 4, 6 or 8 characters */
+static bool loc_valid(const char *l)
+{
+    size_t n = strlen(l);
+
+    if (n != 4 && n != 6 && n != 8)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = (char)toupper((unsigned char)l[i]);
+        bool ok = (i < 2) ? (c >= 'A' && c <= 'R') : (i % 4 == 2 || i % 4 == 3) && i < 4 ? isdigit((unsigned char)c) :
+                  i < 6 ? (c >= 'A' && c <= 'X') : isdigit((unsigned char)c);
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+/* the centre of the locator's square */
+static void loc_to_ll(const char *l, double *lat, double *lon)
+{
+    size_t n = strlen(l);
+    double lo = (toupper((unsigned char)l[0]) - 'A') * 20.0 - 180, la = (toupper((unsigned char)l[1]) - 'A') * 10.0 - 90;
+    double wlo = 20, wla = 10;
+
+    lo += (l[2] - '0') * 2.0, la += (l[3] - '0') * 1.0, wlo = 2, wla = 1;
+    if (n >= 6) {
+        lo += (toupper((unsigned char)l[4]) - 'A') * (2.0 / 24), la += (toupper((unsigned char)l[5]) - 'A') * (1.0 / 24);
+        wlo = 2.0 / 24, wla = 1.0 / 24;
+    }
+    if (n >= 8) {
+        lo += (l[6] - '0') * (2.0 / 240), la += (l[7] - '0') * (1.0 / 240);
+        wlo = 2.0 / 240, wla = 1.0 / 240;
+    }
+    *lon = lo + wlo / 2;
+    *lat = la + wla / 2;
+}
 
 static int su_nearest(const int *v, int n, int x)
 {
@@ -1725,6 +1798,21 @@ static void setup_open(void)
     su.disp = su_nearest(su_disp, 7, (int)yaml_num(d, "timeout", 15));
     su.kbd = !(k && yaml_first(k, "backlight", v, sizeof(v)) && !strcmp(v, "false"));
     su.bright = su_nearest(su_bright, 5, (int)yaml_num(k, "brightness", 255));
+    {
+        char *r = t ? yaml_block(t, "rf") : NULL, *q = t ? yaml_block(t, "qth") : NULL;
+        su.ppm10 = (int)lround(yaml_num(r, "freq_corr", 0) * 10);
+        su.ppm10_0 = su.ppm10;
+        su.ppm_entry[0] = '\0';
+        su.loc[0] = '\0';
+        if (q && yaml_first(q, "locator", v, sizeof(v)))
+            snprintf(su.loc, sizeof(su.loc), "%.8s", v);
+        memcpy(su.loc0, su.loc, sizeof(su.loc));
+        su.alt = su.alt0 = (int)lround(yaml_num(q, "alt", 0));
+        su.dbright = su.dbright0 = su_nearest(su_bright, 5, (int)yaml_num(d, "brightness", 255));
+        su.tz = su.tz0 = (int)lround(yaml_num(t, "timezone", 0));
+        free(r);
+        free(q);
+    }
     su.agc = agc.enabled;
     su.agc0 = su.agc;
     su.gnss0 = su.gnss;
@@ -1780,17 +1868,107 @@ static void setup_save(void)
             agc.i = 0;
         agc.enabled = su.agc;
     }
+    if (su.ppm10 != su.ppm10_0) {
+        snprintf(v, sizeof(v), "%.1f", su.ppm10 / 10.0);
+        ok &= yaml_set_sub("rf", "freq_corr", v, "#reference frequency correction, ppm") == 0;
+        /* from the next tuning on: the menu, linht-m17, linht-tetra, gui_test */
+        cfg.freq_corr = su.ppm10 / 10.0;
+    }
+    if (su.dbright != su.dbright0) {
+        snprintf(v, sizeof(v), "%d", su_bright[su.dbright]);
+        ok &= yaml_set_sub("display", "brightness", v, "#0..255") == 0;
+    }
+    if (su.alt != su.alt0) {
+        snprintf(v, sizeof(v), "%d", su.alt);
+        ok &= yaml_set_sub("qth", "alt", v, "#observer altitude, metres") == 0;
+    }
+    if (su.tz != su.tz0) {
+        char z[48];
+        /* Etc/GMT-2 is UTC+2: the POSIX sign is the other way round */
+        if (su.tz)
+            snprintf(z, sizeof(z), "Etc/GMT%+d", -su.tz);
+        else
+            snprintf(z, sizeof(z), "Etc/UTC");
+        snprintf(v, sizeof(v), "%.1f", (double)su.tz);
+        ok &= yaml_set("settings", "timezone", v, "#UTC-referenced timezone offset") == 0;
+        char c[96];
+        snprintf(c, sizeof(c), "timedatectl set-timezone %s", z);
+        ok &= system(c) == 0;
+        setenv("TZ", z, 1); /* this process, the clock in the header */
+        tzset();
+    }
+    if (strcmp(su.loc, su.loc0)) {
+        double lat = 0, lon = 0;
+        char q[16];
+        if (su.loc[0])
+            loc_to_ll(su.loc, &lat, &lon);
+        snprintf(q, sizeof(q), "\"%s\"", su.loc);
+        ok &= yaml_set_sub("qth", "locator", q, "#Maidenhead locator, sets lat and lon") == 0;
+        snprintf(v, sizeof(v), "%.5f", lat);
+        ok &= yaml_set_sub("qth", "lat", v, "#observer latitude for SATS without a GNSS fix, degrees north") == 0;
+        snprintf(v, sizeof(v), "%.5f", lon);
+        ok &= yaml_set_sub("qth", "lon", v, "#observer longitude, degrees east (0.0 0.0: not set)") == 0;
+    }
     kbd_backlight_config(su.kbd, su_bright[su.bright]);
     lcd_backlight(true); /* the keypad with its new brightness */
+    lcd_backlight_config(su_bright[su.dbright]);
+    lcd_backlight(true);
     if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0 ||
-        su.agc != su.agc0)
+        su.agc != su.agc0 || su.ppm10 != su.ppm10_0 || strcmp(su.loc, su.loc0) ||
+        su.dbright != su.dbright0 || su.alt != su.alt0 || su.tz != su.tz0)
         say(ok ? "saved" : "saving failed");
 }
 
 static void keys_setup(enum key k)
 {
     int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
+    size_t pe = strlen(su.ppm_entry);
 
+    /* a number typed (correction, altitude): digits, * the point, # the sign */
+    if ((su.sel == SU_PPM || su.sel == SU_ALT) && (pe || (k >= K_0 && k <= K_9) || k == K_ENT)) {
+        if (k >= K_0 && k <= K_9 && pe < 8) {
+            su.ppm_entry[pe] = (char)('0' + (k - K_0));
+            su.ppm_entry[pe + 1] = '\0';
+        } else if (k == K_STAR && !strchr(su.ppm_entry, '.') && pe < 8) {
+            su.ppm_entry[pe] = '.';
+            su.ppm_entry[pe + 1] = '\0';
+        } else if (k == K_HASH) {
+            if (su.ppm_entry[0] == '-')
+                memmove(su.ppm_entry, su.ppm_entry + 1, pe);
+            else if (pe < 8) {
+                memmove(su.ppm_entry + 1, su.ppm_entry, pe + 1);
+                su.ppm_entry[0] = '-';
+            }
+        } else if (k == K_LEFT && pe) {
+            su.ppm_entry[pe - 1] = '\0';
+        } else if (k == K_ESC) {
+            su.ppm_entry[0] = '\0';
+        } else if (k == K_ENT && pe) {
+            double x = atof(su.ppm_entry);
+            if (su.sel == SU_ALT && x >= -500 && x <= 9000)
+                su.alt = (int)lround(x);
+            else if (su.sel == SU_ALT)
+                say("-500..9000 m");
+            else if (fabs(x) <= 100)
+                su.ppm10 = (int)lround(x * 10);
+            else
+                say("-100..100 ppm");
+            su.ppm_entry[0] = '\0';
+        } else if (k == K_ENT) {
+            snprintf(su.ppm_entry, sizeof(su.ppm_entry), "%s", su.ppm10 < 0 ? "-" : "");
+            if (!su.ppm_entry[0])
+                su.ppm_entry[0] = '\0';
+        }
+        return;
+    }
+    if (k == K_ENT && su.sel == SU_QTH) {
+        qth_edit();
+        return;
+    }
+    if (k == K_ENT && su.sel == SU_CAL) {
+        scr = S_CAL;
+        return;
+    }
     if (k == K_UP || k == K_DOWN) {
         su.sel = (su.sel + (k == K_UP ? SU_N - 1 : 1)) % SU_N;
     } else if (d) {
@@ -1800,6 +1978,13 @@ static void keys_setup(enum key k)
         case SU_AGC: su.agc = !su.agc; break;
         case SU_DISP: su.disp = su.disp + d < 0 ? 0 : su.disp + d > 6 ? 6 : su.disp + d; break;
         case SU_BRIGHT: su.bright = su.bright + d < 0 ? 0 : su.bright + d > 4 ? 4 : su.bright + d; break;
+        case SU_PPM: su.ppm10 = su.ppm10 + d < -1000 ? -1000 : su.ppm10 + d > 1000 ? 1000 : su.ppm10 + d; break;
+        case SU_DBRIGHT: su.dbright = su.dbright + d < 0 ? 0 : su.dbright + d > 4 ? 4 : su.dbright + d;
+            lcd_backlight_config(su_bright[su.dbright]); /* seen at once */
+            lcd_backlight(true);
+            break;
+        case SU_TZ: su.tz = su.tz + d < -12 ? -12 : su.tz + d > 14 ? 14 : su.tz + d; break;
+        case SU_ALT: su.alt = su.alt + 10 * d < -500 ? -500 : su.alt + 10 * d > 9000 ? 9000 : su.alt + 10 * d; break;
         }
     } else if (k == K_ESC) {
         setup_save();
@@ -1807,19 +1992,444 @@ static void keys_setup(enum key k)
     }
 }
 
+/* one row of Setup, scrolled so that the selected one is in view */
+static void su_row(int i, const char *label, Color c, const char *fmt, ...)
+{
+    int first = su.sel > 7 ? su.sel - 7 : 0;
+    char b[40];
+    va_list ap;
+
+    if (i < first || i > first + 7)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    kv(i - first, su.sel == i, label, c, "%s", b);
+}
+
 static void draw_setup(void)
 {
+    bool typing = su.ppm_entry[0] != '\0';
+
     header("SETUP");
-    kv(SU_GNSS, su.sel == SU_GNSS, "GNSS", su.gnss ? C_OK : C_DIM, "%s", su.gnss ? "on" : "off");
+    su_row(SU_GNSS, "GNSS", su.gnss ? C_OK : C_DIM, "%s", su.gnss ? "on" : "off");
     if (su_disp[su.disp])
-        kv(SU_DISP, su.sel == SU_DISP, "Display off after", C_VAL, "%d s", su_disp[su.disp]);
+        su_row(SU_DISP, "Display off after", C_VAL, "%d s", su_disp[su.disp]);
     else
-        kv(SU_DISP, su.sel == SU_DISP, "Display off after", C_VAL, "never");
-    kv(SU_KBD, su.sel == SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "%s", su.kbd ? "on" : "off");
-    kv(SU_BRIGHT, su.sel == SU_BRIGHT, "Keypad brightness", C_VAL, "%d%%",
-       su_bright[su.bright] * 100 / 255);
-    kv(SU_AGC, su.sel == SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "%s", su.agc ? "on" : "off");
-    footer("</> change  ESC save", NULL);
+        su_row(SU_DISP, "Display off after", C_VAL, "never");
+    su_row(SU_DBRIGHT, "Display brightness", C_VAL, "%d%%", su_bright[su.dbright] * 100 / 255);
+    su_row(SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "%s", su.kbd ? "on" : "off");
+    su_row(SU_BRIGHT, "Keypad brightness", C_VAL, "%d%%", su_bright[su.bright] * 100 / 255);
+    su_row(SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "%s", su.agc ? "on" : "off");
+    if (typing && su.sel == SU_PPM)
+        su_row(SU_PPM, "Freq. corr.", C_WARN, "%s_ ppm", su.ppm_entry);
+    else
+        su_row(SU_PPM, "Freq. corr.", su.ppm10 ? C_VAL : C_DIM, "%+.1f ppm", su.ppm10 / 10.0);
+    su_row(SU_TZ, "Time zone", C_VAL, su.tz ? "UTC%+d" : "UTC", su.tz);
+    su_row(SU_QTH, "QTH", su.loc[0] ? C_VAL : C_DIM, "%s", su.loc[0] ? su.loc : "not set");
+    if (typing && su.sel == SU_ALT)
+        su_row(SU_ALT, "QTH altitude", C_WARN, "%s_ m", su.ppm_entry);
+    else
+        su_row(SU_ALT, "QTH altitude", C_VAL, "%d m", su.alt);
+    su_row(SU_CAL, "Calibration", C_DIM, ">");
+    footer(typing ? "* .  # -  ENT ok  ESC" :
+           su.sel == SU_PPM ? "</> 0.1  ENT type  ESC save" :
+           su.sel == SU_ALT ? "</> 10 m  ENT type  ESC save" :
+           su.sel == SU_TZ ? "</> 1 h, no DST  ESC save" :
+           su.sel == SU_QTH ? "ENT locator  ESC save" :
+           su.sel == SU_CAL ? "ENT show  ESC save" : "</> change  ESC save", NULL);
+}
+
+/* Calibration: the factory values of settings: rf:, read only */
+static void draw_cal(void)
+{
+    char *t = read_file(SETTINGS_FILE), *r = t ? yaml_block(t, "rf") : NULL, v[24];
+
+    header("CALIBRATION");
+    kv(0, false, "Calibrated", C_VAL, "%s", r && yaml_first(r, "calibrated", v, sizeof(v)) ? v : "?");
+    kv(1, false, "I DC", C_VAL, "%+.4f", yaml_num(r, "i_dc", 0));
+    kv(2, false, "Q DC", C_VAL, "%+.4f", yaml_num(r, "q_dc", 0));
+    kv(3, false, "IQ balance", C_VAL, "%+.5f", yaml_num(r, "iq_bal", 0));
+    kv(4, false, "IQ angle", C_VAL, "%+.3f deg", yaml_num(r, "iq_theta", 0));
+    kv(5, false, "DPD", C_VAL, "%s", r && yaml_first(r, "dpd_type", v, sizeof(v)) ? v : "?");
+    kv(6, false, "DPD A B C", C_DIM, "%.2f %.2f %.2f", yaml_num(r, "dpd_0", 1), yaml_num(r, "dpd_1", 0),
+       yaml_num(r, "dpd_2", 0));
+    text(2, 14 + 12 * 7, C_DIM, "set by the calibration tools");
+    footer("ESC back", NULL);
+    free(r);
+    free(t);
+}
+
+/* ---- SATS: passes, the live position and Doppler-tuned reception ----- */
+
+static struct {
+    int order[SATS_MAX], n, sel, cur;
+    double next_calc, next_tune;
+    bool listed;           /* the satellite list was found */
+    bool have_pos;
+    double lat, lon, alt;
+    const char *src;       /* "GNSS" or "QTH" */
+    bool rx;               /* receiving the downlink */
+    pid_t fetch;           /* linht-tle-fetch running */
+    bool table;            /* the numbers instead of the sky view */
+    /* the track of the pass in the sky, from AOS to LOS */
+    float trk_az[128], trk_el[128];
+    time_t trk_t[128];
+    int trk_n, trk_sat;
+    time_t trk_aos;
+} sv;
+
+/* the observer: GNSS with a fix, else settings: qth: lat lon alt */
+static void sats_pos(void)
+{
+    sv.have_pos = false;
+    if (gnss_fix() && !isnan(gns.lat) && !isnan(gns.lon)) {
+        sv.lat = gns.lat;
+        sv.lon = gns.lon;
+        sv.alt = isnan(gns.alt) ? 0 : gns.alt;
+        sv.src = "GNSS";
+        sv.have_pos = true;
+        return;
+    }
+    char *t = read_file(SETTINGS_FILE);
+    char *q = t ? yaml_block(t, "qth") : NULL;
+    if (q) {
+        sv.lat = yaml_num(q, "lat", 0);
+        sv.lon = yaml_num(q, "lon", 0);
+        sv.alt = yaml_num(q, "alt", 0);
+        sv.src = "QTH";
+        sv.have_pos = sv.lat != 0 || sv.lon != 0;
+    }
+    free(q);
+    free(t);
+}
+
+static void sats_calc(bool now)
+{
+    if (!now && now_s() < sv.next_calc)
+        return;
+    sv.next_calc = now_s() + 30;
+    sats_pos();
+    sv.n = sv.have_pos ? sats_passes(sv.lat, sv.lon, sv.alt, time(NULL), sv.order) : 0;
+    if (sv.sel >= sv.n)
+        sv.sel = sv.n ? sv.n - 1 : 0;
+}
+
+static void sats_open(void)
+{
+    gns.detail = true; /* the position is read while SATS is open */
+    refresh_live();
+    sv.listed = sats_load() >= 0;
+    sv.sel = 0;
+    sats_calc(true);
+    scr = S_SATS;
+}
+
+static int sats_with_tle(double *oldest_days)
+{
+    int n = 0;
+
+    *oldest_days = 0;
+    for (int i = 0; i < sats_n; i++)
+        if (sats[i].el) {
+            double d = (time(NULL) - sats[i].epoch) / 86400.0;
+            n++;
+            if (d > *oldest_days)
+                *oldest_days = d;
+        }
+    return n;
+}
+
+static void tle_fetch(void)
+{
+    if (sv.fetch > 0)
+        return;
+    sv.fetch = fork();
+    if (sv.fetch == 0) {
+        int fd = open(RUN_DIR "/tle.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+        }
+        execl(TLE_FETCH, "linht-tle-fetch", (char *)NULL);
+        _exit(127);
+    }
+    say(sv.fetch > 0 ? "fetching TLEs" : "cannot fetch TLEs");
+    if (sv.fetch < 0)
+        sv.fetch = 0;
+}
+
+static void hhmm(time_t t, char *out, size_t n)
+{
+    struct tm tm;
+
+    localtime_r(&t, &tm);
+    strftime(out, n, "%H:%M", &tm);
+}
+
+static void draw_sats(void)
+{
+    double old;
+    int with = sats_with_tle(&old);
+    time_t now = time(NULL);
+
+    header("SATS");
+    if (!sv.listed) {
+        text(2, 14, C_BAD, "No satellite list");
+        text(2, 26, C_DIM, SATS_LIST);
+    } else if (!with) {
+        text(2, 14, C_WARN, "No TLEs: # fetches them,");
+        text(2, 26, C_DIM, "or copy them to");
+        text(2, 38, C_DIM, SATS_TLE);
+    } else if (!sv.have_pos) {
+        text(2, 14, C_WARN, "No position: a GNSS fix,");
+        text(2, 26, C_DIM, "or settings: qth: lat lon");
+    } else if (!sv.n) {
+        text(2, 14, C_DIM, "No pass in two days");
+    }
+    for (int r = 0; r < sv.n && r < 7; r++) {
+        /* scrolls with the selection */
+        int first = sv.sel > 6 ? sv.sel - 6 : 0, k = first + r;
+        if (k >= sv.n)
+            break;
+        struct sat *s = &sats[sv.order[k]];
+        bool on = s->aos <= now && now < s->los;
+        char t[8];
+
+        if (on)
+            snprintf(t, sizeof(t), "now");
+        else
+            hhmm(s->aos, t, sizeof(t));
+        kv(r, k == sv.sel, s->name, on ? C_OK : C_VAL, "%5s %2.0f %2ldm", t, s->max_el,
+           (long)((s->los - s->aos + 59) / 60));
+    }
+    if (sv.listed && with && sv.have_pos) {
+        char b[30];
+        if (old > 14)
+            snprintf(b, sizeof(b), "TLEs %.0f days old: #", old);
+        else
+            snprintf(b, sizeof(b), "%s %.2f %.2f", sv.src, sv.lat, sv.lon);
+        text(2, 14 + 12 * 7, old > 14 ? C_WARN : C_DIM, b);
+    }
+    footer(sv.fetch > 0 ? "fetching TLEs ..." : "ENT track  # TLE  ESC", NULL);
+}
+
+static void keys_sats(enum key k)
+{
+    switch (k) {
+    case K_UP: if (sv.sel > 0) sv.sel--; break;
+    case K_DOWN: if (sv.sel + 1 < sv.n) sv.sel++; break;
+    case K_HASH: tle_fetch(); break;
+    case K_ENT:
+        if (sv.n) {
+            sv.cur = sv.order[sv.sel];
+            sv.trk_n = 0;
+            sv.table = true; /* the numbers first, # draws the pass */
+            scr = S_SAT;
+        }
+        break;
+    case K_ESC:
+        gns.detail = false;
+        scr = S_MAIN;
+        break;
+    default: break;
+    }
+}
+
+static int sat_mode(const struct sat *s)
+{
+    return !strcasecmp(s->mode, "USB") ? M_USB : !strcasecmp(s->mode, "LSB") ? M_LSB : M_FM;
+}
+
+static void sat_rx_stop(void)
+{
+    if (sv.rx)
+        rx_stop();
+    sv.rx = false;
+}
+
+/* the pass from AOS to LOS, computed once per pass */
+static void sky_track(void)
+{
+    struct sat *s = &sats[sv.cur];
+    struct sat_look l;
+
+    if (sv.trk_sat == sv.cur && sv.trk_aos == s->aos && sv.trk_n)
+        return;
+    sv.trk_sat = sv.cur;
+    sv.trk_aos = s->aos;
+    sv.trk_n = 0;
+    long len = (long)(s->los - s->aos), dt = len / 126 + 1;
+    for (time_t t = s->aos; t <= s->los + dt && sv.trk_n < 128; t += dt)
+        if (sats_look(sv.cur, sv.lat, sv.lon, sv.alt, t, &l)) {
+            sv.trk_az[sv.trk_n] = (float)l.az;
+            sv.trk_el[sv.trk_n] = (float)(l.el < 0 ? 0 : l.el);
+            sv.trk_t[sv.trk_n++] = t;
+        }
+}
+
+/* azimuth and elevation to the polar plot: the zenith in the middle */
+#define SKY_X 49
+#define SKY_Y 65
+#define SKY_R 46
+static void sky_xy(double az, double el, int *x, int *y)
+{
+    double r = SKY_R * (90 - (el < 0 ? 0 : el)) / 90, a = az * M_PI / 180;
+
+    *x = SKY_X + (int)lround(r * sin(a));
+    *y = SKY_Y - (int)lround(r * cos(a));
+}
+
+static void draw_sky(const struct sat *s, const struct sat_look *l, time_t now)
+{
+    char b[32];
+    int x, y, px = 0, py = 0;
+
+    /* horizon, 30 and 60 degrees, the cross */
+    DrawCircleLines(SKY_X, SKY_Y, SKY_R, C_GRID);
+    DrawCircleLines(SKY_X, SKY_Y, SKY_R * 2 / 3, C_GRID);
+    DrawCircleLines(SKY_X, SKY_Y, SKY_R / 3, C_GRID);
+    for (int d = -SKY_R; d <= SKY_R; d += 3) {
+        DrawPixel(SKY_X + d, SKY_Y, C_GRID);
+        DrawPixel(SKY_X, SKY_Y + d, C_GRID);
+    }
+    text(SKY_X - 2, SKY_Y - SKY_R + 1, C_DIM, "N");
+    text(SKY_X + SKY_R - 6, SKY_Y - 6, C_DIM, "E");
+    text(SKY_X - 2, SKY_Y + SKY_R - 12, C_DIM, "S");
+    text(SKY_X - SKY_R + 2, SKY_Y - 6, C_DIM, "W");
+    /* the track: what was flown dim, what comes bright */
+    sky_track();
+    for (int i = 0; i < sv.trk_n; i++) {
+        sky_xy(sv.trk_az[i], sv.trk_el[i], &x, &y);
+        if (i)
+            DrawLine(px, py, x, y, sv.trk_t[i] < now ? C_DIM : C_VAL);
+        px = x, py = y;
+    }
+    if (sv.trk_n) { /* where it comes up */
+        sky_xy(sv.trk_az[0], 0, &x, &y);
+        DrawRectangle(x - 1, y - 1, 3, 3, C_WARN);
+    }
+    if (l->el > 0) {
+        sky_xy(l->az, l->el, &x, &y);
+        DrawCircle(x, y, 3, C_OK);
+    }
+
+    /* the numbers on the right */
+    int tx = 100;
+    if (now < s->aos)
+        snprintf(b, sizeof(b), "AOS %ld:%02ld", (long)(s->aos - now) / 60, (long)(s->aos - now) % 60);
+    else if (now < s->los)
+        snprintf(b, sizeof(b), "LOS %ld:%02ld", (long)(s->los - now) / 60, (long)(s->los - now) % 60);
+    else
+        snprintf(b, sizeof(b), "over");
+    text(tx, 14, now >= s->aos && now < s->los ? C_OK : C_VAL, b);
+    snprintf(b, sizeof(b), "Az %3.0f", l->az);
+    text(tx, 26, C_VAL, b);
+    snprintf(b, sizeof(b), "El %4.1f", l->el);
+    text(tx, 38, l->el > 0 ? C_OK : C_DIM, b);
+    snprintf(b, sizeof(b), "max %2.0f", s->max_el);
+    text(tx, 50, C_DIM, b);
+    snprintf(b, sizeof(b), "%+.2fk", l->doppler / 1000);
+    text(tx, 62, C_VAL, b);
+    if (s->down >= F_MIN && s->down <= F_MAX) {
+        long f = s->down + lround(l->doppler);
+        snprintf(b, sizeof(b), "%ld.%04ld", f / 1000000, f / 100 % 10000);
+        text(tx, 74, sv.rx ? C_OK : C_VAL, b);
+        text(tx, 86, sv.rx ? C_OK : C_DIM, sv.rx ? (rx_pid > 0 ? "receiving" : "stopped") : s->mode);
+    } else {
+        text(tx, 74, C_BAD, "no RX");
+    }
+}
+
+static void draw_sat(void)
+{
+    struct sat *s = &sats[sv.cur];
+    struct sat_look l;
+    time_t now = time(NULL);
+    char b[32];
+
+    header(s->name);
+    if (!sv.have_pos || !sats_look(sv.cur, sv.lat, sv.lon, sv.alt, now, &l)) {
+        text(2, 14, C_BAD, "No position or TLE");
+        footer("ESC back", NULL);
+        return;
+    }
+    if (!sv.table) {
+        draw_sky(s, &l, now);
+        footer(sv.rx ? "ENT stop  # table  ESC" : "ENT rx  # table  ESC", NULL);
+        return;
+    }
+    if (now < s->aos)
+        snprintf(b, sizeof(b), "AOS in %ld:%02ld", (long)(s->aos - now) / 60, (long)(s->aos - now) % 60);
+    else if (now < s->los)
+        snprintf(b, sizeof(b), "LOS in %ld:%02ld", (long)(s->los - now) / 60, (long)(s->los - now) % 60);
+    else
+        snprintf(b, sizeof(b), "pass over");
+    kv(0, false, "Pass", now >= s->aos && now < s->los ? C_OK : C_VAL, "%s", b);
+    kv(1, false, "Az / El", l.el > 0 ? C_OK : C_DIM, "%3.0f / %4.1f", l.az, l.el);
+    kv(2, false, "Range", C_VAL, "%.0f km", l.range);
+    kv(3, false, "Doppler", C_VAL, "%+.2f kHz", l.doppler / 1000);
+    if (s->down >= F_MIN && s->down <= F_MAX) {
+        long f = s->down + lround(l.doppler);
+        kv(4, false, s->mode, sv.rx ? C_OK : C_VAL, "%ld.%06ld", f / 1000000, f % 1000000);
+    } else {
+        kv(4, false, "Downlink", C_BAD, "outside 356-512");
+    }
+    if (s->up)
+        kv(5, false, "Uplink", C_DIM, "%ld.%06ld", s->up / 1000000, s->up % 1000000);
+    if (sv.rx)
+        kv(6, false, "State", rx_pid > 0 ? C_OK : C_BAD, rx_pid > 0 ? "receiving" : "stopped (%d)",
+           rx_status);
+    footer(sv.rx ? "ENT stop  # sky  ESC back" : "ENT receive  # sky  ESC", NULL);
+}
+
+static void keys_sat(enum key k)
+{
+    struct sat *s = &sats[sv.cur];
+    struct sat_look l;
+
+    if (k == K_ESC) {
+        sat_rx_stop();
+        scr = S_SATS;
+    } else if (k == K_HASH) {
+        sv.table = !sv.table;
+    } else if (k == K_ENT && sv.rx) {
+        sat_rx_stop();
+    } else if (k == K_ENT && s->down >= F_MIN && s->down <= F_MAX && sv.have_pos &&
+               sats_look(sv.cur, sv.lat, sv.lon, sv.alt, time(NULL), &l)) {
+        if (rf_rx_open(s->down + lround(l.doppler)) != 0) {
+            rf_close();
+            say("SX1255 init failed");
+            return;
+        }
+        rx_spawn(sat_mode(s));
+        sv.rx = true;
+        sv.next_tune = now_s() + 0.5;
+    }
+}
+
+/* from the main loop: passes, Doppler, the TLE download */
+static void sats_tick(void)
+{
+    int st_;
+
+    if (sv.fetch > 0 && waitpid(sv.fetch, &st_, WNOHANG) == sv.fetch) {
+        sv.fetch = 0;
+        bool ok = WIFEXITED(st_) && WEXITSTATUS(st_) == 0;
+        say(ok ? "TLEs updated" : "TLE fetch failed");
+        if (ok) {
+            sv.listed = sats_load() >= 0;
+            sats_calc(true);
+        }
+    }
+    if (scr == S_SATS || scr == S_SAT)
+        sats_calc(false);
+    if (scr == S_SAT && sv.rx && rf_open && now_s() >= sv.next_tune) {
+        struct sat_look l;
+        sv.next_tune = now_s() + 0.5;
+        if (sats_look(sv.cur, sv.lat, sv.lon, sv.alt, time(NULL), &l))
+            sx_tune(sats[sv.cur].down + lround(l.doppler));
+    }
 }
 
 static void open_cell(int i)
@@ -1860,6 +2470,9 @@ static void open_cell(int i)
     case 1:
         say("FART not installed");
         break;
+    case 9:
+        sats_open();
+        break;
     default:
         say("not yet");
         break;
@@ -1871,16 +2484,24 @@ static void keys_main(enum key k)
     int r = sel_main / 3, c = sel_main % 3;
 
     switch (k) {
-    case K_UP: r = (r + 2) % 3; break;
-    case K_DOWN: r = (r + 1) % 3; break;
+    case K_UP: r = (r + 3) % 4; break;
+    case K_DOWN: r = (r + 1) % 4; break;
     case K_LEFT: c = (c + 2) % 3; break;
     case K_RIGHT: c = (c + 1) % 3; break;
     case K_ENT: open_cell(sel_main); return;
     default:
-        if (k >= K_1 && k <= K_9) {
+        /* the keypad's own layout: 1-9, then * 0 # for the 4th row */
+        if (k >= K_1 && k <= K_9)
             sel_main = k - K_1;
-            open_cell(sel_main);
-        }
+        else if (k == K_STAR)
+            sel_main = 9;
+        else if (k == K_0)
+            sel_main = 10;
+        else if (k == K_HASH)
+            sel_main = 11;
+        else
+            return;
+        open_cell(sel_main);
         return;
     }
     sel_main = r * 3 + c;
@@ -2087,8 +2708,15 @@ static struct {
     char dst[10], text[M17_META_MAX + 1];
 } mset;
 static sms_edit_t medit;
-static enum { ME_DST, ME_TEXT, ME_TO } medit_for;
+static enum { ME_DST, ME_TEXT, ME_TO, ME_QTH } medit_for;
 static char m17_to[10]; /* destination of the SMS being sent */
+
+static void qth_edit(void)
+{
+    sms_init_as(&medit, 8, true, su.loc);
+    medit_for = ME_QTH;
+    scr = S_MEDIT;
+}
 
 static void mset_load(void)
 {
@@ -2421,12 +3049,25 @@ static void keys_medit(enum key k)
         return;
     }
     if (k == K_ESC) { /* not taken */
-        scr = medit_for == ME_TO ? S_TSEND : S_MSET;
+        scr = medit_for == ME_TO ? S_TSEND : medit_for == ME_QTH ? S_SETUP : S_MSET;
         return;
     }
     if (k != K_ENT)
         return;
     sms_commit(&medit);
+    if (medit_for == ME_QTH) {
+        char *l = medit.text;
+        if (l[0] && !loc_valid(l)) {
+            say("a locator: JO91 or JO91sq");
+            return;
+        }
+        /* written as usual: JO91sq36 */
+        for (int i = 0; l[i]; i++)
+            l[i] = (char)(i >= 4 && i < 6 ? tolower((unsigned char)l[i]) : toupper((unsigned char)l[i]));
+        snprintf(su.loc, sizeof(su.loc), "%.8s", l);
+        scr = S_SETUP;
+        return;
+    }
     if (medit_for != ME_TEXT && !sms_call_valid(medit.text)) {
         say("not an M17 address");
         return;
@@ -2444,8 +3085,9 @@ static void draw_medit(void)
 {
     char v[SMS_MAX + SMS_WORD_MAX + 1], n[16];
 
-    header(medit_for == ME_TEXT ? "META TEXT" : "M17 ADDRESS");
-    snprintf(n, sizeof(n), "%d/%d", (int)strlen(medit.text), medit_for == ME_TEXT ? M17_META_MAX : 9);
+    header(medit_for == ME_TEXT ? "META TEXT" : medit_for == ME_QTH ? "QTH LOCATOR" : "M17 ADDRESS");
+    snprintf(n, sizeof(n), "%d/%d", (int)strlen(medit.text),
+             medit_for == ME_TEXT ? M17_META_MAX : medit_for == ME_QTH ? 8 : 9);
     text(2, 14, C_OK, sms_mode_name(&medit));
     rtext(158, 14, C_DIM, n);
     sms_view(&medit, v, sizeof(v));
@@ -2668,6 +3310,9 @@ int main(void)
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
             case S_MSET: keys_mset(k); break;
+            case S_SATS: keys_sats(k); break;
+            case S_CAL: if (k == K_ESC) scr = S_SETUP; break;
+            case S_SAT: keys_sat(k); break;
             case S_MEDIT: keys_medit(k); break;
             case S_SETUP: keys_setup(k); break;
             case S_SPEC: keys_spec(k); break;
@@ -2689,6 +3334,7 @@ int main(void)
         }
         rx_poll();
         tetra_poll();
+        sats_tick();
         if (rf_open)
             rx_agc_poll(&agc);
         if (scr == S_TWRITE)
@@ -2716,6 +3362,9 @@ int main(void)
         case S_TSEND: draw_tsend(); break;
         case S_TSET: draw_tset(); break;
         case S_MSET: draw_mset(); break;
+        case S_SATS: draw_sats(); break;
+        case S_CAL: draw_cal(); break;
+        case S_SAT: draw_sat(); break;
         case S_MEDIT: draw_medit(); break;
         case S_SETUP: draw_setup(); break;
         case S_SPEC: draw_spec(); break;

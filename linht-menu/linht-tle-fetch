@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# linht-tle-fetch: current TLEs of the amateur satellites, from CelesTrak to
+# /var/lib/linht/tle.txt, for the SATS screen of linht-menu. Over the USB
+# network (NCM) the PC must route the LinHT to the internet. Without that,
+# copy a TLE file there (scp), three lines per satellite.
+#
+#   linht-tle-fetch [URL]
+
+URL=${1:-"https://celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=tle"}
+OUT=/var/lib/linht/tle.txt
+
+mkdir -p "$(dirname "$OUT")"
+tmp=$(mktemp "$OUT.XXXXXX") || exit 1
+if curl -fsS -m 30 "$URL" -o "$tmp" && grep -q '^1 ' "$tmp" && grep -q '^2 ' "$tmp"; then
+    chmod 644 "$tmp"
+    mv "$tmp" "$OUT"
+    echo "$(grep -c '^1 ' "$OUT") TLEs in $OUT"
+else
+    rm -f "$tmp"
+    echo "linht-tle-fetch: no TLEs from $URL" >&2
+    exit 1
+fi

@@ -6,11 +6,12 @@ PREFIX ?= /usr
 
 all: linht-menu
 
-linht-menu: menu.c keypad.c keypad.h lcd_backlight.h font6x12.h spectrum.c spectrum.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../tests/gui_test/sms_edit.c ../tests/gui_test/sms_edit.h
-	$(CC) $(CFLAGS) -I../tests/gui_test -o $@ menu.c keypad.c spectrum.c ../tests/gui_test/sms_edit.c -lt9 -lraylib -lsystemd -lsqlite3 -lsx1255 -llinht-ctrl -lasound -lpthread -lm
+linht-menu: menu.c keypad.c keypad.h ../tests/gui_test/lcd_backlight.h font6x12.h spectrum.c spectrum.h sats.c sats.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../tests/gui_test/sms_edit.c ../tests/gui_test/sms_edit.h
+	$(CC) $(CFLAGS) -I../tests/gui_test -o $@ menu.c keypad.c spectrum.c sats.c ../tests/gui_test/sms_edit.c -lt9 -lraylib -lsystemd -lsqlite3 -lsx1255 -llinht-ctrl -lpredict -lasound -lpthread -lm
 
 install: all
 	install -D -m 0755 linht-menu $(DESTDIR)$(PREFIX)/bin/linht-menu
+	install -D -m 0755 linht-tle-fetch $(DESTDIR)$(PREFIX)/bin/linht-tle-fetch
 	install -D -m 0644 linht-menu.service $(DESTDIR)/lib/systemd/system/linht-menu.service
 	install -D -m 0644 linht-keypad-dark.service $(DESTDIR)/lib/systemd/system/linht-keypad-dark.service
 	install -D -m 0644 linht-gui-test-menu.conf $(DESTDIR)/lib/systemd/system/linht-gui-test.service.d/50-linht-menu.conf
