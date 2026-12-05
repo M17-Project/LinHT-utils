@@ -20,6 +20,37 @@ linht-m17 -r IQ.raw [-w AUDIO.s16] [-v]
   `-w` writes its audio (16-bit, 8 kHz, mono)
 - `-v` lock and EOT details in the log
 
+## Radio mode (`-R`), for linht-menu
+
+```
+linht-m17 -R [-f HZ] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC] [-G]
+             [-o DC] [-S SRC]
+```
+
+As `linht-tetra`: the SX1255, `hw:SX1255` and the transmit chain belong
+to `linht-m17`, without `zmq_proxy`. The menu sends one command a line on
+stdin and reads one event a line on stdout.
+
+| Commands | |
+|---|---|
+| `ptt 1`, `ptt 0` | voice transmission on, off |
+| `sms DST TEXT` | an SMS to the callsign DST |
+| `freq HZ` | tune, 356 to 511.999969 MHz |
+| `quit` | |
+
+| Events | |
+|---|---|
+| `RX m17 HZ` | receiving |
+| `STAT level DBFS`, `STAT tx S s` | once a second |
+| `CALL SRC > DST CAN N`, `END FRAMES` | a call starts, ends |
+| `TEXT SRC > DST TEXT` | an SMS came |
+| `TX on`, `TX off ...`, `SENT ok` or `SENT FAILED` | transmitting |
+| `ERR ...` | |
+
+Transmitting only from 420 to 450 MHz, for at most 180 s, a watchdog
+switches the PA off when a thread hangs. The receive AGC runs here (`-G`
+off), the ALSA writes pace the transmitter to the SX1255 clock.
+
 ## Messages
 
 | Socket | Direction | Contents |

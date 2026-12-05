@@ -116,6 +116,8 @@ static void call_start(struct m17_rx *rx, const lsf_t *l, const char *how)
     rx->frames = 0;
     rx->max_e = 0;
     rx->cb.fields(rx->user, l, NULL);
+    if (rx->cb.call)
+        rx->cb.call(rx->user, l, 0);
 }
 
 static void call_end(struct m17_rx *rx)
@@ -124,6 +126,8 @@ static void call_end(struct m17_rx *rx)
         return;
     rx->call = false;
     say("M17_DEC", "RX end: %d frames, max e=%.1f", rx->frames, rx->max_e);
+    if (rx->cb.call)
+        rx->cb.call(rx->user, NULL, rx->frames);
 }
 
 /* a block of a multi-block Text Data META (they take turns) */

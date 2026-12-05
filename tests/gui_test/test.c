@@ -356,6 +356,10 @@ static uint32_t str_frame_ms; // the last frame
 #endif
 static time_t tx_start;			  // CLOCK_MONOTONIC seconds at the PTT press
 static time_t tx_limit_until;	  // show the limit in the footer until then
+static char f_entry[16];	  // a frequency being typed on the VFO screen
+static bool f_saved = true;	  // the VFO frequency is in settings.yaml
+static bool quit_req;		  // ESC on the VFO screen: back to the menu
+static time_t f_note_until;	  // "356-510 MHz only" until then
 static time_t vol_until;		  // show the volume in the footer until then
 
 static Font make_bitmap_font(void)
@@ -504,8 +508,11 @@ static void fu_draw_vfo(uint32_t freq, bool tx)
 
 	fu_header(conf->channels.vfo_0.extra.src);
 
-	snprintf(line, sizeof(line), "%3u.%06u", freq / 1000000, freq % 1000000);
-	fu_text_s(2, 14, 2, tx ? C_BAD : C_VAL, line);
+	if (f_entry[0])
+		snprintf(line, sizeof(line), "%s_", f_entry);
+	else
+		snprintf(line, sizeof(line), "%3u.%06u", freq / 1000000, freq % 1000000);
+	fu_text_s(2, 14, 2, tx ? C_BAD : f_entry[0] ? C_WARN : C_VAL, line);
 	fu_text(136, 26, C_DIM, "MHz");
 
 	snprintf(line, sizeof(line), "%s  CAN %d", conf->channels.vfo_0.extra.mode,
@@ -557,6 +564,10 @@ static void fu_draw_vfo(uint32_t freq, bool tx)
 
 	if (tx)
 		fu_footer(C_BAD, C_TXT, "TX");
+	else if (f_entry[0])
+		fu_footer(C_BAR, C_DIM, "* .  ENT set  ESC cancel");
+	else if (now < f_note_until)
+		fu_footer(C_BAR, C_WARN, "356-512 MHz only");
 	else if (now < tx_limit_until)
 	{
 		snprintf(line, sizeof(line), "TX limit %d s, release", TX_MAX_S);
@@ -568,7 +579,7 @@ static void fu_draw_vfo(uint32_t freq, bool tx)
 		fu_footer(C_BAR, C_WARN, line);
 	}
 	else
-		fu_footer(C_BAR, C_DIM, "PTT talk  ESC 5s menu");
+		fu_footer(C_BAR, C_DIM, "PTT talk  0-9 freq  ESC menu");
 }
 
 // a received text message, word-wrapped at 26 columns
@@ -2282,6 +2293,59 @@ int main(void)
 				// the first key only wakes the display, PTT also transmits
 				if (bl_wake() && ev.code != KEY_P)
 					continue;
+
+				// the VFO screen: a frequency, as in linht-menu (MHz, * for
+				// the point, kHz without one), ESC goes back to the menu
+				if (disp_state == DISP_VFO && !vfo_a_tx && ev.code != KEY_P)
+				{
+					size_t fl = strlen(f_entry);
+					int d = ev.code == KEY_0 ? 0 : (ev.code >= KEY_1 && ev.code <= KEY_9) ? ev.code - KEY_1 + 1 : -1;
+
+					if (fl || d >= 0)
+					{
+						if (d >= 0 && fl < 10)
+						{
+							f_entry[fl] = (char)('0' + d);
+							f_entry[fl + 1] = '\0';
+						}
+						else if (ev.code == KEY_KPASTERISK && !strchr(f_entry, '.') && fl < 10)
+						{
+							f_entry[fl] = '.';
+							f_entry[fl + 1] = '\0';
+						}
+						else if (ev.code == KEY_LEFT)
+							f_entry[fl - 1] = '\0';
+						else if (ev.code == KEY_ESC)
+							f_entry[0] = '\0';
+						else if (ev.code == KEY_ENTER)
+						{
+							double mhz = atof(f_entry);
+							if (!strchr(f_entry, '.') && mhz >= 1000) // typed in kHz
+								mhz /= 1000.0;
+							long long hz = llround(mhz * 1e6);
+							if (hz >= 356000000LL && hz <= 511999969LL) // PLL lock, top of the register
+							{
+								int64_t split = (int64_t)vfo_a_tx_f - (int64_t)vfo_a_rx_f;
+								vfo_a_rx_f = (uint32_t)hz;
+								vfo_a_tx_f = (uint32_t)(hz + split);
+								sx1255_set_rx_freq(vfo_a_rx_f * (1.0 + freq_corr * 1e-6));
+								sx1255_set_tx_freq(vfo_a_tx_f * (1.0 + freq_corr * 1e-6));
+								f_saved = false;
+							}
+							else
+								f_note_until = time(NULL) + 2;
+							f_entry[0] = '\0';
+						}
+						redraw_req = 1;
+						continue;
+					}
+					if (ev.code == KEY_ESC)
+					{
+						quit_req = true;
+						continue;
+					}
+				}
+
 				if (ev.code == KEY_P)
 				{
 					if (disp_state == DISP_VFO)
@@ -2308,6 +2372,7 @@ int main(void)
 					{
 						vfo_a_rx_f += 12500;
 						vfo_a_tx_f += 12500;
+						f_saved = false;
 						sx1255_set_rx_freq(vfo_a_rx_f * (1.0 + freq_corr * 1e-6));
 						sx1255_set_tx_freq(vfo_a_tx_f * (1.0 + freq_corr * 1e-6));
 						redraw_req = 1;
@@ -2321,6 +2386,7 @@ int main(void)
 					{
 						vfo_a_rx_f -= 12500;
 						vfo_a_tx_f -= 12500;
+						f_saved = false;
 						sx1255_set_rx_freq(vfo_a_rx_f * (1.0 + freq_corr * 1e-6));
 						sx1255_set_tx_freq(vfo_a_tx_f * (1.0 + freq_corr * 1e-6));
 						redraw_req = 1;
@@ -2415,7 +2481,7 @@ int main(void)
 		}
 
 		// check if ESC button has been pressed for at least 5 seconds
-		if (esc_pressed && time(NULL) - esc_start >= 5)
+		if (quit_req || (esc_pressed && time(NULL) - esc_start >= 5))
 			break;
 
 		// receive AGC, still during the own transmission
@@ -2574,6 +2640,16 @@ int main(void)
 
 		// reduce CPU congestion
 		usleep(5e3);
+	}
+
+	// the frequency of the VFO, typed or stepped: kept for the next start
+	if (!f_saved)
+	{
+		char v[16];
+		snprintf(v, sizeof(v), "%u", vfo_a_rx_f);
+		settings_set("rx_freq", v);
+		snprintf(v, sizeof(v), "%u", vfo_a_tx_f);
+		settings_set("tx_freq", v);
 	}
 
 	// cleanup

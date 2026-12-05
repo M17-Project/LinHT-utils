@@ -23,6 +23,9 @@
  */
 #include <alsa/asoundlib.h>
 #include <errno.h>
+#include <liblinht-ctrl.h>
+#include <poll.h>
+#include <sx1255.h>
 #include <getopt.h>
 #include <math.h>
 #include <pthread.h>
@@ -40,6 +43,7 @@
 #include "dsp.h"
 #include "rx.h"
 #include "tx.h"
+#include "../rxagc/rx_agc.h"
 
 #define SETTINGS "/usr/share/linht/settings.yaml"
 #define META_TEXT "/var/lib/linht/m17-meta-text"
@@ -417,6 +421,7 @@ static void *speaker(void *arg)
 /* ---- receiver ------------------------------------------------------------ */
 
 static void *zout; /* fields to gui_test, used by the receive thread only */
+static void radio_sms(const lsf_t *l, const char *sms);
 
 static size_t pmt_sym(uint8_t *b, const char *s)
 {
@@ -447,8 +452,11 @@ static void on_fields(void *user, const lsf_t *l, const char *sms)
     size_t n = 0;
 
     (void)user;
-    if (!zout)
+    if (!zout) {
+        if (sms)
+            radio_sms(l, sms);
         return;
+    }
     decode_callsign_bytes(dst, l->dst);
     decode_callsign_bytes(src, l->src);
     b[n++] = 0x09, b[n++] = 0x07, n += pmt_sym(&b[n], "src"), n += pmt_sym(&b[n], src);
@@ -732,6 +740,523 @@ static void control(const uint8_t *b, int n)
     pthread_mutex_unlock(&txl);
 }
 
+/* ---- radio mode: linht-m17 runs the SX1255 itself, for linht-menu ------- */
+/*
+ * As linht-tetra: the chip, hw:SX1255 and the transmit chain belong to this
+ * program, the menu talks to it over stdin and stdout, one line each.
+ *
+ *   commands  ptt 1 | ptt 0 | sms DST TEXT | freq HZ | quit
+ *   events    RX m17 HZ | STAT level DBFS | CALL SRC > DST CAN N | END FRAMES
+ *             TEXT SRC > DST TEXT | TX on | TX off ... | SENT ok|FAILED | ERR ...
+ */
+
+#define SPI_DEV "/dev/spidev0.0"
+#define GPIO_CHIP "/dev/gpiochip0"
+#define SX_RST_PIN 22
+#define RF_CAPTURE "hw:SX1255"
+#define RF_PLAYBACK "hw:SX1255,1"
+#define F_MIN 356000000u    /* the PLL locks from 356 MHz ... */
+#define F_MAX 511999969u    /* ... to the top of the frequency register */
+#define F_MIN_TX 420000000u /* transmit: 420 to 450 MHz only */
+#define F_MAX_TX 450000000u
+#define TX_MAX_S 180
+
+static struct {
+    bool on;
+    uint32_t freq;
+    float ppm, mix, att0, att1;
+    int lna, pga, dac;
+    bool noagc;
+} rad = { .freq = 433475000, .mix = -13.5f, .lna = 20, .pga = 24 };
+
+static struct rx_agc agc;
+static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool rx_run, tx_run, tx_stop;
+static atomic_long beat_main, beat_tx, tx_since;
+static struct {
+    bool stream;
+    char dst[10], text[sizeof(sms_text)];
+} job;
+
+static long now_s(void)
+{
+    return (long)(mono_ns() / 1000000000LL);
+}
+
+/* one event line for the menu */
+static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ev(const char *fmt, ...)
+{
+    va_list ap;
+
+    pthread_mutex_lock(&out_lock);
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    putchar('\n');
+    fflush(stdout);
+    pthread_mutex_unlock(&out_lock);
+}
+
+static void on_call(void *user, const lsf_t *l, int frames)
+{
+    char src[10] = "", dst[10] = "";
+
+    (void)user;
+    if (!rad.on)
+        return;
+    if (!l) {
+        ev("END %d", frames);
+        return;
+    }
+    decode_callsign_bytes(dst, l->dst);
+    decode_callsign_bytes(src, l->src);
+    ev("CALL %s > %s CAN %d", src, dst, (l->type[0] << 8 | l->type[1]) >> 7 & 15);
+}
+
+static void radio_sms(const lsf_t *l, const char *sms)
+{
+    char src[10] = "", dst[10] = "", t[840];
+
+    if (!rad.on)
+        return;
+    decode_callsign_bytes(dst, l->dst);
+    decode_callsign_bytes(src, l->src);
+    snprintf(t, sizeof(t), "%s", sms);
+    for (char *c = t; *c; c++) /* one line */
+        if (*c == '\n' || *c == '\r')
+            *c = ' ';
+    ev("TEXT %s > %s %s", src, dst, t);
+}
+
+static uint32_t rf_hz(uint32_t f)
+{
+    return (uint32_t)llround(f * (1.0 + rad.ppm * 1e-6));
+}
+
+static void rf_tune(uint32_t f)
+{
+    sx1255_set_rx_freq(rf_hz(f));
+    sx1255_set_tx_freq(rf_hz(f));
+}
+
+static void sx_setup(void)
+{
+    sx1255_reset();
+    sx1255_set_rate(SX1255_RATE_125K);
+    rf_tune(rad.freq);
+    sx1255_set_lna_gain((uint8_t)rad.lna);
+    sx1255_set_pga_gain((uint8_t)rad.pga);
+    sx1255_set_dac_gain((int8_t)rad.dac);
+    sx1255_set_mixer_gain(rad.mix);
+}
+
+/* also the TX stage: while it runs, the receiver is 4 dB less sensitive */
+static void rf_off(void)
+{
+    linht_ctrl_pa_enable_set(false); /* board PA first */
+    sx1255_enable_tx_pa(false);
+    sx1255_enable_tx(false);
+    linht_ctrl_tx_rx_switch_set(false);
+    linht_ctrl_red_led_set(false);
+    atomic_store(&tx_on, false);
+}
+
+static int rf_on(void)
+{
+    sx1255_enable_rx(false);
+    sx_setup(); /* without the reset all but the first transmission are noise */
+    sx1255_enable_tx(true);
+    if (sx1255_wait_pll_lock(true, false, 200000) != 0) {
+        sx1255_enable_tx(false);
+        return -1;
+    }
+    atomic_store(&tx_since, now_s());
+    atomic_store(&tx_on, true);
+    sx1255_enable_tx_pa(true);
+    linht_ctrl_tx_rx_switch_set(true);
+    linht_ctrl_pa_enable_set(true); /* board PA last */
+    linht_ctrl_red_led_set(true);
+    return 0;
+}
+
+/* a thread hangs or the transmission is too long: off, without its help */
+static void *watchdog(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        long t;
+
+        usleep(500000);
+        t = now_s();
+        if (t - atomic_load(&beat_main) > 8 ||
+            (atomic_load(&tx_on) && (t - atomic_load(&beat_tx) > 5 ||
+                                      t - atomic_load(&tx_since) > TX_MAX_S + 10))) {
+            linht_ctrl_pa_enable_set(false);
+            linht_ctrl_tx_rx_switch_set(false);
+            linht_ctrl_red_led_set(false);
+            fprintf(stderr, "linht-m17: watchdog\n");
+            _exit(3); /* linht-tx-off does the SX1255 */
+        }
+    }
+    return NULL;
+}
+
+static snd_pcm_t *rf_pcm(const char *dev, snd_pcm_stream_t dir, snd_pcm_uframes_t period,
+                         snd_pcm_uframes_t buffer, snd_pcm_uframes_t start)
+{
+    snd_pcm_t *p;
+    snd_pcm_hw_params_t *hw;
+    snd_pcm_sw_params_t *sw;
+    unsigned rate = 96000; /* nominal, the SX1255 is the clock master */
+    int r = snd_pcm_open(&p, dev, dir, 0);
+
+    if (r < 0) {
+        ev("ERR %s: %s", dev, snd_strerror(r));
+        return NULL;
+    }
+    snd_pcm_hw_params_alloca(&hw);
+    snd_pcm_sw_params_alloca(&sw);
+    snd_pcm_hw_params_any(p, hw);
+    if ((r = snd_pcm_hw_params_set_access(p, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
+        (r = snd_pcm_hw_params_set_format(p, hw, SND_PCM_FORMAT_S32_LE)) < 0 ||
+        (r = snd_pcm_hw_params_set_channels(p, hw, 2)) < 0 ||
+        (r = snd_pcm_hw_params_set_rate_near(p, hw, &rate, NULL)) < 0 ||
+        (r = snd_pcm_hw_params_set_period_size_near(p, hw, &period, NULL)) < 0 ||
+        (r = snd_pcm_hw_params_set_buffer_size_near(p, hw, &buffer)) < 0 ||
+        (r = snd_pcm_hw_params(p, hw)) < 0) {
+        ev("ERR %s: %s", dev, snd_strerror(r));
+        snd_pcm_close(p);
+        return NULL;
+    }
+    snd_pcm_sw_params_current(p, sw);
+    snd_pcm_sw_params_set_start_threshold(p, sw, start);
+    snd_pcm_sw_params_set_avail_min(p, sw, period);
+    snd_pcm_sw_params(p, sw);
+    snd_pcm_prepare(p);
+    return p;
+}
+
+static void *radio_rx(void *arg)
+{
+    static int32_t raw[2 * 1024];
+    snd_pcm_t *p = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
+    long last = now_s();
+    double pw = 0;
+    long pn = 0;
+
+    (void)arg;
+    rx_agc_reapply(&agc); /* a transmission resets the chip */
+    if (p)
+        snd_pcm_start(p);
+    while (p && atomic_load(&rx_run)) {
+        int w = snd_pcm_wait(p, 200);
+        snd_pcm_sframes_t n;
+
+        if (w == 0)
+            continue;
+        n = w < 0 ? w : snd_pcm_readi(p, raw, 1024);
+        if (n < 0) {
+            if (snd_pcm_recover(p, (int)n, 1) < 0)
+                break;
+            snd_pcm_start(p);
+            continue;
+        }
+        rx_level_feed("linht-m17", raw, (unsigned)n);
+        rx_agc_poll(&agc); /* this thread alone touches the gains while receiving */
+        for (snd_pcm_sframes_t i = 0; i < n; i++) {
+            double a = raw[2 * i] / 2147483648.0, b = raw[2 * i + 1] / 2147483648.0;
+            pw += a * a + b * b;
+        }
+        pn += n;
+        m17_rx_iq(&rx, raw, (unsigned)n);
+        if (now_s() != last) {
+            last = now_s();
+            ev("STAT level %.1f", 10 * log10(pw / (pn ? pn : 1) + 1e-15));
+            pw = 0;
+            pn = 0;
+        }
+    }
+    m17_rx_reset(&rx);
+    if (p) {
+        snd_pcm_drop(p);
+        snd_pcm_close(p);
+    }
+    return NULL;
+}
+
+static bool rf_write(snd_pcm_t *p, const float *sym, int n, unsigned *under)
+{
+    static int32_t iq[2 * TX_IQ_MAX(TX_SMS_SYMBOLS)];
+    int k = m17_tx_iq(&tx, sym, n, iq), done = 0;
+
+    while (done < k && !quit) {
+        snd_pcm_sframes_t w = snd_pcm_writei(p, &iq[2 * done], (snd_pcm_uframes_t)(k - done));
+
+        if (w < 0) {
+            (*under)++;
+            if (snd_pcm_recover(p, (int)w, 1) < 0)
+                return false;
+            continue;
+        }
+        done += (int)w;
+    }
+    return true;
+}
+
+static void *radio_tx(void *arg)
+{
+    static float sym[TX_SMS_SYMBOLS];
+    struct tx_setup s;
+    unsigned under = 0;
+    int frames = 0;
+    long last_stat = 0;
+    bool ok = true;
+    pthread_t mt;
+    bool have_mic = false;
+    snd_pcm_t *p;
+
+    (void)arg;
+    atomic_store(&beat_tx, now_s());
+    setup(&s, job.stream);
+    if (!job.stream && job.dst[0] && encode_callsign_bytes(s.lsf.dst, job.dst))
+        encode_callsign_bytes(s.lsf.dst, "@ALL");
+    p = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 4096);
+    if (job.stream) {
+        mic.n = mic.head = mic.dropped = 0;
+        atomic_store(&mic_run, true);
+        have_mic = pthread_create(&mt, NULL, mic_thread, NULL) == 0;
+    }
+    if (!p || rf_on() != 0) {
+        ev("ERR transmitter");
+        ok = false;
+    }
+    if (ok)
+        ev("TX on");
+    if (ok && !job.stream) {
+        ok = rf_write(p, sym, m17_tx_sms(&tx, &s.lsf, job.text, sym), &under);
+    } else if (ok) {
+        /* the sound card's pace: a frame of the microphone, or silence */
+        ok = rf_write(p, sym, m17_tx_stream(&tx, &s.lsf, s.meta, s.meta_n, sym), &under);
+        while (ok) {
+            uint8_t f[16];
+            bool last = atomic_load(&tx_stop) || quit, have;
+
+            atomic_store(&beat_tx, now_s());
+            if (now_s() != last_stat) { /* the menu hears from us during TX too */
+                last_stat = now_s();
+                ev("STAT tx %ld s", last_stat - atomic_load(&tx_since));
+            }
+            pthread_mutex_lock(&txl);
+            if (gnss_new && s.kind == META_GNSS)
+                m17_tx_meta(&tx, gnss_meta);
+            gnss_new = false;
+            pthread_mutex_unlock(&txl);
+            pthread_mutex_lock(&mic.lock);
+            have = mic.n > 0;
+            if (have) {
+                memcpy(f, mic.c2[mic.head], 16);
+                mic.head = (mic.head + 1) % MIC_N;
+                mic.n--;
+            }
+            pthread_mutex_unlock(&mic.lock);
+            ok = rf_write(p, sym, m17_tx_frame(&tx, have ? f : c2_silence, last, sym), &under);
+            frames++;
+            if (last)
+                break;
+        }
+    }
+    /* what is still in the buffer goes out before the PA is off */
+    for (int i = 0; ok && p && !quit && i < 60; i++) {
+        snd_pcm_sframes_t left;
+
+        if (snd_pcm_state(p) != SND_PCM_STATE_RUNNING || snd_pcm_delay(p, &left) < 0 || left < 300)
+            break;
+        usleep(3000);
+    }
+    rf_off();
+    if (have_mic) {
+        atomic_store(&mic_run, false);
+        pthread_join(mt, NULL);
+    }
+    if (p) {
+        snd_pcm_drop(p);
+        snd_pcm_close(p);
+    }
+    if (!job.stream)
+        ev("SENT %s", ok ? "ok" : "FAILED");
+    ev("TX off, frames %d underruns %u microphone dropped %u%s", frames, under, mic.dropped,
+       ok ? "" : " FAILED");
+    say("M17_ENC", "TX end: %d frames", frames);
+    atomic_store(&tx_run, false);
+    return NULL;
+}
+
+static pthread_t rx_t, tx_t;
+static bool rx_active, tx_active;
+
+static void radio_rx_start(void)
+{
+    sx1255_enable_rx(true);
+    atomic_store(&rx_run, true);
+    rx_active = pthread_create(&rx_t, NULL, radio_rx, NULL) == 0;
+    ev("RX m17 %u", rad.freq);
+}
+
+static void radio_rx_stop(void)
+{
+    atomic_store(&rx_run, false);
+    if (rx_active)
+        pthread_join(rx_t, NULL);
+    rx_active = false;
+}
+
+static void radio_tx_start(bool stream)
+{
+    job.stream = stream;
+    radio_rx_stop();
+    atomic_store(&tx_stop, false);
+    atomic_store(&tx_run, true);
+    tx_active = pthread_create(&tx_t, NULL, radio_tx, NULL) == 0;
+    if (!tx_active) {
+        atomic_store(&tx_run, false);
+        radio_rx_start();
+    }
+}
+
+static bool radio_command(char *line)
+{
+    unsigned v;
+    bool tx_ok = rad.freq >= F_MIN_TX && rad.freq <= F_MAX_TX;
+
+    if (sscanf(line, "ptt %u", &v) == 1) {
+        if (v && !tx_active && !tx_ok)
+            ev("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
+        else if (v && !tx_active)
+            radio_tx_start(true);
+        else if (!v)
+            atomic_store(&tx_stop, true);
+    } else if (!strncmp(line, "sms ", 4)) {
+        char dst[16];
+        int n = 0;
+
+        if (tx_active || sscanf(line + 4, "%15s %n", dst, &n) != 1 || !n || !line[4 + n])
+            ev("ERR sms");
+        else if (!tx_ok)
+            ev("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
+        else {
+            snprintf(job.dst, sizeof(job.dst), "%.9s", dst);
+            snprintf(job.text, sizeof(job.text), "%s", line + 4 + n);
+            say("M17_ENC", "TX start: SMS to %s, %zu bytes", job.dst, strlen(job.text));
+            radio_tx_start(false);
+        }
+    } else if (sscanf(line, "freq %u", &v) == 1) {
+        if (v < F_MIN || v > F_MAX || tx_active) {
+            ev("ERR freq");
+        } else {
+            radio_rx_stop();
+            rad.freq = v;
+            rf_tune(v);
+            radio_rx_start();
+        }
+    } else if (!strncmp(line, "quit", 4)) {
+        return false;
+    }
+    return true;
+}
+
+static int radio(void)
+{
+    char buf[1024];
+    size_t len = 0;
+    bool go = true;
+    pthread_t wt, st;
+    long long next_gnss = 0;
+
+    if (sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0) {
+        ev("ERR SX1255");
+        return 1;
+    }
+    sx_setup();
+    rf_off();
+    if (linht_ctrl_atten_init() == 0) {
+        linht_ctrl_atten_set(1, rad.att0);
+        linht_ctrl_atten_set(2, rad.att1);
+    }
+    /* -l, -p and -A are the most sensitive gains of the AGC */
+    rx_agc_init(&agc, !rad.noagc, rad.lna, rad.pga, rad.att0, rad.att1);
+    atomic_store(&beat_main, now_s());
+    if (pthread_create(&wt, NULL, watchdog, NULL) != 0 ||
+        pthread_create(&st, NULL, speaker, NULL) != 0) {
+        ev("ERR threads");
+        rf_off();
+        return 1;
+    }
+    radio_rx_start();
+
+    while (go && !quit) {
+        struct pollfd pf = { .fd = STDIN_FILENO, .events = POLLIN };
+
+        atomic_store(&beat_main, now_s());
+        if (poll(&pf, 1, 100) > 0) {
+            ssize_t n = read(STDIN_FILENO, buf + len, sizeof(buf) - 1 - len);
+            char *nl;
+
+            if (n == 0 || (n < 0 && errno != EINTR))
+                break; /* whoever controls us is gone */
+            if (n > 0)
+                len += (size_t)n;
+            buf[len] = 0;
+            while (go && (nl = strchr(buf, '\n'))) {
+                *nl = 0;
+                go = radio_command(buf);
+                len -= (size_t)(nl + 1 - buf);
+                memmove(buf, nl + 1, len + 1);
+            }
+            if (len == sizeof(buf) - 1)
+                len = 0;
+        }
+        /* a GNSS META during the transmission: a new position once a second */
+        if (tx_active && job.stream && mono_ns() >= next_gnss) {
+            char v[16];
+            next_gnss = mono_ns() + 1000000000LL;
+            if (yaml_get("channels.vfo_0.extra.meta", v, sizeof(v)) && !strcasecmp(v, "GNSS")) {
+                gnss_read();
+                if (pos.have) {
+                    pthread_mutex_lock(&txl);
+                    meta_position(gnss_meta);
+                    gnss_new = true;
+                    pthread_mutex_unlock(&txl);
+                }
+            }
+        }
+        if (tx_active && atomic_load(&tx_on) && now_s() - atomic_load(&tx_since) >= TX_MAX_S &&
+            !atomic_load(&tx_stop)) {
+            ev("ERR TX limit %d s", TX_MAX_S);
+            atomic_store(&tx_stop, true);
+        }
+        if (tx_active && !atomic_load(&tx_run)) {
+            pthread_join(tx_t, NULL);
+            tx_active = false;
+            if (!quit)
+                radio_rx_start();
+        }
+    }
+
+    radio_rx_stop();
+    if (tx_active) {
+        atomic_store(&tx_stop, true);
+        pthread_join(tx_t, NULL);
+    }
+    rf_off();
+    sx1255_enable_rx(false);
+    sx1255_cleanup();
+    linht_ctrl_atten_cleanup();
+    quit = 1; /* the speaker thread */
+    pthread_join(st, NULL);
+    return 0;
+}
+
 /* ---- main ---------------------------------------------------------------- */
 
 static void on_signal(int s)
@@ -780,6 +1305,8 @@ static void usage(const char *p)
 {
     fprintf(stderr,
             "usage: %s [-o DC] [-S SRC] [-D DST] [-C CAN] [-a AUDIO] [-v]\n"
+            "       %s -R [-f HZ] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC] [-G]\n"
+            "             [-o DC] [-S SRC] [-a AUDIO] [-v]\n"
             "       %s -r IQ.raw [-w AUDIO.s16] [-v]\n"
             "  -o  DC correction of the transmitter, as 0.0430+0.0310j\n"
             "  -S  source callsign, -D destination, -C CAN, used when settings.yaml\n"
@@ -787,18 +1314,22 @@ static void usage(const char *p)
             "  -a  ALSA device for the microphone and the speaker (plughw:AUDIO)\n"
             "  -r  decode a recording (int32 I/Q at 125 kS/s), -w its audio\n"
             "      (16-bit 8 kHz mono)\n"
+            "  -R  radio: the SX1255 and hw:SX1255 here, commands on stdin and\n"
+            "      events on stdout (linht-menu), -f frequency, -x correction (ppm),\n"
+            "      -l -p -A receive gains and attenuators, -M -d mixer and DAC gain\n"
+            "      (dB), -G no receive AGC\n"
             "  -v  more in the log\n",
-            p, p);
+            p, p, p);
 }
 
 int main(int argc, char **argv)
 {
-    struct m17_rx_cb cb = { on_fields, on_voice };
+    struct m17_rx_cb cb = { on_fields, on_voice, on_call };
     const char *rec = NULL, *wav = NULL;
     pthread_t rt, st, tt;
     int c;
 
-    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vh")) != -1) {
+    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRf:x:l:p:A:M:d:G")) != -1) {
         switch (c) {
         case 'o': {
             float re = 0, im = 0;
@@ -813,6 +1344,15 @@ int main(int argc, char **argv)
         case 'r': rec = optarg; break;
         case 'w': wav = optarg; break;
         case 'v': verbose = 1; break;
+        case 'R': rad.on = true; break;
+        case 'f': rad.freq = (uint32_t)strtoul(optarg, NULL, 10); break;
+        case 'x': rad.ppm = (float)atof(optarg); break;
+        case 'l': rad.lna = atoi(optarg); break;
+        case 'p': rad.pga = atoi(optarg); break;
+        case 'A': sscanf(optarg, "%f:%f", &rad.att0, &rad.att1); break;
+        case 'M': rad.mix = (float)atof(optarg); break;
+        case 'd': rad.dac = atoi(optarg); break;
+        case 'G': rad.noagc = true; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }
     }
@@ -822,6 +1362,18 @@ int main(int argc, char **argv)
     }
     if (rec)
         return offline(rec, wav);
+    if (rad.on) {
+        if (rad.freq < F_MIN || rad.freq > F_MAX) {
+            usage(argv[0]);
+            return 1;
+        }
+        signal(SIGINT, on_signal);
+        signal(SIGTERM, on_signal);
+        signal(SIGHUP, on_signal);
+        signal(SIGPIPE, SIG_IGN);
+        say("M17", "radio: %u Hz, %s", rad.freq, rad.noagc ? "no AGC" : "AGC");
+        return radio();
+    }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);

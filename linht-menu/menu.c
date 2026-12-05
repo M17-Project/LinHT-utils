@@ -8,13 +8,12 @@
  * directly, ENT opens, ESC goes back.
  *
  * RADIO picks the operating mode:
- *   M17         hands over to gui_test (linht-gui-test.service), as before.
- *               Holding ESC for 5 s in gui_test comes back here.
+ *   M17         linht-m17 -R, PTT transmits, # writes an SMS, * settings.
  *   FM, SSB     run here, receive only: the TX path of the SX1255 and the
  *               PA stay off.
  *   TETRA       TMO and DMO: linht-tetra, PTT transmits.
- *   FM, SSB and TETRA open hw:SX1255 themselves, so linht-zmq-proxy is
- *   stopped while they run.
+ *   All of them open hw:SX1255 themselves, so linht-zmq-proxy is stopped
+ *   while they run. MSG still opens the message list of gui_test.
  *
  * POWER and SYSTEM are pages of the menu, refreshed once a second.
  */
@@ -64,6 +63,8 @@
 #define GRC_DIR "/usr/share/linht/grc/"
 #define RUN_DIR "/run/linht-menu"
 #define TETRA_BIN "/usr/bin/linht-tetra"
+#define M17_BIN "/usr/bin/linht-m17"
+#define M17_META_FILE "/var/lib/linht/m17-meta-text"
 #define TX_OFF "/usr/bin/linht-tx-off"
 #define LPM_MODE "/sys/devices/platform/imx93-lpm/mode"
 #define CPU_TEMP "/sys/class/thermal/thermal_zone0/temp"
@@ -75,7 +76,7 @@
 #define F_MIN 356000000L /* receive: the SX1255 PLL locks down to 356 MHz */
 #define SETTINGS_TMP "/usr/share/linht/settings.yaml.tmp"
 #define SDS_TEXT_MAX 140 /* as linht-tetra sends */
-#define F_MAX 510000000L
+#define F_MAX 511999969L /* the top of the SX1255 frequency register */
 
 /* FART field UI palette (UX.md) */
 static const Color C_BG = { 0, 0, 0, 255 };
@@ -274,7 +275,7 @@ static double yaml_num(const char *txt, const char *key, double def)
 static struct {
     char call[32];
     double freq_corr, i_dc, q_dc, iq_bal, iq_theta;
-    double atten0, atten1, lna, pga;
+    double atten0, atten1, lna, pga, mix, dac;
     long m17_freq;
     int disp_timeout;
 } cfg;
@@ -335,6 +336,8 @@ static void load_settings(void)
     cfg.atten1 = yaml_num(t, "atten_1", 0);
     cfg.lna = yaml_num(t, "lna_gain", 20);
     cfg.pga = yaml_num(t, "pga_gain", 24);
+    cfg.mix = yaml_num(t, "mix_gain", -13.5);
+    cfg.dac = yaml_num(t, "dac_gain", 0);
     {
         /* the gains above are the most sensitive step, AGC on by default */
         char *ag = t ? yaml_block(t, "rx_agc") : NULL, av[8];
@@ -359,7 +362,7 @@ static const struct {
     const char *name, *hint;
     long step;
 } modes[M_COUNT] = {
-    [M_M17] = { "M17", "voice, gui_test", 12500 },
+    [M_M17] = { "M17", "voice and SMS", 12500 },
     [M_FM] = { "FM", "receive", 12500 },
     [M_USB] = { "USB", "SSB receive", 500 },
     [M_LSB] = { "LSB", "SSB receive", 500 },
@@ -388,6 +391,9 @@ static void load_state(void)
         if (f >= F_MIN && f <= F_MAX)
             st.freq[i] = f;
     }
+    /* M17: vfo_0 of settings.yaml, which gui_test uses as well */
+    if (cfg.m17_freq >= F_MIN && cfg.m17_freq <= F_MAX)
+        st.freq[M_M17] = cfg.m17_freq;
     long fs = (long)yaml_num(t, "f_spec", st.f_spec);
     if (fs >= F_MIN && fs <= F_MAX)
         st.f_spec = fs;
@@ -750,37 +756,57 @@ static struct {
     long issi, gssi;   /* own identity and the default group */
     char sending[SMS_MAX + 1]; /* text message on its way */
     long sending_dst;
+    /* M17 */
+    bool call;               /* a call is being received */
+    double call_t;           /* its start, or the end of the last one */
+    char heard[10], to[10];  /* the last call */
+    int heard_can;
+    char sending_to[10];     /* M17 SMS on its way, its destination */
 } tt = { .in = -1, .out = -1 };
 
 static void say(const char *s);
 
-/* text messages go to the database of gui_test, protocol TETRA */
-static void tetra_store(long src, long dst, const char *text, bool read)
+/* text messages go to the database of gui_test, protocol TETRA or M17 */
+static void msg_store(const char *proto, const char *src, const char *dst, const char *text,
+                      bool read)
 {
     sqlite3 *db = NULL;
     sqlite3_stmt *q = NULL;
-    char a[16], b[16];
 
-    snprintf(a, sizeof(a), "%ld", src);
-    snprintf(b, sizeof(b), "%ld", dst);
     if (sqlite3_open(MSG_DB, &db) == SQLITE_OK &&
         sqlite3_prepare_v2(db, "INSERT INTO messages (timestamp, protocol, source, destination, "
-                           "meta, message, read) VALUES (?, 'TETRA', ?, ?, NULL, ?, ?)",
+                           "meta, message, read) VALUES (?, ?, ?, ?, NULL, ?, ?)",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, (sqlite3_int64)time(NULL));
-        sqlite3_bind_text(q, 2, a, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 3, b, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 4, text, -1, SQLITE_STATIC);
-        sqlite3_bind_int(q, 5, read);
+        sqlite3_bind_text(q, 2, proto, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, src, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 4, dst, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 5, text, -1, SQLITE_STATIC);
+        sqlite3_bind_int(q, 6, read);
         sqlite3_step(q);
     }
     sqlite3_finalize(q);
     sqlite3_close(db);
 }
 
+static void tetra_store(long src, long dst, const char *text, bool read)
+{
+    char a[16], b[16];
+
+    snprintf(a, sizeof(a), "%ld", src);
+    snprintf(b, sizeof(b), "%ld", dst);
+    msg_store("TETRA", a, b, text, read);
+}
+
 static bool is_tetra(int m)
 {
     return m == M_TETRA || m == M_DMO;
+}
+
+/* a mode run by its own program over pipes: TETRA and M17 */
+static bool is_child(int m)
+{
+    return is_tetra(m) || m == M_M17;
 }
 
 static void tetra_cmd(const char *fmt, ...)
@@ -1053,7 +1079,22 @@ static void tetra_start(int mode)
     snprintf(issi, sizeof(issi), "%ld", tt.issi);
     snprintf(gssi, sizeof(gssi), "%ld", tt.gssi);
     snprintf(tn, sizeof(tn), "%ld", tid.v[TI_TN]);
+    char mix[16], dac[8], dc[40];
+    snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
+    snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
+    snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
+    tt.call = false;
+    tt.heard[0] = '\0';
     tt.pid = fork();
+    if (tt.pid == 0 && mode == M_M17) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        dup2(a[0], STDIN_FILENO);
+        dup2(b[1], STDOUT_FILENO);
+        execl(M17_BIN, "linht-m17", "-R", "-f", f, "-x", ppm, "-l", lna, "-p", pga,
+              "-A", att, "-M", mix, "-d", dac, "-o", dc, "-S", cfg.call,
+              agc.enabled ? (char *)NULL : "-G", (char *)NULL);
+        _exit(127);
+    }
     if (tt.pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
@@ -1076,9 +1117,52 @@ static void tetra_start(int mode)
     }
 }
 
+/* what linht-m17 says, see its radio mode */
+static void m17_line(char *l)
+{
+    char a[16], b[16];
+    int can = 0, n = 0;
+
+    if (sscanf(l, "STAT level %f", &tt.level) == 1 || !strncmp(l, "STAT", 4))
+        return;
+    if (!strncmp(l, "TX on", 5)) {
+        tt.tx = true;
+    } else if (!strncmp(l, "TX off", 6) || !strncmp(l, "RX ", 3)) {
+        tt.tx = false;
+    } else if (sscanf(l, "CALL %15s > %15s CAN %d", a, b, &can) == 3) {
+        snprintf(tt.heard, sizeof(tt.heard), "%.9s", a);
+        snprintf(tt.to, sizeof(tt.to), "%.9s", b);
+        tt.heard_can = can;
+        tt.call = true;
+        tt.call_t = now_s();
+        tt.info[3][0] = '\0';
+    } else if (!strncmp(l, "END", 3)) {
+        tt.call = false;
+        tt.call_t = now_s();
+    } else if (sscanf(l, "TEXT %15s > %15s %n", a, b, &n) == 2 && n > 0) {
+        msg_store("M17", a, b, l + n, false);
+        snprintf(tt.info[3], sizeof(tt.info[3]), "%.9s: %.15s", a, l + n);
+        say("message received");
+    } else if (!strncmp(l, "SENT ", 5)) {
+        bool ok = strstr(l, " ok") != NULL;
+
+        if (ok && tt.sending[0])
+            msg_store("M17", cfg.call, tt.sending_to, tt.sending, true);
+        tt.sending[0] = '\0';
+        say(ok ? "message sent" : "sending failed");
+    } else if (!strncmp(l, "ERR ", 4)) {
+        snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
+        tt.sending[0] = '\0';
+    }
+}
+
 static void tetra_line(char *l)
 {
     tt.seen = now_s();
+    if (st.mode == M_M17) {
+        m17_line(l);
+        return;
+    }
     if (sscanf(l, "STAT level %f", &tt.level) == 1 || !strncmp(l, "STAT", 4))
         return;
     if (!strncmp(l, "TX on", 5)) {
@@ -1173,7 +1257,8 @@ static void tetra_stop(void)
 
 /* ---- screens --------------------------------------------------------- */
 
-enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS };
+enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
+              S_MSET, S_MEDIT };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1466,7 +1551,7 @@ static void spec_close(void)
 static void spec_tune(long hz)
 {
     if (hz < F_MIN || hz > F_MAX) {
-        say("356-510 MHz only");
+        say("356-512 MHz only");
         return;
     }
     st.f_spec = hz;
@@ -1767,7 +1852,9 @@ static void open_cell(int i)
         FILE *f = fopen(OPEN_MSG_FILE, "w");
         if (f)
             fclose(f);
-        start_mode(M_M17);
+        /* gui_test conflicts with this unit, so systemd stops the menu */
+        system("systemctl --no-block start linht-zmq-proxy.service");
+        system("systemctl --no-block start linht-gui-test.service");
         break;
     }
     case 1:
@@ -1805,8 +1892,7 @@ static void draw_modes(void)
     header("RADIO");
     for (int i = 0; i < M_COUNT; i++) {
         char f[24];
-        /* gui_test tunes M17 from settings.yaml, not from the menu state */
-        long hz = i == M_M17 ? cfg.m17_freq : st.freq[i];
+        long hz = st.freq[i];
         snprintf(f, sizeof(f), "%ld.%06ld", hz / 1000000, hz % 1000000);
         kv(i, i == sel_mode, modes[i].name, i == st.mode ? C_OK : C_VAL, "%s", f);
     }
@@ -1820,16 +1906,13 @@ static void start_mode(int m)
 {
     st.mode = m;
     save_state();
-    if (m == M_M17) {
-        /* gui_test conflicts with this unit, so systemd stops the menu */
-        say("starting gui_test");
-        system("systemctl --no-block start linht-zmq-proxy.service");
-        system("systemctl --no-block start linht-gui-test.service");
-        return;
-    }
     entry[0] = '\0';
     step_idx = modes[m].step == 500 ? 1 : modes[m].step == 25000 ? 4 : 3;
-    if (is_tetra(m)) {
+    if (is_child(m)) {
+        if (m == M_M17)
+            sms_init_as(&tsms, SMS_MAX, false, tsms.text);
+        else if (strlen(tsms.text) > SDS_TEXT_MAX)
+            sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
         tetra_start(m);
         scr = S_RX;
         return;
@@ -1884,7 +1967,42 @@ static void draw_rx(void)
     else
         snprintf(s, sizeof(s), "%ld kHz", sp / 1000);
     kv(3, false, "Step", C_VAL, "%s", s);
-    if (is_tetra(st.mode)) {
+    if (st.mode == M_M17) {
+        if (tt.tx) {
+            rect(0, 14 + 12 * 4 - 1, W, 12, C_BAD);
+            text(2, 14 + 12 * 4, C_TXT, "TRANSMITTING");
+        } else if (tt.pid > 0) {
+            kv(4, false, "Level", tt.call ? C_OK : C_DIM, "%.0f dBFS", tt.level);
+        } else {
+            kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
+        }
+        if (tt.heard[0]) {
+            long age = (long)(now_s() - tt.call_t);
+            char a[32];
+
+            kv(5, false, "Heard", tt.call ? C_OK : C_VAL, "%s", tt.heard);
+            kv(6, false, "To", C_VAL, "%s  CAN %d", tt.to, tt.heard_can);
+            if (tt.call)
+                snprintf(a, sizeof(a), "now");
+            else if (age < 120)
+                snprintf(a, sizeof(a), "%ld s ago", age);
+            else if (age < 7200)
+                snprintf(a, sizeof(a), "%ld min ago", age / 60);
+            else
+                snprintf(a, sizeof(a), "%ld h ago", age / 3600);
+            if (!tt.info[3][0])
+                kv(7, false, "Last", tt.call ? C_OK : C_DIM, "%s", a);
+        } else {
+            kv(5, false, "Heard", C_DIM, "--");
+        }
+        if (tt.info[3][0])
+            text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
+        if (tt.tx) {
+            rect(0, 116, W, 12, C_BAD);
+            text(2, 116, C_TXT, "TX");
+            return;
+        }
+    } else if (is_tetra(st.mode)) {
         if (tt.tx) {
             rect(0, 14 + 12 * 4 - 1, W, 12, C_BAD);
             text(2, 14 + 12 * 4, C_TXT, "TRANSMITTING");
@@ -1914,13 +2032,96 @@ static void draw_rx(void)
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
         kv(5, false, "TX", C_DIM, "off");
     }
-    footer(entry[0] ? "* .  ENT save  ESC cancel" : is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" : "0-9 freq  </> step", NULL);
+    footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? "PTT  # sms  * set  0-9 freq" :
+           is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" : "0-9 freq  </> step", NULL);
+}
+
+/*
+ * Set "key: value" in the vfo_0 block of settings.yaml (channels), in
+ * place: the indentation and the comment stay, as gui_test does it.
+ */
+static int yaml_set_vfo0(const char *key, const char *value)
+{
+    char *t = read_file(SETTINGS_FILE), line[300];
+    size_t kl = strlen(key);
+    int r = -1;
+
+    if (!t)
+        return -1;
+    char *vfo = strstr(t, "\n  vfo_0:");
+    char *end = vfo ? strstr(vfo + 1, "\n  vfo_1:") : NULL;
+    for (char *l = vfo ? vfo + 1 : NULL; l && (!end || l < end); l = strchr(l, '\n'), l = l ? l + 1 : NULL) {
+        char *k = l, *eol = strchr(l, '\n');
+
+        while (*k == ' ')
+            k++;
+        if (strncmp(k, key, kl) || k[kl] != ':')
+            continue;
+        if (!eol)
+            eol = l + strlen(l);
+        char *hash = memchr(k, '#', (size_t)(eol - k));
+        int n = snprintf(line, sizeof(line), "%.*s%s: %s", (int)(k - l), l, key, value);
+        if (hash) {
+            int col = (int)(hash - l);
+            snprintf(line + n, sizeof(line) - (size_t)n, "%*s%.*s", n < col ? col - n : 1, "",
+                     (int)(eol - hash), hash);
+        }
+        FILE *o = fopen(SETTINGS_TMP, "w");
+        if (!o)
+            break;
+        fwrite(t, 1, (size_t)(l - t), o);
+        fputs(line, o);
+        fputs(eol, o);
+        r = fclose(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
+        break;
+    }
+    free(t);
+    return r;
+}
+
+/* M17 settings: CAN, destination, META, its text, saved on ESC */
+static const char *const meta_kind[3] = { "NONE", "TEXT", "GNSS" };
+#define M17_META_MAX 52
+static struct {
+    int can, meta, sel;
+    char dst[10], text[M17_META_MAX + 1];
+} mset;
+static sms_edit_t medit;
+static enum { ME_DST, ME_TEXT, ME_TO } medit_for;
+static char m17_to[10]; /* destination of the SMS being sent */
+
+static void mset_load(void)
+{
+    char *t = read_file(SETTINGS_FILE), v[64];
+    char *x = t ? yaml_block(t, "vfo_0") : NULL;
+    FILE *f;
+
+    mset.can = 0;
+    mset.meta = 0;
+    snprintf(mset.dst, sizeof(mset.dst), "@ALL");
+    if (x && yaml_first(x, "can", v, sizeof(v)))
+        mset.can = atoi(v) & 15;
+    if (x && yaml_first(x, "dst", v, sizeof(v)) && v[0])
+        snprintf(mset.dst, sizeof(mset.dst), "%.9s", v);
+    if (x && yaml_first(x, "meta", v, sizeof(v)))
+        for (int i = 0; i < 3; i++)
+            if (!strcasecmp(v, meta_kind[i]))
+                mset.meta = i;
+    mset.text[0] = '\0';
+    if ((f = fopen(M17_META_FILE, "r"))) {
+        size_t n = fread(mset.text, 1, M17_META_MAX, f);
+        mset.text[n] = '\0';
+        mset.text[strcspn(mset.text, "\r\n")] = '\0';
+        fclose(f);
+    }
+    free(x);
+    free(t);
 }
 
 static void set_freq(long hz)
 {
     if (hz < F_MIN || hz > F_MAX) {
-        say("356-510 MHz only");
+        say("356-512 MHz only");
         return;
     }
     if (tt.tx) {
@@ -1928,10 +2129,17 @@ static void set_freq(long hz)
         return;
     }
     st.freq[st.mode] = hz;
-    if (is_tetra(st.mode))
+    if (is_child(st.mode))
         tetra_cmd("freq %ld\n", hz);
     else
         sx_tune(hz);
+    if (st.mode == M_M17) { /* vfo_0, which gui_test uses as well */
+        char v[16];
+        snprintf(v, sizeof(v), "%ld", hz);
+        yaml_set_vfo0("rx_freq", v);
+        yaml_set_vfo0("tx_freq", v);
+        cfg.m17_freq = hz;
+    }
     save_state();
 }
 
@@ -1958,6 +2166,10 @@ static void keys_twrite(enum key k)
         sms_commit(&tsms);
         if (tsms.text[0]) {
             snprintf(tsend_to, sizeof(tsend_to), "%ld", tt.gssi);
+            if (st.mode == M_M17) {
+                mset_load();
+                snprintf(m17_to, sizeof(m17_to), "%s", mset.dst);
+            }
             scr = S_TSEND;
         }
     } else if (k == K_ESC) {
@@ -1969,6 +2181,23 @@ static void keys_twrite(enum key k)
 static void keys_tsend(enum key k)
 {
     size_t n = strlen(tsend_to);
+
+    if (st.mode == M_M17) {
+        if (k == K_ESC) {
+            scr = S_TWRITE;
+        } else if (k == K_STAR) {
+            sms_init_as(&medit, 9, true, m17_to);
+            medit_for = ME_TO;
+            scr = S_MEDIT;
+        } else if (k == K_ENT && tt.pid > 0 && !tt.tx && !tt.sending[0]) {
+            snprintf(tt.sending, sizeof(tt.sending), "%s", tsms.text);
+            snprintf(tt.sending_to, sizeof(tt.sending_to), "%s", m17_to);
+            tetra_cmd("sms %s %s\n", m17_to, tsms.text);
+            sms_init_as(&tsms, SMS_MAX, false, "");
+            scr = S_RX;
+        }
+        return;
+    }
 
     if (k >= K_0 && k <= K_9 && n < 8) {
         tsend_to[n] = (char)('0' + (k - K_0));
@@ -2004,8 +2233,8 @@ static void draw_twrite(void)
 {
     char v[SMS_MAX + SMS_WORD_MAX + 1], n[16];
 
-    header("TETRA SDS");
-    snprintf(n, sizeof(n), "%d/%d", (int)strlen(tsms.text), SDS_TEXT_MAX);
+    header(st.mode == M_M17 ? "M17 SMS" : "TETRA SDS");
+    snprintf(n, sizeof(n), "%d/%d", (int)strlen(tsms.text), st.mode == M_M17 ? SMS_MAX : SDS_TEXT_MAX);
     text(2, 14, C_OK, sms_mode_name(&tsms));
     rtext(158, 14, C_DIM, n);
     sms_view(&tsms, v, sizeof(v));
@@ -2016,6 +2245,12 @@ static void draw_twrite(void)
 static void draw_tsend(void)
 {
     header("SEND?");
+    if (st.mode == M_M17) {
+        kv(0, false, "To", C_VAL, "%s", m17_to);
+        draw_lines(tsms.text, 1, 7, C_TXT, false);
+        footer("ENT send  * to  ESC back", NULL);
+        return;
+    }
     kv(0, false, "To", C_VAL, "%s%s", tsend_to, atol(tsend_to) == tt.gssi ? " (group)" : "");
     draw_lines(tsms.text, 1, 7, C_TXT, false);
     footer("0-9 to  ENT send  ESC back", NULL);
@@ -2107,11 +2342,122 @@ static void draw_tset(void)
     footer("0-9 set  P1 del  ESC save", NULL);
 }
 
+static void mset_open(void)
+{
+    mset_load();
+    mset.sel = 0;
+    scr = S_MSET;
+}
+
+static void mset_save(void)
+{
+    char v[32];
+    bool ok;
+    FILE *f;
+
+    snprintf(v, sizeof(v), "%d", mset.can);
+    ok = yaml_set_vfo0("can", v) == 0;
+    snprintf(v, sizeof(v), "\"%s\"", mset.dst);
+    ok &= yaml_set_vfo0("dst", v) == 0;
+    snprintf(v, sizeof(v), "\"%s\"", meta_kind[mset.meta]);
+    ok &= yaml_set_vfo0("meta", v) == 0;
+    if ((f = fopen(M17_META_FILE ".tmp", "w"))) {
+        fprintf(f, "%s\n", mset.text);
+        ok &= fclose(f) == 0 && rename(M17_META_FILE ".tmp", M17_META_FILE) == 0;
+    } else
+        ok = false;
+    /* linht-m17 reads them at each transmission */
+    say(ok ? "saved" : "saving failed");
+}
+
+static void keys_mset(enum key k)
+{
+    if (k == K_UP || k == K_DOWN) {
+        mset.sel = (mset.sel + (k == K_UP ? 3 : 1)) % 4;
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 0) {
+        mset.can = (mset.can + (k == K_RIGHT ? 1 : 15)) % 16;
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 2) {
+        mset.meta = (mset.meta + (k == K_RIGHT ? 1 : 2)) % 3;
+    } else if (k == K_ENT && mset.sel == 1) {
+        sms_init_as(&medit, 9, true, mset.dst);
+        medit_for = ME_DST;
+        scr = S_MEDIT;
+    } else if (k == K_ENT && mset.sel == 3) {
+        sms_init_as(&medit, M17_META_MAX, false, mset.text);
+        medit_for = ME_TEXT;
+        scr = S_MEDIT;
+    } else if (k == K_ESC) {
+        mset_save();
+        scr = S_RX;
+    }
+}
+
+static void draw_mset(void)
+{
+    header("M17 SETTINGS");
+    kv(0, mset.sel == 0, "CAN", C_VAL, "< %d >", mset.can);
+    kv(1, mset.sel == 1, "Destination", C_VAL, "%s", mset.dst);
+    kv(2, mset.sel == 2, "META", C_VAL, "< %s >", meta_kind[mset.meta]);
+    kv(3, mset.sel == 3, "META text", C_VAL, "%.13s%s", mset.text[0] ? mset.text : "--",
+       strlen(mset.text) > 13 ? ".." : "");
+    text(2, 14 + 12 * 5, C_DIM, mset.meta == 2 ? "GNSS: position, live" : "TEXT: up to 52 characters");
+    footer(mset.sel == 1 || mset.sel == 3 ? "ENT edit  ESC save" : "</> change  ESC save", NULL);
+}
+
+static void keys_medit(enum key k)
+{
+    char c = 0;
+
+    if (k >= K_0 && k <= K_9)
+        c = (char)('0' + (k - K_0));
+    else if (k == K_STAR)
+        c = '*';
+    else if (k == K_HASH)
+        c = '#';
+    else if (k == K_LEFT)
+        c = '<';
+    if (c) {
+        sms_key(&medit, c, (uint32_t)(now_s() * 1000));
+        return;
+    }
+    if (k == K_ESC) { /* not taken */
+        scr = medit_for == ME_TO ? S_TSEND : S_MSET;
+        return;
+    }
+    if (k != K_ENT)
+        return;
+    sms_commit(&medit);
+    if (medit_for != ME_TEXT && !sms_call_valid(medit.text)) {
+        say("not an M17 address");
+        return;
+    }
+    if (medit_for == ME_DST)
+        snprintf(mset.dst, sizeof(mset.dst), "%.9s", medit.text);
+    else if (medit_for == ME_TO)
+        snprintf(m17_to, sizeof(m17_to), "%.9s", medit.text);
+    else
+        snprintf(mset.text, sizeof(mset.text), "%s", medit.text);
+    scr = medit_for == ME_TO ? S_TSEND : S_MSET;
+}
+
+static void draw_medit(void)
+{
+    char v[SMS_MAX + SMS_WORD_MAX + 1], n[16];
+
+    header(medit_for == ME_TEXT ? "META TEXT" : "M17 ADDRESS");
+    snprintf(n, sizeof(n), "%d/%d", (int)strlen(medit.text), medit_for == ME_TEXT ? M17_META_MAX : 9);
+    text(2, 14, C_OK, sms_mode_name(&medit));
+    rtext(158, 14, C_DIM, n);
+    sms_view(&medit, v, sizeof(v));
+    draw_lines(v, 1, 7, C_TXT, true);
+    footer("ENT ok P1 del # mode ESC", NULL);
+}
+
 static void keys_rx(enum key k)
 {
     size_t n = strlen(entry);
 
-    if (is_tetra(st.mode)) {
+    if (is_child(st.mode)) {
         if (k == K_PTT || k == K_PTT_UP) {
             entry[0] = '\0';
             tetra_cmd("ptt %d\n", k == K_PTT);
@@ -2132,7 +2478,10 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_STAR && !n && !tt.tx) {
-            tset_open();
+            if (st.mode == M_M17)
+                mset_open();
+            else
+                tset_open();
             return;
         }
     }
@@ -2318,6 +2667,8 @@ int main(void)
             case S_TWRITE: keys_twrite(k); break;
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
+            case S_MSET: keys_mset(k); break;
+            case S_MEDIT: keys_medit(k); break;
             case S_SETUP: keys_setup(k); break;
             case S_SPEC: keys_spec(k); break;
             case S_GNSS:
@@ -2342,6 +2693,8 @@ int main(void)
             rx_agc_poll(&agc);
         if (scr == S_TWRITE)
             sms_tick(&tsms, mono_ms());
+        if (scr == S_MEDIT)
+            sms_tick(&medit, mono_ms());
         /* the TETRA program ended: back from its message screens */
         if ((scr == S_TWRITE || scr == S_TSEND) && tt.pid <= 0)
             scr = S_RX;
@@ -2362,6 +2715,8 @@ int main(void)
         case S_TWRITE: draw_twrite(); break;
         case S_TSEND: draw_tsend(); break;
         case S_TSET: draw_tset(); break;
+        case S_MSET: draw_mset(); break;
+        case S_MEDIT: draw_medit(); break;
         case S_SETUP: draw_setup(); break;
         case S_SPEC: draw_spec(); break;
         case S_GNSS: draw_gnss(); break;

@@ -18,6 +18,8 @@ struct m17_rx_cb {
     void (*fields)(void *user, const lsf_t *lsf, const char *sms);
     /* two Codec2 3200 frames, good false when they are to be muted */
     void (*voice)(void *user, const uint8_t c2[16], bool good);
+    /* a call starts (lsf) or ends (NULL, frames received), may be NULL */
+    void (*call)(void *user, const lsf_t *lsf, int frames);
 };
 
 struct m17_rx {

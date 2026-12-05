@@ -58,7 +58,7 @@
 #define F_MIN 356000000u    /* receive: the PLL of the SX1255 locks down to 356 MHz */
 #define F_MIN_TX 420000000u /* transmit: 420 to 450 MHz only */
 #define F_MAX_TX 450000000u
-#define F_MAX 510000000u
+#define F_MAX 511999969u /* the top of the SX1255 frequency register */
 
 static struct {
     struct slots_cfg s;
