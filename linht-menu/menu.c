@@ -755,7 +755,8 @@ static struct {
     size_t len;
     double seen;       /* last line from it */
     bool tx, locked;
-    float level;
+    float level, offset; /* TETRA: the received carrier against the LO, Hz */
+    int mode;            /* the mode it was started for */
     char info[4][27];  /* cell or channel, call, talker, text or error */
     long issi, gssi;   /* own identity and the default group */
     char sending[SMS_MAX + 1]; /* text message on its way */
@@ -1089,6 +1090,8 @@ static void tetra_start(int mode)
     snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
     tt.call = false;
     tt.heard[0] = '\0';
+    tt.mode = mode;
+    tt.locked = false;
     tt.pid = fork();
     if (tt.pid == 0 && mode == M_M17) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -1163,11 +1166,11 @@ static void m17_line(char *l)
 static void tetra_line(char *l)
 {
     tt.seen = now_s();
-    if (st.mode == M_M17) {
+    if (tt.mode == M_M17) {
         m17_line(l);
         return;
     }
-    if (sscanf(l, "STAT level %f", &tt.level) == 1 || !strncmp(l, "STAT", 4))
+    if (sscanf(l, "STAT level %f offset %f", &tt.level, &tt.offset) >= 1 || !strncmp(l, "STAT", 4))
         return;
     if (!strncmp(l, "TX on", 5)) {
         tt.tx = true;
@@ -2040,24 +2043,143 @@ static void draw_setup(void)
            su.sel == SU_CAL ? "ENT show  ESC save" : "</> change  ESC save", NULL);
 }
 
-/* Calibration: the factory values of settings: rf:, read only */
+/*
+ * Calibration: the values of settings: rf:, and a measurement, saved only
+ * on ENT:
+ *   1  TX LO leakage: linht-m17 -L, through the chip's loopback, nothing
+ *      goes out. The DC correction i_dc q_dc of M17 (and the SSB flowgraph).
+ * The frequency correction against a reference (GNSS, a TETRA base station
+ * or DVB-T) is to come, it is set by hand in Setup until then.
+ */
+static struct {
+    int what;           /* 0 nothing, 1 LO */
+    bool done, ok;
+    pid_t pid;          /* linht-m17 -L */
+    int out;
+    char buf[256];
+    size_t len;
+    double t0;
+    float i, q, db;     /* LO result */
+    char note[32];
+} cal;
+
+static void cal_lo_start(void)
+{
+    int p[2];
+    char f[16], ppm[16], mix[16], dac[8], dc[40];
+
+    if (pipe2(p, O_CLOEXEC) != 0)
+        return;
+    system("systemctl stop linht-zmq-proxy.service");
+    snprintf(f, sizeof(f), "%ld", st.freq[M_M17]);
+    snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
+    snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
+    snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
+    snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
+    memset(&cal, 0, sizeof(cal));
+    cal.what = 1;
+    cal.t0 = now_s();
+    cal.pid = fork();
+    if (cal.pid == 0) {
+        dup2(p[1], STDOUT_FILENO);
+        execl(M17_BIN, "linht-m17", "-L", "-f", f, "-x", ppm, "-M", mix, "-d", dac, "-o", dc, (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    cal.out = p[0];
+    fcntl(cal.out, F_SETFL, O_NONBLOCK);
+    if (cal.pid < 0) {
+        close(cal.out);
+        cal.done = true;
+        snprintf(cal.note, sizeof(cal.note), "cannot start");
+    }
+}
+
+static void cal_stop(void)
+{
+    if (cal.what == 1 && cal.pid > 0) {
+        kill(cal.pid, SIGTERM);
+        waitpid(cal.pid, NULL, 0);
+        close(cal.out);
+        system("systemctl start linht-zmq-proxy.service");
+    }
+    cal.pid = 0;
+}
+
+/* from the main loop while the page is open */
+static void cal_tick(void)
+{
+    if (cal.what == 1 && !cal.done && cal.pid > 0) {
+        ssize_t n = read(cal.out, cal.buf + cal.len, sizeof(cal.buf) - 1 - cal.len);
+        if (n > 0) {
+            cal.len += (size_t)n;
+            cal.buf[cal.len] = '\0';
+        }
+        int st_;
+        if (waitpid(cal.pid, &st_, WNOHANG) == cal.pid) {
+            char *c = strstr(cal.buf, "CAL lo ");
+            cal.ok = c && sscanf(c, "CAL lo %f %f %f", &cal.i, &cal.q, &cal.db) == 3;
+            if (!cal.ok)
+                snprintf(cal.note, sizeof(cal.note), "%.26s", strstr(cal.buf, "ERR") ? strstr(cal.buf, "ERR") : "failed");
+            close(cal.out);
+            cal.pid = 0;
+            cal.done = true;
+            system("systemctl start linht-zmq-proxy.service");
+        }
+    }
+}
+
+static void keys_cal(enum key k)
+{
+    bool idle = tt.pid <= 0 && !rf_open && rx_pid <= 0;
+
+    if (k == K_ESC) {
+        cal_stop();
+        cal.what = 0;
+        scr = S_SETUP;
+    } else if (k == K_1 && idle && (!cal.what || cal.done)) {
+        cal_lo_start();
+    } else if (k == K_ENT && cal.done && cal.ok) {
+        char v[16];
+        bool ok = true;
+        {
+            snprintf(v, sizeof(v), "%.4f", cal.i);
+            ok &= yaml_set_sub("rf", "i_dc", v, "#baseband DC compensation - real component (-1.0..+1.0)") == 0;
+            snprintf(v, sizeof(v), "%.4f", cal.q);
+            ok &= yaml_set_sub("rf", "q_dc", v, "#baseband DC compensation - imaginary component (-1.0..+1.0)") == 0;
+            ok &= yaml_set_sub("rf", "calibrated", "true", "#set to true if the baseband compensation parameters are valid") == 0;
+            cfg.i_dc = cal.i;
+            cfg.q_dc = cal.q;
+        }
+        say(ok ? "saved" : "saving failed");
+        cal.what = 0;
+    }
+}
+
 static void draw_cal(void)
 {
     char *t = read_file(SETTINGS_FILE), *r = t ? yaml_block(t, "rf") : NULL, v[24];
 
-    header("CALIBRATION");
+    header("CAL");
     kv(0, false, "Calibrated", C_VAL, "%s", r && yaml_first(r, "calibrated", v, sizeof(v)) ? v : "?");
-    kv(1, false, "I DC", C_VAL, "%+.4f", yaml_num(r, "i_dc", 0));
-    kv(2, false, "Q DC", C_VAL, "%+.4f", yaml_num(r, "q_dc", 0));
-    kv(3, false, "IQ balance", C_VAL, "%+.5f", yaml_num(r, "iq_bal", 0));
-    kv(4, false, "IQ angle", C_VAL, "%+.3f deg", yaml_num(r, "iq_theta", 0));
-    kv(5, false, "DPD", C_VAL, "%s", r && yaml_first(r, "dpd_type", v, sizeof(v)) ? v : "?");
-    kv(6, false, "DPD A B C", C_DIM, "%.2f %.2f %.2f", yaml_num(r, "dpd_0", 1), yaml_num(r, "dpd_1", 0),
-       yaml_num(r, "dpd_2", 0));
-    text(2, 14 + 12 * 7, C_DIM, "set by the calibration tools");
-    footer("ESC back", NULL);
+    kv(1, false, "TX DC I Q", C_VAL, "%+.4f %+.4f", yaml_num(r, "i_dc", 0), yaml_num(r, "q_dc", 0));
+    kv(2, false, "Freq. corr.", C_VAL, "%+.2f ppm", yaml_num(r, "freq_corr", 0));
+    kv(3, false, "IQ bal/angle", C_DIM, "%+.4f %+.2f", yaml_num(r, "iq_bal", 0), yaml_num(r, "iq_theta", 0));
+    kv(4, false, "DPD", C_DIM, "%s", r && yaml_first(r, "dpd_type", v, sizeof(v)) ? v : "?");
     free(r);
     free(t);
+
+    if (cal.what == 1 && !cal.done) {
+        text(2, 14 + 12 * 6, C_WARN, "TX LO: measuring ...");
+    } else if (cal.done && !cal.ok) {
+        text(2, 14 + 12 * 6, C_BAD, cal.note);
+    } else if (cal.done && cal.what == 1) {
+        char b[32];
+        snprintf(b, sizeof(b), "%+.4f %+.4f %.0fdB", cal.i, cal.q, cal.db);
+        text(2, 14 + 12 * 6, C_OK, b);
+    }
+    footer(cal.done && cal.ok && cal.what ? "ENT save  ESC back" :
+           cal.what && !cal.done ? "ESC cancel" : "1 TX LO  ESC back", NULL);
 }
 
 /* ---- SATS: passes, the live position and Doppler-tuned reception ----- */
@@ -2959,7 +3081,7 @@ static void keys_tset(enum key k)
 
 static void draw_tset(void)
 {
-    header("TETRA SETTINGS");
+    header("TETRA SET");
     for (int i = 0; i < TI_N; i++) {
         bool sel = i == tset.sel;
         bool unset = i == TI_ISSI && atol(tset.v[i]) == 0 && !(sel && tset.typed);
@@ -3022,7 +3144,7 @@ static void keys_mset(enum key k)
 
 static void draw_mset(void)
 {
-    header("M17 SETTINGS");
+    header("M17 SET");
     kv(0, mset.sel == 0, "CAN", C_VAL, "< %d >", mset.can);
     kv(1, mset.sel == 1, "Destination", C_VAL, "%s", mset.dst);
     kv(2, mset.sel == 2, "META", C_VAL, "< %s >", meta_kind[mset.meta]);
@@ -3085,7 +3207,7 @@ static void draw_medit(void)
 {
     char v[SMS_MAX + SMS_WORD_MAX + 1], n[16];
 
-    header(medit_for == ME_TEXT ? "META TEXT" : medit_for == ME_QTH ? "QTH LOCATOR" : "M17 ADDRESS");
+    header(medit_for == ME_TEXT ? "META TEXT" : medit_for == ME_QTH ? "QTH LOC" : "M17 ADDR");
     snprintf(n, sizeof(n), "%d/%d", (int)strlen(medit.text),
              medit_for == ME_TEXT ? M17_META_MAX : medit_for == ME_QTH ? 8 : 9);
     text(2, 14, C_OK, sms_mode_name(&medit));
@@ -3311,7 +3433,7 @@ int main(void)
             case S_TSET: keys_tset(k); break;
             case S_MSET: keys_mset(k); break;
             case S_SATS: keys_sats(k); break;
-            case S_CAL: if (k == K_ESC) scr = S_SETUP; break;
+            case S_CAL: keys_cal(k); break;
             case S_SAT: keys_sat(k); break;
             case S_MEDIT: keys_medit(k); break;
             case S_SETUP: keys_setup(k); break;
@@ -3335,6 +3457,8 @@ int main(void)
         rx_poll();
         tetra_poll();
         sats_tick();
+        if (scr == S_CAL)
+            cal_tick();
         if (rf_open)
             rx_agc_poll(&agc);
         if (scr == S_TWRITE)

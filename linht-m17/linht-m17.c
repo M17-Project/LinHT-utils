@@ -1257,6 +1257,189 @@ static int radio(void)
     return 0;
 }
 
+/* ---- the LO leakage of the transmitter, through the chip's loopback ----- */
+/*
+ * As linht-tetra does before each transmission: the SX1255 loops its TX
+ * back into its RX inside the chip, the board PA is off and the TX/RX
+ * switch at RX, so nothing goes out. The receiver is tuned 20 kHz away,
+ * the leakage (the carrier the DC makes) is measured there, and a fit of
+ * a bowl through six points finds the DC correction with the least of it.
+ * Rounds of 0.04, 0.01 and 0.0025 from -o on. The result goes to stdout:
+ * "CAL lo I Q DB", DB the leakage after against before, or "ERR ...".
+ */
+
+#define CAL_OFS 20000.0
+#define CAL_N 512
+static snd_pcm_t *cal_pl, *cal_cp;
+
+static double cal_level(float complex v)
+{
+    static int32_t ob[2 * CAL_N], ib[2 * CAL_N];
+    double complex acc = 0;
+    int k = 0;
+
+    for (int i = 0; i < CAL_N; i++) {
+        ob[2 * i] = (int32_t)(fminf(0.99f, fmaxf(-0.99f, crealf(v))) * 2147483647.f);
+        ob[2 * i + 1] = (int32_t)(fminf(0.99f, fmaxf(-0.99f, cimagf(v))) * 2147483647.f);
+    }
+    /* 8 blocks (33 ms) settle through the buffers, 4 are measured */
+    for (int b = 0; b < 12; b++) {
+        for (int done = 0, tries = 0; done < CAL_N; tries++) {
+            snd_pcm_sframes_t w = snd_pcm_writei(cal_pl, ob + 2 * done, CAL_N - done);
+
+            if (tries > 4)
+                return -1;
+            if (w < 0 && snd_pcm_recover(cal_pl, (int)w, 1) < 0)
+                return -1;
+            done += w > 0 ? (int)w : 0;
+        }
+        for (int done = 0, tries = 0; done < CAL_N; tries++) {
+            snd_pcm_sframes_t r = snd_pcm_readi(cal_cp, ib + 2 * done, CAL_N - done);
+
+            if (tries > 4)
+                return -1;
+            if (r < 0) {
+                if (snd_pcm_recover(cal_cp, (int)r, 1) < 0)
+                    return -1;
+                snd_pcm_start(cal_cp);
+                continue;
+            }
+            done += (int)r;
+        }
+        if (b < 8)
+            continue;
+        for (int i = 0; i < CAL_N; i++, k++) {
+            double complex x = (ib[2 * i] + I * (double)ib[2 * i + 1]) / 2147483648.0;
+
+            acc += x * cexp(I * 2 * M_PI * CAL_OFS * k / TX_RATE);
+        }
+    }
+    return pow(cabs(acc) / k, 2);
+}
+
+/* vertex of p = A x^2 + B y^2 + C xy + D x + E y + F through six points */
+static bool cal_vertex(const double p[6], double *x, double *y)
+{
+    static const int px[6] = { 0, 1, -1, 0, 0, 1 }, py[6] = { 0, 0, 0, 1, -1, 1 };
+    double m[6][7], c[6];
+
+    for (int k = 0; k < 6; k++) {
+        double a = px[k], b = py[k];
+        double row[7] = { a * a, b * b, a * b, a, b, 1, p[k] };
+
+        memcpy(m[k], row, sizeof(row));
+    }
+    for (int col = 0; col < 6; col++) {
+        int piv = col;
+
+        for (int r = col + 1; r < 6; r++)
+            if (fabs(m[r][col]) > fabs(m[piv][col]))
+                piv = r;
+        for (int k = 0; k < 7; k++) {
+            double t = m[col][k];
+
+            m[col][k] = m[piv][k];
+            m[piv][k] = t;
+        }
+        if (fabs(m[col][col]) < 1e-30)
+            return false;
+        for (int r = 0; r < 6; r++) {
+            double f = m[r][col] / m[col][col];
+
+            if (r == col)
+                continue;
+            for (int k = 0; k < 7; k++)
+                m[r][k] -= f * m[col][k];
+        }
+    }
+    for (int k = 0; k < 6; k++)
+        c[k] = m[k][6] / m[k][k];
+    double det = 4 * c[0] * c[1] - c[2] * c[2];
+    if (c[0] <= 0 || det <= 0)
+        return false; /* no bowl */
+    *x = (-2 * c[1] * c[3] + c[2] * c[4]) / det;
+    *y = (-2 * c[0] * c[4] + c[2] * c[3]) / det;
+    return fabs(*x) <= 4 && fabs(*y) <= 4; /* not far outside the points */
+}
+
+/* one round around *dc: the leakage there (p0), and after if it improved */
+static bool cal_round(float complex *dc, float step, double *p0, double *after)
+{
+    static const int px[6] = { 0, 1, -1, 0, 0, 1 }, py[6] = { 0, 0, 0, 1, -1, 1 };
+    double p[6], x, y;
+
+    *after = -1;
+    for (int k = 0; k < 6; k++) {
+        p[k] = cal_level(*dc + step * (px[k] + I * py[k]));
+        if (p[k] < 0)
+            return false;
+    }
+    *p0 = p[0];
+    if (cal_vertex(p, &x, &y)) {
+        float complex c = *dc + step * (float)x + I * step * (float)y;
+
+        *after = cal_level(c);
+        if (*after >= 0 && *after < p[0])
+            *dc = c;
+    }
+    return true;
+}
+
+static int lo_cal(void)
+{
+    static const float steps[3] = { 0.04f, 0.01f, 0.0025f };
+    float complex dc = cfg.dc;
+    double first = -1, last = -1, p0, after;
+    int ret = 1;
+
+    if (sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0) {
+        ev("ERR SX1255");
+        return 1;
+    }
+    linht_ctrl_pa_enable_set(false); /* nothing to the antenna */
+    linht_ctrl_tx_rx_switch_set(false);
+    sx_setup();
+    sx1255_set_rx_freq(rf_hz(rad.freq) + (uint32_t)CAL_OFS);
+    sx1255_enable_rx(true);
+    sx1255_enable_tx(true);
+    if (sx1255_wait_pll_lock(true, true, 200000) != 0) {
+        ev("ERR no PLL lock");
+        goto out;
+    }
+    sx1255_enable_tx_pa(true); /* the chip's driver only */
+    sx1255_enable_rf_loopback(true);
+    cal_pl = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, CAL_N, 4 * CAL_N, CAL_N);
+    cal_cp = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, CAL_N, 16 * CAL_N, 1);
+    if (!cal_pl || !cal_cp)
+        goto out;
+    snd_pcm_start(cal_cp);
+    for (int r = 0; r < 3; r++) {
+        if (!cal_round(&dc, steps[r], &p0, &after)) {
+            ev("ERR sound card");
+            goto out;
+        }
+        if (first < 0)
+            first = p0;
+        last = after >= 0 && after < p0 ? after : p0;
+        say("M17", "LO round %d: %.4f %+.4fj, %.1f dB", r + 1, crealf(dc), cimagf(dc),
+            10 * log10(last / first));
+    }
+    ev("CAL lo %.4f %.4f %.1f", crealf(dc), cimagf(dc), 10 * log10(last / first));
+    ret = 0;
+out:
+    if (cal_pl)
+        snd_pcm_close(cal_pl);
+    if (cal_cp)
+        snd_pcm_close(cal_cp);
+    sx1255_enable_rf_loopback(false);
+    sx1255_enable_tx_pa(false);
+    sx1255_enable_tx(false);
+    sx1255_enable_rx(false);
+    rf_off();
+    sx1255_cleanup();
+    return ret;
+}
+
 /* ---- main ---------------------------------------------------------------- */
 
 static void on_signal(int s)
@@ -1307,6 +1490,7 @@ static void usage(const char *p)
             "usage: %s [-o DC] [-S SRC] [-D DST] [-C CAN] [-a AUDIO] [-v]\n"
             "       %s -R [-f HZ] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC] [-G]\n"
             "             [-o DC] [-S SRC] [-a AUDIO] [-v]\n"
+            "       %s -L [-f HZ] [-x PPM] [-M MIX] [-d DAC] [-o DC]\n"
             "       %s -r IQ.raw [-w AUDIO.s16] [-v]\n"
             "  -o  DC correction of the transmitter, as 0.0430+0.0310j\n"
             "  -S  source callsign, -D destination, -C CAN, used when settings.yaml\n"
@@ -1314,12 +1498,15 @@ static void usage(const char *p)
             "  -a  ALSA device for the microphone and the speaker (plughw:AUDIO)\n"
             "  -r  decode a recording (int32 I/Q at 125 kS/s), -w its audio\n"
             "      (16-bit 8 kHz mono)\n"
+            "  -L  measure the LO leakage of the transmitter through the chip's\n"
+            "      loopback (nothing goes out) from -o on, with -f -x -M -d: prints\n"
+            "      CAL lo I Q DB, the DC correction for -o and settings rf i_dc q_dc\n"
             "  -R  radio: the SX1255 and hw:SX1255 here, commands on stdin and\n"
             "      events on stdout (linht-menu), -f frequency, -x correction (ppm),\n"
             "      -l -p -A receive gains and attenuators, -M -d mixer and DAC gain\n"
             "      (dB), -G no receive AGC\n"
             "  -v  more in the log\n",
-            p, p, p);
+            p, p, p, p);
 }
 
 int main(int argc, char **argv)
@@ -1329,7 +1516,9 @@ int main(int argc, char **argv)
     pthread_t rt, st, tt;
     int c;
 
-    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRf:x:l:p:A:M:d:G")) != -1) {
+    bool cal = false;
+
+    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRLf:x:l:p:A:M:d:G")) != -1) {
         switch (c) {
         case 'o': {
             float re = 0, im = 0;
@@ -1345,6 +1534,7 @@ int main(int argc, char **argv)
         case 'w': wav = optarg; break;
         case 'v': verbose = 1; break;
         case 'R': rad.on = true; break;
+        case 'L': cal = true; break;
         case 'f': rad.freq = (uint32_t)strtoul(optarg, NULL, 10); break;
         case 'x': rad.ppm = (float)atof(optarg); break;
         case 'l': rad.lna = atoi(optarg); break;
@@ -1362,6 +1552,13 @@ int main(int argc, char **argv)
     }
     if (rec)
         return offline(rec, wav);
+    if (cal) {
+        if (rad.freq < F_MIN || rad.freq > F_MAX) {
+            usage(argv[0]);
+            return 1;
+        }
+        return lo_cal();
+    }
     if (rad.on) {
         if (rad.freq < F_MIN || rad.freq > F_MAX) {
             usage(argv[0]);
