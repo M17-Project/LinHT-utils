@@ -856,6 +856,8 @@ static struct {
 } tt = { .in = -1, .out = -1 };
 
 static void say(const char *s);
+/* something changed: the next frame is drawn at once (else once a second) */
+static bool need_draw = true;
 
 /* text messages go to the database of gui_test, protocol TETRA or M17 */
 static void msg_store(const char *proto, const char *src, const char *dst, const char *text,
@@ -1301,6 +1303,7 @@ static void analog_line(char *l)
 static void tetra_line(char *l)
 {
     tt.seen = now_s();
+    need_draw = true; /* a call, a level, a message: show it */
     if (tt.mode == M_M17) {
         m17_line(l);
         return;
@@ -1425,6 +1428,7 @@ static void say(const char *s)
 {
     snprintf(toast, sizeof(toast), "%s", s);
     toast_until = now_s() + 2.0;
+    need_draw = true;
 }
 
 static void header(const char *title)
@@ -4116,6 +4120,7 @@ int main(void)
         enum key k;
         while ((k = key_read()) != K_NONE) {
             last_key = now_s();
+            need_draw = true;
             if (!lit && k != K_PTT_UP && k != K_PTT && k != K_SIDE && k != K_SIDE_UP) {
                 /* the first key only wakes the display */
                 backlight(true);
@@ -4185,9 +4190,19 @@ int main(void)
         /* backlight off: nothing drawn, nothing sent to the panel (its SPI
          * traffic is heard by the receiver), the keys are still read */
         if (!lit && !first_frame) {
-            WaitTime(0.1);
+            usleep(100000); /* not WaitTime: raylib may busy-wait the end of it */
             continue;
         }
+        /* lit: a frame only when something changed, else once a second (the
+         * clock, the battery, a toast running out). The spectrum moves all
+         * the time. Fewer frames: less CPU and less SPI to the panel. */
+        static double last_draw;
+        if (!first_frame && !need_draw && scr != S_SPEC && now_s() - last_draw < 1.0) {
+            usleep(100000); /* not WaitTime: raylib may busy-wait the end of it */
+            continue;
+        }
+        need_draw = false;
+        last_draw = now_s();
         BeginDrawing();
         ClearBackground(C_BG);
         switch (scr) {
