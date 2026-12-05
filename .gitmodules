@@ -1,0 +1,4 @@
+[submodule "linht-m17/codec2-mod"]
+	path = linht-m17/codec2-mod
+	url = https://github.com/M17-Project/Codec2-mod
+	branch = split-no-doubles

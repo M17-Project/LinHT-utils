@@ -1,0 +1,160 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * linht-m17: the M17 transmitter.
+ *
+ * Symbols at 4800 Hz go through one polyphase interpolator straight to
+ * 125 kS/s (625 up, 24 down) whose filter is the RRC pulse shape, with a
+ * DC gain of 1: a symbol of 3 is 2.4 kHz. Then FM at half scale and the
+ * DC correction of the SX1255, as the flowgraph did.
+ */
+#include "tx.h"
+
+#include <math.h>
+#include <string.h>
+
+#define DEV_HZ 800.0 /* per symbol unit */
+
+int m17_tx_init(struct m17_tx *tx, float complex dc)
+{
+    static float rrc[625 * 8 + 1];
+
+    memset(tx, 0, sizeof(*tx));
+    tx->dc = dc;
+    dsp_rrc(rrc, 625 * 8 + 1, 625, 0.5f, 625);
+    return dsp_rs_init(&tx->rs, 625, 24, rrc, 625 * 8 + 1);
+}
+
+static void latch_meta(struct m17_tx *tx)
+{
+    if (tx->meta_new) {
+        memcpy(tx->lsf.meta, tx->meta_next, 14);
+        tx->meta_new = false;
+    } else if (tx->meta_n > 1) {
+        tx->meta_idx = (tx->meta_idx + 1) % tx->meta_n;
+        memcpy(tx->lsf.meta, tx->meta[tx->meta_idx], 14);
+    } else
+        return;
+    update_LSF_CRC(&tx->lsf);
+}
+
+int m17_tx_stream(struct m17_tx *tx, const lsf_t *lsf, const uint8_t meta[][14], int n,
+                  float *sym)
+{
+    uint32_t cnt = 0;
+
+    tx->lsf = *lsf;
+    tx->meta_n = n < 0 ? 0 : n > META_BLOCKS ? META_BLOCKS : n;
+    for (int i = 0; i < tx->meta_n; i++)
+        memcpy(tx->meta[i], meta[i], 14);
+    tx->meta_idx = 0;
+    tx->meta_new = false;
+    if (tx->meta_n)
+        memcpy(tx->lsf.meta, tx->meta[0], 14);
+    update_LSF_CRC(&tx->lsf);
+    tx->fn = 0;
+    tx->lich_cnt = 0;
+
+    gen_preamble(sym, &cnt, PREAM_LSF);
+    gen_frame(sym + cnt, NULL, FRAME_LSF, &tx->lsf, 0, 0);
+    return (int)cnt + SYM_PER_FRA;
+}
+
+void m17_tx_meta(struct m17_tx *tx, const uint8_t meta[14])
+{
+    memcpy(tx->meta_next, meta, 14);
+    memcpy(tx->meta[0], meta, 14); /* it replaces the blocks */
+    tx->meta_n = 1;
+    tx->meta_idx = 0;
+    tx->meta_new = true;
+}
+
+int m17_tx_frame(struct m17_tx *tx, const uint8_t c2[16], bool last, float *sym)
+{
+    uint16_t fn = last ? (tx->fn | 0x8000) : tx->fn;
+    int n = SYM_PER_FRA;
+
+    gen_frame(sym, c2, FRAME_STR, &tx->lsf, tx->lich_cnt, fn);
+    tx->fn = (tx->fn + 1) & 0x7FFF;
+    tx->lich_cnt = (tx->lich_cnt + 1) % 6;
+    if (tx->lich_cnt == 0) /* a new superframe: the next META */
+        latch_meta(tx);
+    if (last) {
+        uint32_t cnt = 0;
+        gen_eot(sym + n, &cnt);
+        n += (int)cnt;
+    }
+    return n;
+}
+
+int m17_tx_sms(struct m17_tx *tx, const lsf_t *lsf, const char *text, float *sym)
+{
+    uint8_t data[33 * 25];
+    size_t len = strlen(text);
+    uint32_t cnt = 0;
+    int n, frames;
+
+    if (len > sizeof(data) - 4)
+        len = sizeof(data) - 4;
+    data[0] = 0x05; /* SMS, null-terminated UTF-8 */
+    memcpy(&data[1], text, len);
+    data[1 + len] = 0;
+    uint16_t crc = CRC_M17(data, (uint16_t)(len + 2));
+    data[len + 2] = crc >> 8;
+    data[len + 3] = crc & 0xFF;
+    n = (int)len + 4;
+    frames = (n + 24) / 25;
+
+    tx->lsf = *lsf;
+    update_LSF_CRC(&tx->lsf);
+    gen_preamble(sym, &cnt, PREAM_LSF);
+    gen_frame(sym + cnt, NULL, FRAME_LSF, &tx->lsf, 0, 0);
+    cnt += SYM_PER_FRA;
+    for (int k = 0; k < frames; k++) {
+        uint8_t pld[26] = { 0 };
+        int rem = n - k * 25, take = rem < 25 ? rem : 25;
+
+        memcpy(pld, &data[k * 25], take);
+        pld[25] = rem > 25 ? (uint8_t)((k & 0x1F) << 2) : (uint8_t)(0x80 | ((take & 0x1F) << 2));
+        gen_frame(sym + cnt, pld, FRAME_PKT, &tx->lsf, 0, 0);
+        cnt += SYM_PER_FRA;
+    }
+    uint32_t e = 0;
+    gen_eot(sym + cnt, &e);
+    return (int)(cnt + e);
+}
+
+static int32_t full(float v)
+{
+    double x = (double)v * 2147483648.0;
+
+    return x >= 2147483647.0 ? INT32_MAX : x <= -2147483648.0 ? INT32_MIN : (int32_t)x;
+}
+
+int m17_tx_iq(struct m17_tx *tx, const float *sym, int n, int32_t *iq)
+{
+    const double k = 2 * M_PI * DEV_HZ / TX_RATE;
+    float f[32];
+    int out = 0;
+
+    for (int s = 0; s < n; s++) {
+        int m = dsp_rs_push(&tx->rs, sym[s], f);
+
+        for (int j = 0; j < m; j++) {
+            tx->ph += k * f[j];
+            if (tx->ph > M_PI)
+                tx->ph -= 2 * M_PI;
+            else if (tx->ph < -M_PI)
+                tx->ph += 2 * M_PI;
+            iq[2 * out] = full(0.5f * (float)cos(tx->ph) + crealf(tx->dc));
+            iq[2 * out + 1] = full(0.5f * (float)sin(tx->ph) + cimagf(tx->dc));
+            out++;
+        }
+    }
+    return out;
+}
+
+void m17_tx_rest(const struct m17_tx *tx, int32_t iq[2])
+{
+    iq[0] = full(0.5f * (float)cos(tx->ph) + crealf(tx->dc));
+    iq[1] = full(0.5f * (float)sin(tx->ph) + cimagf(tx->dc));
+}

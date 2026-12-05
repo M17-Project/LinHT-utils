@@ -1454,9 +1454,19 @@ void m17_send_sms(const char *msg)
 	linht_ctrl_red_led_set(false);
 }
 
-// in the child: the flowgraph, the M17 one through linht-m17-fg if it is there
+// in the child: a GNU Radio flowgraph (.py, the M17 one through linht-m17-fg
+// if it is there) or a program with the same options, as /usr/bin/linht-m17
 static void fg_exec(const char *fg)
 {
+	size_t len = strlen(fg);
+
+	if (len < 3 || strcmp(fg + len - 3, ".py") != 0)
+		execl(fg, fg,
+			  "-o", offs_str,
+			  "-S", conf->channels.vfo_0.extra.src,
+			  "-D", conf->channels.vfo_0.extra.dst,
+			  "-C", can_str,
+			  (char *)NULL);
 	if (strstr(fg, "som_m17_ptt") && access(M17_LAUNCHER, X_OK) == 0)
 		execlp("python3", "python3", M17_LAUNCHER, fg,
 			   "-o", offs_str,
@@ -1577,7 +1587,7 @@ void fg_check(void)
 
 		fg_exec(conf->channels.vfo_0.fg);
 
-		fprintf(stderr, "Failed to execute GNU Radio flowgraph\n");
+		fprintf(stderr, "Failed to execute the flowgraph\n");
 		exit(EXIT_FAILURE);
 	}
 	fg_parent_out(out);
@@ -2116,7 +2126,7 @@ int main(void)
 	// execute FG, TODO: the parameters are only OK for M17 FG
 	fg_path = conf->channels.vfo_0.fg;
 	fg_launcher = strstr(fg_path, "som_m17_ptt") && access(M17_LAUNCHER, X_OK) == 0;
-	fprintf(stderr, "Executing GNU Radio flowgraph (%s)\n", fg_path);
+	fprintf(stderr, "Executing the flowgraph (%s)\n", fg_path);
 
 	snprintf(offs_str, sizeof(offs_str), "%.4f%+.4fj", conf->settings.rf.i_dc, conf->settings.rf.q_dc);
 	snprintf(can_str, sizeof(can_str), "%d", conf->channels.vfo_0.extra.can);
@@ -2138,7 +2148,7 @@ int main(void)
 		fg_exec(fg_path);
 
 		// if execp fails
-		fprintf(stderr, "Failed to execute GNU Radio flowgraph\n");
+		fprintf(stderr, "Failed to execute the flowgraph\n");
 		exit(EXIT_FAILURE);
 	}
 	if (fg_pid > 0)

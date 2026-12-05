@@ -1,0 +1,453 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * linht-m17: the M17 receiver.
+ *
+ * 125 kS/s I/Q -> channel filter and /10 -> DC block -> FM discriminator
+ * (a symbol of +3 is 2.4 kHz, 3.0 here) -> one polyphase resampler to
+ * 48 kHz, 10 samples per symbol, whose filter is the RRC matched filter.
+ *
+ * Symbol sync as in OpenRTX's M17 demodulator: a syncword is searched by
+ * correlation at every sample, the peak gives the sampling point, and the
+ * fit of the syncword gives gain and offset (deviation and frequency
+ * error do not matter). The first frame is decoded before the lock is
+ * taken (LSF CRC, or the Viterbi error of a stream or packet frame). Then
+ * every 1920 samples the syncword is checked at -1, 0 and +1 sample from
+ * where it is expected, which follows the symbol clock. A new lock is lost
+ * at the first missed syncword, a confirmed one (two in a row) at the
+ * fifth missed in a row, and at an EOT.
+ */
+#include "rx.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#define SPS 10
+#define MASK (RX_RING - 1)
+#define SW_SPAN ((SYM_PER_SWD - 1) * SPS) /* first to last syncword symbol */
+#define FRAME (SYM_PER_FRA * SPS)
+#define PAYLOAD (SYM_PER_PLD * SPS)
+#define ACQ_R 0.92f /* correlation to take a syncword when unlocked */
+#define PEAK 6       /* samples to look for the best one after that */
+
+enum { S_HUNT, S_PEAK, S_ACQ, S_LOCK };
+enum { T_LSF, T_STR, T_PKT, T_EOT, T_N };
+
+static const char *const tname[T_N] = { "LSF", "stream", "packet", "EOT" };
+static float pat[T_N][SYM_PER_SWD];
+
+int verbose;
+
+void say(const char *tag, const char *fmt, ...)
+{
+    struct timespec ts;
+    struct tm t;
+    char msg[1024];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    clock_gettime(CLOCK_REALTIME, &ts);
+    localtime_r(&ts.tv_sec, &t);
+    fprintf(stderr, "%02d:%02d:%02d.%03ld [%s] %s\n", t.tm_hour, t.tm_min, t.tm_sec,
+            ts.tv_nsec / 1000000L, tag, msg);
+}
+
+int m17_rx_init(struct m17_rx *rx, const struct m17_rx_cb *cb, void *user)
+{
+    /* channel filter at 125 kHz: 6 kHz, as the flowgraph's */
+    float lp[133];
+    /* RRC at 12.5 kHz * 96 = 1.2 MHz, 250 samples per symbol, 8 symbols */
+    static float rrc[96 * 21];
+
+    memset(rx, 0, sizeof(*rx));
+    rx->cb = *cb;
+    rx->user = user;
+    rx->vt = 30.0f;
+    for (int i = 0; i < SYM_PER_SWD; i++) {
+        pat[T_LSF][i] = lsf_sync_symbols[i];
+        pat[T_STR][i] = str_sync_symbols[i];
+        pat[T_PKT][i] = pkt_sync_symbols[i];
+        pat[T_EOT][i] = eot_symbols[i];
+    }
+    dsp_lowpass(lp, 133, 6000.0f / RX_RATE, 1.0f);
+    dsp_rrc(rrc, 2001, 250, 0.5f, 96);
+    if (dsp_cdec_init(&rx->dec, 10, lp, 133) || dsp_rs_init(&rx->rs, 96, 25, rrc, 2001))
+        return -1;
+    return 0;
+}
+
+void m17_rx_free(struct m17_rx *rx)
+{
+    dsp_cdec_free(&rx->dec);
+    dsp_rs_free(&rx->rs);
+}
+
+/* ---- frames -------------------------------------------------------------- */
+
+static void lsf_str(char *out, size_t size, const lsf_t *l)
+{
+    char src[10] = "", dst[10] = "";
+    uint16_t type = (uint16_t)(l->type[0] << 8 | l->type[1]);
+
+    decode_callsign_bytes(dst, l->dst);
+    decode_callsign_bytes(src, l->src);
+    snprintf(out, size, "%s -> %s, TYPE %04X (%s, CAN %d)", src, dst, type,
+             (type & 1) ? ((type >> 3) & 3 ? "encrypted stream" : "stream") : "packet",
+             (type >> 7) & 15);
+}
+
+static bool lsf_crc_ok(const lsf_t *l)
+{
+    return LSF_CRC(l) == (uint16_t)(l->crc[0] << 8 | l->crc[1]);
+}
+
+static void call_start(struct m17_rx *rx, const lsf_t *l, const char *how)
+{
+    char s[128];
+
+    lsf_str(s, sizeof(s), l);
+    say("M17_DEC", "%s: %s", how, s);
+    rx->lsf = *l;
+    rx->call = true;
+    rx->frames = 0;
+    rx->max_e = 0;
+    rx->cb.fields(rx->user, l, NULL);
+}
+
+static void call_end(struct m17_rx *rx)
+{
+    if (!rx->call)
+        return;
+    rx->call = false;
+    say("M17_DEC", "RX end: %d frames, max e=%.1f", rx->frames, rx->max_e);
+}
+
+/* a block of a multi-block Text Data META (they take turns) */
+static bool text_block(const lsf_t *l)
+{
+    uint8_t used = l->meta[0] >> 4;
+
+    return !((l->type[1] >> 3) & 3) && !((l->type[1] >> 5) & 3) &&
+           (used == 0x3 || used == 0x7 || used == 0xF);
+}
+
+static bool same_call(const lsf_t *a, const lsf_t *b)
+{
+    return !memcmp(a->dst, b->dst, 6) && !memcmp(a->src, b->src, 6) &&
+           !memcmp(a->type, b->type, 2);
+}
+
+static bool on_lsf(struct m17_rx *rx, const float *sym, bool acq)
+{
+    lsf_t l;
+    uint32_t e = decode_LSF(&l, sym);
+
+    (void)e;
+    if (!lsf_crc_ok(&l)) {
+        if (!acq)
+            say("M17_DEC", "LSF received with CRC error, e=%.1f", (float)e / 0xFFFF);
+        return false;
+    }
+    if (l.type[1] & 1) { /* stream */
+        call_end(rx);
+        call_start(rx, &l, "RX start");
+        rx->lich_have = 0;
+    } else { /* packet: the frames follow */
+        rx->pkt_lsf = l;
+        rx->pkt_ok = true;
+        rx->pkt_len = 0;
+    }
+    return true;
+}
+
+static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
+{
+    uint8_t data[16], lich[5], lc;
+    uint16_t fn;
+    float e = (float)decode_str_frame(data, lich, &fn, &lc, sym) / 0xFFFF;
+
+    if (acq && (e > rx->vt || lc > 5)) /* lc is 0xFF when the LICH is bad (1.4.4) */
+        return false;
+
+    /* the LSF from the LICH: late entry, or a change (META) */
+    if (lc < 6) {
+        if (lc == 0 || (fn & 0x7FFF) != rx->next_fn)
+            rx->lich_have = 0;
+        memcpy((uint8_t *)&rx->lich + lc * 5, lich, 5);
+        rx->lich_have |= 1 << lc;
+        if (rx->lich_have == 0x3F && lsf_crc_ok(&rx->lich) && (rx->lich.type[1] & 1)) {
+            if (!rx->call)
+                call_start(rx, &rx->lich, "RX start (late entry)");
+            else if (memcmp(&rx->lich, &rx->lsf, sizeof(lsf_t)) &&
+                     !(same_call(&rx->lich, &rx->lsf) && text_block(&rx->lich) &&
+                       text_block(&rx->lsf) && rx->lich.meta[0] >> 4 == rx->lsf.meta[0] >> 4)) {
+                if (!same_call(&rx->lich, &rx->lsf)) {
+                    char s[128];
+                    lsf_str(s, sizeof(s), &rx->lich);
+                    say("M17_DEC", "LSF changed: %s", s);
+                }
+                rx->lsf = rx->lich; /* a new META */
+                rx->cb.fields(rx->user, &rx->lsf, NULL);
+            }
+        }
+    }
+    rx->next_fn = (fn + 1) & 0x7FFF;
+
+    if (rx->call) {
+        uint16_t type = (uint16_t)(rx->lsf.type[0] << 8 | rx->lsf.type[1]);
+        bool good = e <= rx->vt && !((type >> 3) & 3); /* no keys here */
+
+        rx->frames++;
+        if (e > rx->max_e)
+            rx->max_e = e;
+        say("M17_DEC", "FN %04X  e=%.1f", fn, e);
+        rx->cb.voice(rx->user, data, good);
+        if (fn & 0x8000)
+            call_end(rx);
+    }
+    return true;
+}
+
+static bool on_pkt(struct m17_rx *rx, const float *sym, bool acq)
+{
+    uint8_t data[25], eof, fn;
+    float e = (float)decode_pkt_frame(data, &eof, &fn, sym) / 0xFFFF;
+
+    if (acq && e > rx->vt)
+        return false;
+    if (!rx->pkt_ok)
+        return true; /* no LSF: nothing to put it with */
+    if (e > rx->vt) {
+        say("M17_DEC", "Packet frame with e=%.1f - packet dropped", e);
+        rx->pkt_ok = false;
+        return true;
+    }
+    if (!eof) {
+        if (fn != rx->pkt_len / 25 || rx->pkt_len + 25 > 33 * 25) {
+            say("M17_DEC", "Packet frame out of sequence - packet dropped");
+            rx->pkt_ok = false;
+            return true;
+        }
+        memcpy(&rx->pkt[rx->pkt_len], data, 25);
+        rx->pkt_len += 25;
+        return true;
+    }
+    if (fn < 1 || fn > 25 || rx->pkt_len + fn > 33 * 25) {
+        say("M17_DEC", "Invalid last packet frame - packet dropped");
+        rx->pkt_ok = false;
+        return true;
+    }
+    memcpy(&rx->pkt[rx->pkt_len], data, fn);
+    rx->pkt_len += fn;
+    rx->pkt_ok = false;
+    if (rx->pkt_len >= 4 && rx->pkt[0] == 0x05 && CRC_M17(rx->pkt, (uint16_t)rx->pkt_len) == 0) {
+        char src[10] = "", dst[10] = "";
+
+        rx->pkt[rx->pkt_len - 2] = 0; /* the text ends before the CRC */
+        decode_callsign_bytes(dst, rx->pkt_lsf.dst);
+        decode_callsign_bytes(src, rx->pkt_lsf.src);
+        say("M17_DEC", "RX SMS: %s -> %s: %s", src, dst, (char *)&rx->pkt[1]);
+        rx->cb.fields(rx->user, &rx->pkt_lsf, (char *)&rx->pkt[1]);
+    } else
+        say("M17_DEC", "Packet CRC error or unsupported protocol - packet dropped");
+    return true;
+}
+
+/* the payload after the syncword at rx->sync, true if it is taken */
+static bool frame(struct m17_rx *rx, bool acq)
+{
+    float sym[SYM_PER_PLD];
+
+    for (int k = 0; k < SYM_PER_PLD; k++)
+        sym[k] = (rx->x[(rx->sync + SPS * (k + 1)) & MASK] - rx->d) / rx->g;
+    switch (rx->ftype) {
+    case T_LSF: return on_lsf(rx, sym, acq);
+    case T_STR: return on_str(rx, sym, acq);
+    case T_PKT: return on_pkt(rx, sym, acq);
+    }
+    return false;
+}
+
+/* ---- symbol sync --------------------------------------------------------- */
+
+/* fit of the syncword ending at sample p to pattern t: x = g * pat + d */
+static float fit(const struct m17_rx *rx, long p, int t, float *g, float *d)
+{
+    float s[SYM_PER_SWD], ms = 0, mp = 0, sxy = 0, sxx = 0, syy = 0;
+
+    for (int k = 0; k < SYM_PER_SWD; k++) {
+        s[k] = rx->x[(p - SW_SPAN + SPS * k) & MASK];
+        ms += s[k];
+        mp += pat[t][k];
+    }
+    ms /= SYM_PER_SWD;
+    mp /= SYM_PER_SWD;
+    for (int k = 0; k < SYM_PER_SWD; k++) {
+        float a = s[k] - ms, b = pat[t][k] - mp;
+        sxy += a * b;
+        sxx += b * b;
+        syy += a * a;
+    }
+    *g = sxy / sxx;
+    *d = ms - *g * mp;
+    return syy > 0 ? sxy / sqrtf(sxx * syy) : 0;
+}
+
+/* symbols of the syncword at p that differ from pattern t */
+static int mismatch(const struct m17_rx *rx, long p, int t)
+{
+    int bad = 0;
+
+    for (int k = 0; k < SYM_PER_SWD; k++) {
+        float v = (rx->x[(p - SW_SPAN + SPS * k) & MASK] - rx->d) / rx->g;
+        float q = v > 2 ? 3 : v > 0 ? 1 : v > -2 ? -1 : -3;
+        bad += q != pat[t][k];
+    }
+    return bad;
+}
+
+static bool gain_ok(float g)
+{
+    return g > 0.3f && g < 3.0f; /* a symbol of 3 between 0.9 and 9 */
+}
+
+void m17_rx_reset(struct m17_rx *rx)
+{
+    call_end(rx);
+    rx->pkt_ok = false;
+    rx->state = S_HUNT;
+}
+
+static void lock_check(struct m17_rx *rx)
+{
+    long expect = rx->sync + FRAME;
+    float best = -2, g, d;
+    int bt = -1, bo = 0;
+
+    for (int o = -1; o <= 1; o++)
+        for (int t = 0; t < T_N; t++) {
+            float r = fit(rx, expect + o, t, &g, &d);
+            if (r > best) {
+                best = r;
+                bt = t;
+                bo = o;
+            }
+        }
+    if (bt >= 0 && mismatch(rx, expect + bo, bt) <= 1) {
+        if (bt == T_EOT) {
+            if (verbose)
+                say("M17_DEC", "EOT");
+            m17_rx_reset(rx);
+            return;
+        }
+        rx->missed = rx->missed > 0 ? 5 : 1;
+        fit(rx, expect + bo, bt, &g, &d);
+        if (gain_ok(g)) {
+            rx->g = 0.8f * rx->g + 0.2f * g;
+            rx->d = 0.8f * rx->d + 0.2f * d;
+        }
+        rx->sync = expect + bo;
+        rx->ftype = bt;
+    } else {
+        if (--rx->missed <= 0) {
+            if (verbose)
+                say("M17_DEC", "lock lost");
+            m17_rx_reset(rx);
+            return;
+        }
+        rx->sync = expect; /* keep the timing, the same kind of frame */
+    }
+    rx->payload_at = rx->sync + PAYLOAD;
+    rx->check_at = rx->sync + FRAME + 1;
+    rx->decoded = false;
+}
+
+static void sample(struct m17_rx *rx, float v)
+{
+    long i = rx->n++;
+    float g, d, r;
+
+    rx->x[i & MASK] = v;
+    if (i < SW_SPAN + 2)
+        return;
+
+    switch (rx->state) {
+    case S_HUNT:
+        for (int t = T_LSF; t <= T_PKT; t++) {
+            r = fit(rx, i, t, &g, &d);
+            if (r >= ACQ_R && gain_ok(g)) {
+                rx->state = S_PEAK;
+                rx->cand = i;
+                rx->ctype = t;
+                rx->cand_r = r;
+                rx->peak_end = i + PEAK;
+                break;
+            }
+        }
+        break;
+    case S_PEAK:
+        r = fit(rx, i, rx->ctype, &g, &d);
+        if (r > rx->cand_r && gain_ok(g)) {
+            rx->cand_r = r;
+            rx->cand = i;
+        }
+        if (i >= rx->peak_end) {
+            fit(rx, rx->cand, rx->ctype, &rx->g, &rx->d);
+            rx->sync = rx->cand;
+            rx->ftype = rx->ctype;
+            rx->payload_at = rx->sync + PAYLOAD;
+            rx->state = S_ACQ;
+        }
+        break;
+    case S_ACQ:
+        if (i < rx->payload_at)
+            break;
+        if (frame(rx, true)) {
+            if (verbose)
+                say("M17_DEC", "lock: %s syncword, r=%.3f, symbol 3 = %.2f, offset %.2f",
+                    tname[rx->ftype], rx->cand_r, 3 * rx->g, rx->d);
+            rx->state = S_LOCK;
+            rx->missed = rx->ftype == T_LSF ? 5 : 1;
+            rx->decoded = true;
+            rx->check_at = rx->sync + FRAME + 1;
+        } else
+            rx->state = S_HUNT;
+        break;
+    case S_LOCK:
+        if (!rx->decoded && i >= rx->payload_at) {
+            rx->decoded = true;
+            frame(rx, false);
+        }
+        if (i >= rx->check_at)
+            lock_check(rx);
+        break;
+    }
+}
+
+void m17_rx_iq(struct m17_rx *rx, const int32_t *iq, unsigned frames)
+{
+    const float k = 1.0f / 2147483648.0f;
+    const float disc = 12500.0f / (2 * (float)M_PI * 800.0f);
+
+    for (unsigned j = 0; j < frames; j++) {
+        float complex x = iq[2 * j] * k + iq[2 * j + 1] * k * I, y;
+        float out[8];
+        int n;
+
+        if (!dsp_cdec_push(&rx->dec, x, &y))
+            continue;
+        /* DC block, as the flowgraph's IIR (1 - z^-1) / (1 - 0.999 z^-1) */
+        rx->dc_y = y - rx->dc_x + 0.999f * rx->dc_y;
+        rx->dc_x = y;
+        y = rx->dc_y;
+        float f = cargf(y * conjf(rx->prev)) * disc;
+        rx->prev = y;
+        n = dsp_rs_push(&rx->rs, f, out);
+        for (int m = 0; m < n; m++)
+            sample(rx, out[m]);
+    }
+}
