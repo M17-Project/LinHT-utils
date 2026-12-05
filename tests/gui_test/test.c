@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <math.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -343,7 +344,13 @@ static const Color C_BAD = {255, 60, 50, 255};
 static Font fu_font;
 static int batt_soc = -1;		  // state of charge, -1 unknown
 static int gnss_state;			  // -1 standby (GNSS off), 0 unknown, 1 no fix, 2 fix
-static time_t last_str_t;		  // when the last stream frame came
+static time_t last_str_t;		  // when the last stream frame came, mono_s()
+static time_t mono_s(void);
+static int fg_out = -1;		  // read end of the flowgraph's stdout and stderr
+static bool str_on;			  // a call is being received
+static bool str_call;		  // between the decoder's RX start and RX end
+static int str_credit;		  // frames (syncwords) that may be missed
+static uint32_t str_frame_ms; // the last frame
 #ifndef TX_MAX_S
 #define TX_MAX_S 180			  // longest transmission, a stuck PTT ends here
 #endif
@@ -513,7 +520,7 @@ static void fu_draw_vfo(uint32_t freq, bool tx)
 	}
 	else if (last_str.src[0])
 	{
-		bool now_rx = now - last_str_t <= 2;
+		bool now_rx = str_on; // the decoder's frames are coming, see fg_poll()
 		fu_kv(5, "Heard", now_rx ? C_OK : C_VAL, last_str.src);
 	}
 	else
@@ -536,8 +543,8 @@ static void fu_draw_vfo(uint32_t freq, bool tx)
 		{
 			fu_kv(6, "To", C_VAL, last_str.dst);
 		}
-		long age = (long)(now - last_str_t);
-		if (age <= 2)
+		long age = (long)(mono_s() - last_str_t); // not the wall clock, it jumps when set
+		if (str_on)
 			snprintf(line, sizeof(line), "now");
 		else if (age < 120)
 			snprintf(line, sizeof(line), "%ld s ago", age);
@@ -545,7 +552,7 @@ static void fu_draw_vfo(uint32_t freq, bool tx)
 			snprintf(line, sizeof(line), "%ld min ago", age / 60);
 		else
 			snprintf(line, sizeof(line), "%ld h ago", age / 3600);
-		fu_kv(7, "Last", age <= 2 ? C_OK : C_DIM, line);
+		fu_kv(7, "Last", str_on ? C_OK : C_DIM, line);
 	}
 
 	if (tx)
@@ -1466,6 +1473,49 @@ static void fg_exec(const char *fg)
 }
 
 // a new flowgraph with the new settings: fg_check() starts it again
+// The flowgraph's output. Its M17 decoder reports each frame it found by
+// the syncword ("[M17_DEC] FN ..."), the start and the end of a call. A call
+// is on while the frames come, with the rule of OpenRTX's M17 demodulator:
+// a new lock is lost at the first missed syncword, a confirmed one (two in
+// a row) at the fifth missed in a row, and the last frame ends it.
+
+// before fork(): the pipe, -1 both when there is none
+static void fg_pipe(int p[2])
+{
+	if (pipe(p) != 0)
+		p[0] = p[1] = -1;
+}
+
+// in the child: stdout and stderr into the pipe, else to /dev/null
+static void fg_child_out(int p[2])
+{
+	int w = p[1] >= 0 ? p[1] : open("/dev/null", O_WRONLY);
+
+	if (w >= 0)
+	{
+		dup2(w, STDOUT_FILENO);
+		dup2(w, STDERR_FILENO);
+		if (w > STDERR_FILENO)
+			close(w);
+	}
+	if (p[0] >= 0)
+		close(p[0]);
+}
+
+// in the parent: keep the read end
+static void fg_parent_out(int p[2])
+{
+	if (fg_out >= 0)
+		close(fg_out);
+	fg_out = p[0];
+	if (p[1] >= 0)
+		close(p[1]);
+	if (fg_out >= 0)
+		fcntl(fg_out, F_SETFL, fcntl(fg_out, F_GETFL) | O_NONBLOCK);
+	str_on = false;
+	str_call = false;
+}
+
 static void kill_fg(void)
 {
 	if (fg_pid > 0)
@@ -1508,19 +1558,20 @@ void fg_check(void)
 	usleep(100 * 1000); // prevent aggressive restart loops
 
 	// restart
+	int out[2];
+	fg_pipe(out);
 	fg_pid = fork();
 	if (fg_pid < 0)
 	{
 		perror("fork");
 		fg_pid = 0; // never kill(-1, ...) at exit
+		close(out[0]);
+		close(out[1]);
 		return;
 	}
 	if (fg_pid == 0)
 	{
-		int devnull = open("/dev/null", O_WRONLY);
-		dup2(devnull, STDOUT_FILENO);
-		dup2(devnull, STDERR_FILENO);
-		close(devnull);
+		fg_child_out(out);
 
 		prctl(PR_SET_PDEATHSIG, SIGTERM);
 
@@ -1529,6 +1580,7 @@ void fg_check(void)
 		fprintf(stderr, "Failed to execute GNU Radio flowgraph\n");
 		exit(EXIT_FAILURE);
 	}
+	fg_parent_out(out);
 }
 
 // keys of the message screens, true if the key was used
@@ -1750,6 +1802,79 @@ static bool bl_wake(void)
 	lcd_backlight(true);
 	bl_state = 1;
 	return true;
+}
+
+// one line of the flowgraph: frames count, the rest goes to the journal
+static void fg_line(const char *l)
+{
+	const char *f = strstr(l, "[M17_DEC] FN ");
+
+	if (f)
+	{
+		// noise makes a frame now and then: only frames of a call count,
+		// and only good ones (the decoder's Viterbi threshold)
+		unsigned fn = 0;
+		const char *e = strstr(f, "e=");
+		sscanf(f + 13, "%x", &fn);
+		if (!str_call || !e || atof(e + 2) > 30.0)
+			return;
+		str_credit = str_on ? 5 : 1;
+		str_on = !(fn & 0x8000); // the last frame ends the call
+		str_frame_ms = mono_ms();
+		last_str_t = mono_s(); // the age counts from the last frame
+		bl_wake(); // the display stays on during a call
+		redraw_req = 1;
+		return;
+	}
+	if (strstr(l, "[M17_DEC] RX start"))
+		str_call = true;
+	if (strstr(l, "[M17_DEC] RX end"))
+	{
+		str_call = false;
+		if (str_on)
+			redraw_req = 1;
+		str_on = false;
+	}
+	fprintf(stderr, "%s\n", l);
+}
+
+// the flowgraph's output, and the end of a call whose frames stopped
+static void fg_poll(void)
+{
+	static char line[512];
+	static size_t len;
+	char buf[1024];
+
+	while (fg_out >= 0)
+	{
+		ssize_t n = read(fg_out, buf, sizeof(buf));
+		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+		{
+			close(fg_out); // the flowgraph ended
+			fg_out = -1;
+			break;
+		}
+		if (n < 0)
+			break;
+		for (ssize_t i = 0; i < n; i++)
+		{
+			if (buf[i] == '\n' || len == sizeof(line) - 1)
+			{
+				line[len] = '\0';
+				if (len)
+					fg_line(line);
+				len = 0;
+			}
+			else
+				line[len++] = buf[i];
+		}
+	}
+	// a frame every 40 ms: the credit, with some slack for the pipe
+	if (str_on && mono_ms() - str_frame_ms > (uint32_t)str_credit * 40 + 20)
+	{
+		str_on = false;
+		redraw_req = 1;
+	}
 }
 
 // end the transmission and go back to RX
@@ -1996,6 +2121,8 @@ int main(void)
 	snprintf(offs_str, sizeof(offs_str), "%.4f%+.4fj", conf->settings.rf.i_dc, conf->settings.rf.q_dc);
 	snprintf(can_str, sizeof(can_str), "%d", conf->channels.vfo_0.extra.can);
 
+	int fgo[2];
+	fg_pipe(fgo);
 	fg_pid = fork();
 	if (fg_pid < 0)
 	{
@@ -2004,17 +2131,8 @@ int main(void)
 	}
 	else if (fg_pid == 0)
 	{
-		// child process
-		// open /dev/null
-		int devnull = open("/dev/null", O_WRONLY);
-		if (devnull < 0)
-			exit(EXIT_FAILURE);
-
-		// redirect both stdout and stderr to /dev/null
-		dup2(devnull, STDOUT_FILENO);
-		dup2(devnull, STDERR_FILENO);
-
-		close(devnull); // close /dev/null
+		// child process: stdout and stderr to this program, see fg_poll()
+		fg_child_out(fgo);
 
 		prctl(PR_SET_PDEATHSIG, SIGTERM);
 		fg_exec(fg_path);
@@ -2023,6 +2141,8 @@ int main(void)
 		fprintf(stderr, "Failed to execute GNU Radio flowgraph\n");
 		exit(EXIT_FAILURE);
 	}
+	if (fg_pid > 0)
+		fg_parent_out(fgo);
 
 	// started from the MSG cell of the menu
 	if (unlink(OPEN_MSG_FILE) == 0)
@@ -2132,7 +2252,8 @@ int main(void)
 					snprintf(last_str.dst, sizeof(last_str.dst), "%s", msg.dst);
 					memcpy(&last_str.type, &type, sizeof(type));
 					memcpy(last_str.meta, &msg.meta, sizeof(msg.meta));
-					last_str_t = time(NULL);
+					last_str_t = mono_s();
+					bl_wake(); // a call wakes the display, as a message does
 					redraw_req = 1;
 				}
 			}
@@ -2290,6 +2411,9 @@ int main(void)
 		// receive AGC, still during the own transmission
 		rx_agc_hold(&agc, vfo_a_tx);
 		rx_agc_poll(&agc);
+
+		// the decoder's frames: the call display
+		fg_poll();
 
 		// display and keypad dark after the timeout without a key
 		if (bl_state == 1 && bl_timeout > 0 && mono_s() - bl_last >= bl_timeout)
