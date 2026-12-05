@@ -281,6 +281,7 @@ static struct {
     double atten0, atten1, lna, pga, mix, dac;
     long m17_freq;
     int disp_timeout;
+    int ssb_lo, ssb_hi; /* USB/LSB audio filter, Hz */
 } cfg;
 
 /* the lines below "name:" (at any depth) that are indented deeper, as a
@@ -313,6 +314,13 @@ static char *yaml_block(const char *txt, const char *name)
     }
     return NULL;
 }
+
+/* the USB/LSB audio filter: som_rx filters at 8 kHz after a 3.5 kHz channel */
+#define SSB_LO_MIN 100
+#define SSB_HI_MAX 3500
+#define SSB_GAP 200
+#define SSB_STEP 20
+static int ssbf_sel = -1; /* on the RX screen: -1 tuning, 0 low edge, 1 high edge */
 
 /* the receive AGC, while this program holds the SX1255 (FM, SSB, spectrum) */
 static struct rx_agc agc;
@@ -348,6 +356,18 @@ static void load_settings(void)
         rx_agc_init(&agc, on, (int)cfg.lna, (int)cfg.pga, cfg.atten0, cfg.atten1);
         free(ag);
     }
+    {
+        char *sb = t ? yaml_block(t, "ssb") : NULL;
+        cfg.ssb_lo = (int)yaml_num(sb, "low_cut", 300);
+        cfg.ssb_hi = (int)yaml_num(sb, "high_cut", 3000);
+        if (cfg.ssb_hi > SSB_HI_MAX)
+            cfg.ssb_hi = SSB_HI_MAX;
+        if (cfg.ssb_lo < SSB_LO_MIN || cfg.ssb_lo > cfg.ssb_hi - SSB_GAP) {
+            cfg.ssb_lo = 300;
+            cfg.ssb_hi = 3000;
+        }
+        free(sb);
+    }
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
     lcd_backlight_config((int)yaml_num(disp, "brightness", 255));
@@ -360,25 +380,30 @@ static void load_settings(void)
     free(t);
 }
 
-enum mode { M_M17, M_FM, M_USB, M_LSB, M_TETRA, M_DMO, M_COUNT };
+/* in the order of the RADIO list, kept in menu-state by key[] */
+enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_COUNT };
 
 static const struct {
-    const char *name, *hint;
+    const char *name, *tile, *hint, *key; /* tile: fits a main menu cell */
     long step;
 } modes[M_COUNT] = {
-    [M_M17] = { "M17", "voice and SMS", 12500 },
-    [M_FM] = { "FM", "receive", 12500 },
-    [M_USB] = { "USB", "SSB receive", 500 },
-    [M_LSB] = { "LSB", "SSB receive", 500 },
-    [M_TETRA] = { "T/TMO", "TETRA voice, base station", 12500 },
-    [M_DMO] = { "T/DMO", "TETRA voice, direct", 12500 },
+    [M_FM] = { "FM", "FM", "receive", "fm", 12500 },
+    [M_AM] = { "AM", "AM", "receive", "am", 12500 },
+    [M_USB] = { "USB", "USB", "SSB receive", "usb", 500 },
+    [M_LSB] = { "LSB", "LSB", "SSB receive", "lsb", 500 },
+    [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
+    [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
+    [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
 };
 
 static struct {
     int mode;
     long freq[M_COUNT];
     long f_spec; /* centre of the spectrum screen */
-} st = { M_M17, { 433475000, 433500000, 432200000, 432200000, 433625000, 433625000 }, 433475000 };
+} st = { M_M17,
+         { [M_FM] = 433500000, [M_AM] = 433500000, [M_USB] = 432200000, [M_LSB] = 432200000,
+           [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000 },
+         433475000 };
 
 static void load_state(void)
 {
@@ -386,12 +411,20 @@ static void load_state(void)
 
     if (!t)
         return;
-    st.mode = (int)yaml_num(t, "mode", st.mode);
-    if (st.mode < 0 || st.mode >= M_COUNT)
-        st.mode = M_M17;
-    static const char *k[M_COUNT] = { "f_m17", "f_fm", "f_usb", "f_lsb", "f_tetra", "f_dmo" };
+    /* the mode by its key, or a number from before AM was added */
+    char m[16];
+    if (yaml_first(t, "mode", m, sizeof(m))) {
+        static const int old[] = { M_M17, M_FM, M_USB, M_LSB, M_TETRA, M_DMO };
+        if (m[0] >= '0' && m[0] <= '5' && !m[1])
+            st.mode = old[m[0] - '0'];
+        for (int i = 0; i < M_COUNT; i++)
+            if (!strcmp(m, modes[i].key))
+                st.mode = i;
+    }
     for (int i = 0; i < M_COUNT; i++) {
-        long f = (long)yaml_num(t, k[i], st.freq[i]);
+        char k[16];
+        snprintf(k, sizeof(k), "f_%s", modes[i].key);
+        long f = (long)yaml_num(t, k, st.freq[i]);
         if (f >= F_MIN && f <= F_MAX)
             st.freq[i] = f;
     }
@@ -410,9 +443,10 @@ static void save_state(void)
 
     if (!f)
         return;
-    fprintf(f, "mode: %d\nf_m17: %ld\nf_fm: %ld\nf_usb: %ld\nf_lsb: %ld\nf_tetra: %ld\nf_dmo: %ld\nf_spec: %ld\n",
-            st.mode, st.freq[M_M17], st.freq[M_FM], st.freq[M_USB],
-            st.freq[M_LSB], st.freq[M_TETRA], st.freq[M_DMO], st.f_spec);
+    fprintf(f, "mode: %s\n", modes[st.mode].key);
+    for (int i = 0; i < M_COUNT; i++)
+        fprintf(f, "f_%s: %ld\n", modes[i].key, st.freq[i]);
+    fprintf(f, "f_spec: %ld\n", st.f_spec);
     fclose(f);
     rename(STATE_FILE ".tmp", STATE_FILE);
 }
@@ -602,6 +636,7 @@ static Color batt_col(double soc)
 
 static bool rf_open;
 static pid_t rx_pid;
+static int rx_in = -1; /* stdin of som_rx_ctl: "lo HZ", "hi HZ" */
 static int rx_status = -1;  /* exit status once it ended, -1 while running */
 
 static void sx_tune(long f)
@@ -659,14 +694,12 @@ static void rf_close(void)
 
 static void rx_spawn(int mode)
 {
-    char dc[48], bal[24], ang[24], sb[4];
+    char dc[48], m[4], lo[8], hi[8];
     const char *argv[16];
-    int a = 0;
+    int a = 0, in[2] = { -1, -1 };
 
     snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
-    snprintf(bal, sizeof(bal), "%.5f", cfg.iq_bal);
-    snprintf(ang, sizeof(ang), "%.5f", cfg.iq_theta);
-    snprintf(sb, sizeof(sb), "%d", mode == M_USB ? 1 : 0);
+    snprintf(m, sizeof(m), "%d", mode == M_USB ? 1 : mode == M_LSB ? 2 : 0);
 
     switch (mode) {
     case M_FM:
@@ -675,18 +708,22 @@ static void rx_spawn(int mode)
         argv[a++] = "-d";
         argv[a++] = dc;
         break;
+    case M_AM: /* som_rx: 0 AM, 1 USB, 2 LSB */
     case M_USB:
     case M_LSB:
+        /* AM: a fixed speech filter, SSB: the one of settings.yaml */
+        snprintf(lo, sizeof(lo), "%d", mode == M_AM ? 300 : cfg.ssb_lo);
+        snprintf(hi, sizeof(hi), "%d", mode == M_AM ? 3300 : cfg.ssb_hi);
         argv[a++] = "python3";
-        argv[a++] = GRC_DIR "som_ssb.py";
-        argv[a++] = "-d";
-        argv[a++] = dc;
-        argv[a++] = "-b";
-        argv[a++] = bal;
-        argv[a++] = "-t";
-        argv[a++] = ang;
-        argv[a++] = "-s";
-        argv[a++] = sb;
+        argv[a++] = GRC_DIR "som_rx_ctl.py";
+        argv[a++] = "-m";
+        argv[a++] = m;
+        argv[a++] = "-l";
+        argv[a++] = lo;
+        argv[a++] = "-u";
+        argv[a++] = hi;
+        if (pipe2(in, O_CLOEXEC) != 0)
+            in[0] = in[1] = -1;
         break;
     default:
         return;
@@ -699,11 +736,17 @@ static void rx_spawn(int mode)
     if (rx_pid < 0) {
         rx_pid = 0;
         rx_status = 255;
+        if (in[0] >= 0) {
+            close(in[0]);
+            close(in[1]);
+        }
         return;
     }
     if (rx_pid == 0) {
         setpgid(0, 0);
         prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (in[0] >= 0)
+            dup2(in[0], STDIN_FILENO);
         int fd = open(RUN_DIR "/rx.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd >= 0) {
             dup2(fd, STDOUT_FILENO);
@@ -713,6 +756,17 @@ static void rx_spawn(int mode)
         _exit(127);
     }
     setpgid(rx_pid, rx_pid);
+    if (in[0] >= 0) {
+        close(in[0]);
+        rx_in = in[1];
+    }
+}
+
+/* the SSB filter of the running receiver, at once */
+static void rx_filter(int lo, int hi)
+{
+    if (rx_in >= 0 && rx_pid > 0)
+        dprintf(rx_in, "lo %d\nhi %d\n", lo, hi);
 }
 
 static void rx_poll(void)
@@ -727,6 +781,10 @@ static void rx_poll(void)
 
 static void rx_stop(void)
 {
+    if (rx_in >= 0) {
+        close(rx_in);
+        rx_in = -1;
+    }
     if (rx_pid > 0) {
         kill(-rx_pid, SIGTERM);
         for (int i = 0; i < 30; i++) {
@@ -805,6 +863,11 @@ static void tetra_store(long src, long dst, const char *text, bool read)
 static bool is_tetra(int m)
 {
     return m == M_TETRA || m == M_DMO;
+}
+
+static bool is_ssb(int m)
+{
+    return m == M_USB || m == M_LSB;
 }
 
 /* a mode run by its own program over pipes: TETRA and M17 */
@@ -1351,7 +1414,7 @@ static void cell_status(int i, char *s, size_t n, Color *c)
     snprintf(s, n, "later");
     switch (i) {
     case 0:
-        snprintf(s, n, "%s", modes[st.mode].name);
+        snprintf(s, n, "%s", modes[st.mode].tile);
         *c = C_VAL;
         break;
     case 1:
@@ -2939,7 +3002,7 @@ static void draw_modes(void)
     }
     char h[27];
     snprintf(h, sizeof(h), "%s", modes[sel_mode].hint);
-    text(2, 14 + 12 * 6, C_DIM, h);
+    text(2, 14 + 12 * M_COUNT, C_DIM, h);
     footer("ENT start  ESC back", NULL);
 }
 
@@ -3072,9 +3135,15 @@ static void draw_rx(void)
         else
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
         kv(5, false, "TX", C_DIM, "off");
+        if (is_ssb(st.mode)) {
+            kv(6, ssbf_sel == 0, "Low cut", C_VAL, "%d Hz", cfg.ssb_lo);
+            kv(7, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);
+        }
     }
     footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? "PTT  # sms  * set  0-9 freq" :
-           is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" : "0-9 freq  </> step", NULL);
+           is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" :
+           is_ssb(st.mode) && ssbf_sel >= 0 ? "</> 20 Hz  * next  ESC undo" :
+           is_ssb(st.mode) ? "0-9 freq  </> step  * filt" : "0-9 freq  </> step", NULL);
 }
 
 /*
@@ -3516,6 +3585,60 @@ static void draw_medit(void)
     footer("ENT ok P1 del # mode ESC", NULL);
 }
 
+/*
+ * The audio band of USB and LSB, set on their RX screen: * picks the low
+ * edge, the high one, then tuning again, which keeps them in settings.yaml.
+ * </> move the picked edge, heard at once, ESC puts the old ones back.
+ */
+static int ssbf_lo0, ssbf_hi0;
+
+static void ssbf_save(void)
+{
+    char a[8], b[8];
+
+    if (cfg.ssb_lo == ssbf_lo0 && cfg.ssb_hi == ssbf_hi0)
+        return;
+    snprintf(a, sizeof(a), "%d", cfg.ssb_lo);
+    snprintf(b, sizeof(b), "%d", cfg.ssb_hi);
+    bool ok = yaml_set_sub("ssb", "high_cut", b, "#upper edge, Hz, up to 3500") == 0;
+    ok &= yaml_set_sub("ssb", "low_cut", a, "#USB/LSB audio filter, lower edge, Hz") == 0;
+    say(ok ? "filter saved" : "save failed");
+}
+
+/* true when it took the key */
+static bool keys_ssbf(enum key k)
+{
+    if (k == K_STAR) {
+        if (ssbf_sel < 0) {
+            ssbf_lo0 = cfg.ssb_lo;
+            ssbf_hi0 = cfg.ssb_hi;
+        }
+        if (++ssbf_sel > 1) {
+            ssbf_sel = -1;
+            ssbf_save();
+        }
+        return true;
+    }
+    if (ssbf_sel < 0)
+        return false;
+    if (k == K_ESC) {
+        cfg.ssb_lo = ssbf_lo0;
+        cfg.ssb_hi = ssbf_hi0;
+        rx_filter(cfg.ssb_lo, cfg.ssb_hi);
+        ssbf_sel = -1;
+        return true;
+    }
+    if (k != K_LEFT && k != K_RIGHT)
+        return false;
+    int *e = ssbf_sel ? &cfg.ssb_hi : &cfg.ssb_lo;
+    int v = *e + (k == K_RIGHT ? SSB_STEP : -SSB_STEP);
+    if (ssbf_sel ? v > SSB_HI_MAX || v < cfg.ssb_lo + SSB_GAP : v < SSB_LO_MIN || v > cfg.ssb_hi - SSB_GAP)
+        return true;
+    *e = v;
+    rx_filter(cfg.ssb_lo, cfg.ssb_hi);
+    return true;
+}
+
 static void keys_rx(enum key k)
 {
     size_t n = strlen(entry);
@@ -3569,6 +3692,8 @@ static void keys_rx(enum key k)
         }
         return;
     }
+    if (is_ssb(st.mode) && keys_ssbf(k))
+        return;
     switch (k) {
     case K_UP: set_freq(st.freq[st.mode] + steps[step_idx]); break;
     case K_DOWN: set_freq(st.freq[st.mode] - steps[step_idx]); break;

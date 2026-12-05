@@ -23,6 +23,28 @@ static double now_s(void)
 static int kfd = -1;
 static double kfd_retry;
 
+/*
+ * The keypad (matrix-keypad) has no autorepeat of its own: an arrow held
+ * down is repeated here, after HOLD_DELAY every HOLD_PERIOD, one at a time
+ * so that a slow frame of the menu does not get a burst of them.
+ */
+#define HOLD_DELAY 0.4
+#define HOLD_PERIOD 0.1
+static int held = -1; /* the code of the arrow held down, -1 none */
+static enum key held_key;
+static double next_rep;
+
+static enum key arrow(int code)
+{
+    switch (code) {
+    case KEY_UP: return K_UP;
+    case KEY_DOWN: return K_DOWN;
+    case KEY_LEFT: return K_LEFT;
+    case KEY_RIGHT: return K_RIGHT;
+    default: return K_NONE;
+    }
+}
+
 enum key key_read(void)
 {
     struct input_event ev;
@@ -41,14 +63,18 @@ enum key key_read(void)
             continue;
         if (ev.code == KEY_P && ev.value != 2)
             return ev.value ? K_PTT : K_PTT_UP;
-        bool rep_ok = ev.code == KEY_UP || ev.code == KEY_DOWN;
-        if (!(ev.value == 1 || (ev.value == 2 && rep_ok)))
+        if (ev.value == 0 && ev.code == held)
+            held = -1;
+        if (ev.value != 1)
             continue;
+        if (arrow(ev.code) != K_NONE) {
+            held = ev.code;
+            held_key = arrow(ev.code);
+            next_rep = now_s() + HOLD_DELAY;
+            return held_key;
+        }
+        held = -1; /* another key ends the repeat */
         switch (ev.code) {
-        case KEY_UP: return K_UP;
-        case KEY_DOWN: return K_DOWN;
-        case KEY_LEFT: return K_LEFT;
-        case KEY_RIGHT: return K_RIGHT;
         case KEY_ENTER: return K_ENT;
         case KEY_ESC: return K_ESC;
         case KEY_KPASTERISK: return K_STAR;
@@ -64,6 +90,12 @@ enum key key_read(void)
     if (errno != EAGAIN && errno != EINTR) {
         close(kfd);
         kfd = -1;
+        held = -1;
+        return K_NONE;
+    }
+    if (held >= 0 && now_s() >= next_rep) {
+        next_rep = now_s() + HOLD_PERIOD;
+        return held_key;
     }
     return K_NONE;
 }
