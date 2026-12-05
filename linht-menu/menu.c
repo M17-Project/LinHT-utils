@@ -52,6 +52,7 @@
 #include "sms_edit.h"
 #include "lcd_backlight.h"
 #include "spectrum.h"
+#include "../rxagc/rx_agc.h"
 
 #define W 160
 #define H 128
@@ -309,6 +310,9 @@ static char *yaml_block(const char *txt, const char *name)
     return NULL;
 }
 
+/* the receive AGC, while this program holds the SX1255 (FM, SSB, spectrum) */
+static struct rx_agc agc;
+
 static void load_settings(void)
 {
     char *t = read_file(SETTINGS_FILE);
@@ -331,6 +335,13 @@ static void load_settings(void)
     cfg.atten1 = yaml_num(t, "atten_1", 0);
     cfg.lna = yaml_num(t, "lna_gain", 20);
     cfg.pga = yaml_num(t, "pga_gain", 24);
+    {
+        /* the gains above are the most sensitive step, AGC on by default */
+        char *ag = t ? yaml_block(t, "rx_agc") : NULL, av[8];
+        bool on = !(ag && yaml_first(ag, "enabled", av, sizeof(av)) && !strcmp(av, "false"));
+        rx_agc_init(&agc, on, (int)cfg.lna, (int)cfg.pga, cfg.atten0, cfg.atten1);
+        free(ag);
+    }
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
     /* the keypad backlight follows the display */
@@ -458,6 +469,10 @@ static struct {
     bool ok;
     double used, inview;
     char fix[16], ant[16], power[16];
+    /* the GNSS screen only, read while it is open */
+    bool detail;
+    double lat, lon, alt, speed, course, hdop, cno;
+    char utc[32];
 } gns;
 
 static struct {
@@ -517,6 +532,15 @@ static void refresh_live(void)
         prop(GNS, "SatellitesInView", &gns.inview, NULL, 0);
         prop(GNS, "AntennaStatus", NULL, gns.ant, sizeof(gns.ant));
         prop(GNS, "PowerState", NULL, gns.power, sizeof(gns.power));
+        if (gns.detail) {
+            double *d[] = { &gns.lat, &gns.lon, &gns.alt, &gns.speed, &gns.course, &gns.hdop, &gns.cno };
+            const char *n[] = { "Latitude", "Longitude", "Altitude", "Speed", "Course", "Hdop", "CnoBest" };
+            for (int i = 0; i < 7; i++)
+                if (!prop(GNS, n[i], d[i], NULL, 0))
+                    *d[i] = NAN;
+            if (!prop(GNS, "UtcTime", NULL, gns.utc, sizeof(gns.utc)))
+                gns.utc[0] = '\0';
+        }
     }
 
     if (!read_line(LPM_MODE, sysd.lpm, sizeof(sysd.lpm)))
@@ -607,6 +631,7 @@ static int rf_rx_open(long f)
         linht_ctrl_atten_set(2, cfg.atten1);
     }
     rf_open = true;
+    rx_agc_reapply(&agc);
     return 0;
 }
 
@@ -1035,7 +1060,7 @@ static void tetra_start(int mode)
         dup2(b[1], STDOUT_FILENO);
         execl(TETRA_BIN, "linht-tetra", "-m", mode == M_DMO ? "dmo" : "tmo",
               "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, "-c", cell,
-              "-u", issi, "-g", gssi, "-t", tn, (char *)NULL);
+              "-u", issi, "-g", gssi, "-t", tn, agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
     close(a[0]);
@@ -1148,7 +1173,7 @@ static void tetra_stop(void)
 
 /* ---- screens --------------------------------------------------------- */
 
-enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC };
+enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1323,6 +1348,61 @@ static void draw_main(void)
 
 static void start_mode(int m);
 
+/* GNSS: what linht-gnssd knows, read once a second while this is open */
+static void draw_gnss(void)
+{
+    char a[24];
+
+    header("GNSS");
+    if (!gns.ok) {
+        kv(0, false, "Receiver", C_BAD, "no linht-gnssd");
+        footer("ESC back", NULL);
+        return;
+    }
+    if (!strcmp(gns.power, "standby")) {
+        kv(0, false, "Receiver", C_DIM, "off");
+        text(2, 14 + 12 * 2, C_DIM, "Turn it on in Setup.");
+        footer("ESC back", NULL);
+        return;
+    }
+    bool fix = gnss_fix();
+    /* the time of day of the ISO 8601 UTC, "2026-12-05T08:12:34Z" */
+    const char *tp = strchr(gns.utc, 'T');
+    kv(0, false, "Fix", fix ? C_OK : C_WARN, "%s  %.8s", gns.fix, tp ? tp + 1 : "--");
+    if (fix && !isnan(gns.lat)) {
+        kv(1, false, "Latitude", C_VAL, "%.5f %c", fabs(gns.lat), gns.lat < 0 ? 'S' : 'N');
+        kv(2, false, "Longitude", C_VAL, "%.5f %c", fabs(gns.lon), gns.lon < 0 ? 'W' : 'E');
+    } else {
+        kv(1, false, "Latitude", C_DIM, "--");
+        kv(2, false, "Longitude", C_DIM, "--");
+    }
+    if (fix && !isnan(gns.alt))
+        kv(3, false, "Altitude", C_VAL, "%.0f m", gns.alt);
+    else
+        kv(3, false, "Altitude", C_DIM, "--");
+    if (fix && !isnan(gns.speed)) {
+        if (isnan(gns.course))
+            snprintf(a, sizeof(a), "%.1f km/h", gns.speed * 3.6);
+        else
+            snprintf(a, sizeof(a), "%.1f km/h %03.0f", gns.speed * 3.6, gns.course);
+        kv(4, false, "Speed", C_VAL, "%s", a);
+    } else {
+        kv(4, false, "Speed", C_DIM, "--");
+    }
+    kv(5, false, "Satellites", C_VAL, "%.0f / %.0f", gns.used, gns.inview);
+    if (isnan(gns.hdop))
+        snprintf(a, sizeof(a), "--");
+    else
+        snprintf(a, sizeof(a), "%.1f", gns.hdop);
+    if (isnan(gns.cno))
+        kv(6, false, "HDOP, C/N0", C_VAL, "%s  --", a);
+    else
+        kv(6, false, "HDOP, C/N0", C_VAL, "%s  %.0f", a, gns.cno);
+    kv(7, false, "Antenna", !strcmp(gns.ant, "OPEN") || !strcmp(gns.ant, "SHORT") ? C_WARN : C_VAL,
+       "%s", gns.ant[0] ? gns.ant : "--");
+    footer("ESC back", NULL);
+}
+
 /*
  * SPECTRUM: the receive spectrum around st.f_spec. The menu takes the
  * SX1255 as for FM and SSB (zmq_proxy stopped, receive only), the span is
@@ -1356,6 +1436,7 @@ static void spec_restart(void)
 {
     spec_stop();
     rf_rx_config(st.f_spec, spans[span_idx].rate);
+    rx_agc_reapply(&agc);
     spec_have = false;
     if (spec_start(span_idx) != 0)
         say("receiver busy");
@@ -1465,6 +1546,9 @@ static void draw_spec(void)
     header("SPECTRUM");
     if (spec_take(spec_db)) {
         float sorted[SPEC_W];
+        /* the level at the input: the AGC's reduction added back */
+        for (int c = 0; c < SPEC_W; c++)
+            spec_db[c] += rx_agc_reduction(&agc);
         memcpy(sorted, spec_db, sizeof(sorted));
         qsort(sorted, SPEC_W, sizeof(float), cmp_float);
         float med = sorted[SPEC_W / 2];
@@ -1486,6 +1570,10 @@ static void draw_spec(void)
         snprintf(t, sizeof(t), "%ld.%04ld %s", st.f_spec / 1000000, st.f_spec / 100 % 10000,
                  spans[span_idx].name);
         text(2, 14, C_VAL, t);
+        if (rx_agc_reduction(&agc) > 0) {
+            snprintf(t, sizeof(t), "AGC -%.0f", rx_agc_reduction(&agc));
+            rtext(158, 14, C_WARN, t);
+        }
     }
     if (spec_have) {
         /* grid: every 10 dB of the scale, dotted */
@@ -1520,14 +1608,14 @@ static void draw_spec(void)
  * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
  * setting at its start.
  */
-enum { SU_GNSS, SU_DISP, SU_KBD, SU_BRIGHT, SU_N };
+enum { SU_GNSS, SU_DISP, SU_KBD, SU_BRIGHT, SU_AGC, SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
 static const int su_bright[] = { 32, 64, 128, 192, 255 };
 
 static struct {
-    bool gnss, kbd;
+    bool gnss, kbd, agc;
     int disp, bright; /* indices into su_disp, su_bright */
-    bool gnss0, kbd0;
+    bool gnss0, kbd0, agc0;
     int disp0, bright0;
     int sel;
 } su;
@@ -1552,6 +1640,8 @@ static void setup_open(void)
     su.disp = su_nearest(su_disp, 7, (int)yaml_num(d, "timeout", 15));
     su.kbd = !(k && yaml_first(k, "backlight", v, sizeof(v)) && !strcmp(v, "false"));
     su.bright = su_nearest(su_bright, 5, (int)yaml_num(k, "brightness", 255));
+    su.agc = agc.enabled;
+    su.agc0 = su.agc;
     su.gnss0 = su.gnss;
     su.disp0 = su.disp;
     su.kbd0 = su.kbd;
@@ -1594,9 +1684,21 @@ static void setup_save(void)
         snprintf(v, sizeof(v), "%d", su_bright[su.bright]);
         ok &= yaml_set_sub("keyboard", "brightness", v, "#0..255") == 0;
     }
+    if (su.agc != su.agc0) {
+        ok &= yaml_set_sub("rx_agc", "enabled", su.agc ? "true" : "false",
+                           "#receive AGC, false keeps the gains above") == 0;
+        /* off: back to the gains of the settings */
+        agc.enabled = true;
+        if (rf_open)
+            rx_agc_set(&agc, 0);
+        else
+            agc.i = 0;
+        agc.enabled = su.agc;
+    }
     kbd_backlight_config(su.kbd, su_bright[su.bright]);
     lcd_backlight(true); /* the keypad with its new brightness */
-    if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0)
+    if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0 ||
+        su.agc != su.agc0)
         say(ok ? "saved" : "saving failed");
 }
 
@@ -1610,6 +1712,7 @@ static void keys_setup(enum key k)
         switch (su.sel) {
         case SU_GNSS: su.gnss = !su.gnss; break;
         case SU_KBD: su.kbd = !su.kbd; break;
+        case SU_AGC: su.agc = !su.agc; break;
         case SU_DISP: su.disp = su.disp + d < 0 ? 0 : su.disp + d > 6 ? 6 : su.disp + d; break;
         case SU_BRIGHT: su.bright = su.bright + d < 0 ? 0 : su.bright + d > 4 ? 4 : su.bright + d; break;
         }
@@ -1630,6 +1733,7 @@ static void draw_setup(void)
     kv(SU_KBD, su.sel == SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "%s", su.kbd ? "on" : "off");
     kv(SU_BRIGHT, su.sel == SU_BRIGHT, "Keypad brightness", C_VAL, "%d%%",
        su_bright[su.bright] * 100 / 255);
+    kv(SU_AGC, su.sel == SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "%s", su.agc ? "on" : "off");
     footer("</> change  ESC save", NULL);
 }
 
@@ -1639,6 +1743,11 @@ static void open_cell(int i)
     case 0:
         sel_mode = st.mode;
         scr = S_MODES;
+        break;
+    case 3:
+        gns.detail = true;
+        refresh_live(); /* the values at once, not after a second */
+        scr = S_GNSS;
         break;
     case 4:
         spec_open();
@@ -2211,6 +2320,12 @@ int main(void)
             case S_TSET: keys_tset(k); break;
             case S_SETUP: keys_setup(k); break;
             case S_SPEC: keys_spec(k); break;
+            case S_GNSS:
+                if (k == K_ESC) {
+                    gns.detail = false;
+                    scr = S_MAIN;
+                }
+                break;
             }
         }
         if (lit && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
@@ -2223,6 +2338,8 @@ int main(void)
         }
         rx_poll();
         tetra_poll();
+        if (rf_open)
+            rx_agc_poll(&agc);
         if (scr == S_TWRITE)
             sms_tick(&tsms, mono_ms());
         /* the TETRA program ended: back from its message screens */
@@ -2247,6 +2364,7 @@ int main(void)
         case S_TSET: draw_tset(); break;
         case S_SETUP: draw_setup(); break;
         case S_SPEC: draw_spec(); break;
+        case S_GNSS: draw_gnss(); break;
         }
         EndDrawing();
         if (first_frame) {

@@ -6,7 +6,7 @@ PREFIX ?= /usr
 
 all: linht-menu
 
-linht-menu: menu.c keypad.c keypad.h lcd_backlight.h font6x12.h spectrum.c spectrum.h ../tests/gui_test/sms_edit.c ../tests/gui_test/sms_edit.h
+linht-menu: menu.c keypad.c keypad.h lcd_backlight.h font6x12.h spectrum.c spectrum.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../tests/gui_test/sms_edit.c ../tests/gui_test/sms_edit.h
 	$(CC) $(CFLAGS) -I../tests/gui_test -o $@ menu.c keypad.c spectrum.c ../tests/gui_test/sms_edit.c -lt9 -lraylib -lsystemd -lsqlite3 -lsx1255 -llinht-ctrl -lasound -lpthread -lm
 
 install: all

@@ -14,6 +14,7 @@
  * the middle keeps its level.
  */
 #include "spectrum.h"
+#include "../rxagc/rx_level.h"
 
 #include <alsa/asoundlib.h>
 #include <complex.h>
@@ -100,6 +101,7 @@ static void *reader(void *arg)
         }
         if (got < N)
             break;
+        rx_level_feed("spectrum", raw, N); /* for the AGC */
         if (first) {
             for (unsigned i = 0; i < N; i++)
                 dc += (raw[2 * i] + I * (double)raw[2 * i + 1]) / 2147483648.0;

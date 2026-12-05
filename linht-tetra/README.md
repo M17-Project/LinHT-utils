@@ -20,6 +20,9 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
   the PA is off for about 70 % of a call. It costs about 2 dB of adjacent
   channel power in the bursts: the predistortion was measured with the PA
   on all the time.
+- Receive AGC (rx_agc.h of LinHT-utils/rxagc): the gains of -l, -p and -a
+  are the most sensitive step, the AGC takes gain away when the samples
+  near full scale and gives it back slowly. -G turns it off.
 - Option -W takes the speech from a file (raw 16-bit, 8 kHz, mono) instead
   of the microphone, for tests. The microphone goes through a 200 Hz
   high-pass, received speech is played 6 dB louder.

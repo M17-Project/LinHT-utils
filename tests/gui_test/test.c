@@ -24,6 +24,7 @@
 
 #include "font6x12.h"
 #include "lcd_backlight.h"
+#include "../../rxagc/rx_agc.h"
 #include "sms_edit.h"
 #include <arpa/inet.h>
 #include <sx1255.h>
@@ -341,7 +342,7 @@ static const Color C_BAD = {255, 60, 50, 255};
 
 static Font fu_font;
 static int batt_soc = -1;		  // state of charge, -1 unknown
-static int gnss_state;			  // 0 off or unknown, 1 no fix, 2 fix
+static int gnss_state;			  // -1 standby (GNSS off), 0 unknown, 1 no fix, 2 fix
 static time_t last_str_t;		  // when the last stream frame came
 #ifndef TX_MAX_S
 #define TX_MAX_S 180			  // longest transmission, a stuck PTT ends here
@@ -439,6 +440,9 @@ static void fu_header(const char *title)
 		fu_rtext(bx, 0, C_DIM, "--");
 		bx -= 2 * FW;
 	}
+	// no icon while GNSS is off (standby), as in linht-menu
+	if (gnss_state < 0)
+		return;
 	Color sc = gnss_state == 2 ? C_OK : gnss_state == 1 ? C_WARN : C_DIM;
 	for (int r = 0; r < 10; r++)
 		for (int c = 0; c < 10; c++)
@@ -452,7 +456,7 @@ static void fu_footer(Color bar, Color c, const char *hint)
 	fu_text(2, 116, c, hint);
 }
 
-// GNSS state from linht-gnssd: 0 off or unknown, 1 no fix, 2 fix
+// GNSS state from linht-gnssd: -1 standby (off in Setup), 0 unknown, 1 no fix, 2 fix
 static int gnss_state_read(void)
 {
 	sd_bus_error err = SD_BUS_ERROR_NULL;
@@ -476,8 +480,8 @@ static int gnss_state_read(void)
 		sd_bus_error_free(&err);
 		if (st == 1 && sd_bus_get_property_string(sys_bus, "org.m17project.linht.Gnss1",
 				"/org/m17project/linht/Gnss1", "org.m17project.linht.Gnss1",
-				"PowerState", &err, &pwr) >= 0 && pwr && !strcmp(pwr, "off"))
-			st = 0;
+				"PowerState", &err, &pwr) >= 0 && pwr && !strcmp(pwr, "standby"))
+			st = -1;
 	}
 	sd_bus_error_free(&err);
 	free(fix);
@@ -1703,6 +1707,37 @@ static int bl_state;			// 0 not lit yet, 1 on, 2 off by the timeout
 static time_t bl_last;			// the last key or message
 static uint8_t bl_timeout = 15; // seconds
 
+// The receive AGC: zmq_proxy reports the level, this program holds the chip.
+static struct rx_agc agc;
+
+// "enabled" of the rx_agc block of settings.yaml, on unless it says false
+static bool agc_enabled(void)
+{
+	FILE *f = fopen(settings_file, "r");
+	char line[256];
+	bool in = false, on = true;
+
+	if (!f)
+		return true;
+	while (fgets(line, sizeof(line), f))
+	{
+		char *k = line;
+		while (*k == ' ')
+			k++;
+		if (!strncmp(k, "rx_agc:", 7))
+			in = true;
+		else if (in && k - line <= 2 && *k != '#' && *k != '\n' && *k != '\r')
+			in = false;
+		else if (in && !strncmp(k, "enabled:", 8))
+		{
+			on = !strstr(k + 8, "false");
+			break;
+		}
+	}
+	fclose(f);
+	return on;
+}
+
 // a key or a message: true if it only woke the display
 static bool bl_wake(void)
 {
@@ -1866,6 +1901,10 @@ int main(void)
 	linht_ctrl_tx_rx_switch_set(false);
 
 	fprintf(stderr, "SX1255 setup finished\n");
+
+	// the gains above are the most sensitive step of the AGC
+	rx_agc_init(&agc, agc_enabled(), lna_gain, pga_gain, atten_0, atten_1);
+	rx_agc_reapply(&agc);
 
 	// initialize text message database
 	if (db_init(&msg_db, db_path) != 0)
@@ -2244,6 +2283,10 @@ int main(void)
 		// check if ESC button has been pressed for at least 5 seconds
 		if (esc_pressed && time(NULL) - esc_start >= 5)
 			break;
+
+		// receive AGC, still during the own transmission
+		rx_agc_hold(&agc, vfo_a_tx);
+		rx_agc_poll(&agc);
 
 		// display and keypad dark after the timeout without a key
 		if (bl_state == 1 && bl_timeout > 0 && mono_s() - bl_last >= bl_timeout)

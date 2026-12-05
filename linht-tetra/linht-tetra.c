@@ -46,6 +46,7 @@
 #include "dem.h"
 #include "mod.h"
 #include "slots.h"
+#include "../rxagc/rx_agc.h"
 
 #define SPI_DEV "/dev/spidev0.0"
 #define GPIO_CHIP "/dev/gpiochip0"
@@ -67,6 +68,7 @@ static struct {
     bool tone;
     bool nocal; /* no LO leakage calibration before TX */
     bool nogate; /* DMO: board PA on between bursts too */
+    bool noagc;  /* the gains of -l -p -a, no receive AGC */
     const char *wav; /* speech from a file instead of the microphone */
 } cfg = {
     /* MNI 260-1717, group 1000, speech in timeslot 2. The ISSI (by
@@ -319,6 +321,7 @@ static void *speaker(void *arg)
 
 /* ---- receiver --------------------------------------------------------- */
 
+static struct rx_agc agc; /* used by the receive thread only */
 static struct tetra_tmo_rx tmo;
 static struct tetra_dmo_rx dmo;
 static struct tetra_speech_ws speech_ws;
@@ -419,6 +422,8 @@ static void *rx_thread(void *arg)
     oa_dec_init(&voice, &oa_tables_tetra);
     rx_frames = rx_bad = 0;
     talker = 0;
+    /* a transmission resets the chip: the AGC's gains again */
+    rx_agc_reapply(&agc);
     if (p)
         snd_pcm_start(p);
     while (p && d && atomic_load(&rx_run)) {
@@ -436,6 +441,8 @@ static void *rx_thread(void *arg)
             snd_pcm_start(p);
             continue;
         }
+        rx_level_feed("linht-tetra", raw, (unsigned)n);
+        rx_agc_poll(&agc); /* this thread alone touches the gains while receiving */
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
             float complex v = (raw[2 * i] + I * (float)raw[2 * i + 1]) / 2147483648.f;
 
@@ -1200,12 +1207,13 @@ static void usage(const char *p)
     fprintf(stderr,
             "usage: %s [-m tmo|dmo] [-f hz] [-c mcc:mnc:cc] [-u ssi] [-g gssi] [-t 2..4]\n"
             "          [-M mixer_db] [-A amplitude] [-C tx_cal.yaml]\n"
-            "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T] [-W file] [-K] [-P]\n"
+            "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T] [-W file] [-K] [-P] [-G]\n"
             "  -u  own ISSI, without it nothing is transmitted\n"
             "  -t  TMO speech timeslot, 2 to 4\n"
             "  -T  1 kHz tone instead of the microphone\n"
             "  -K  no LO leakage calibration before each transmission\n"
             "  -P  DMO: keep the board PA on between bursts\n"
+            "  -G  no receive AGC: the gains of -l, -p and -a stay\n"
             "  -W  speech from a file (raw 16-bit 8 kHz mono, looped), for tests\n",
             p);
     exit(2);
@@ -1219,7 +1227,7 @@ int main(int argc, char **argv)
     bool go = true;
     pthread_t wt, st, kt;
 
-    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPt:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:")) != -1) {
         unsigned a, b, c;
 
         switch (opt) {
@@ -1250,6 +1258,7 @@ int main(int argc, char **argv)
         case 'T': cfg.tone = true; break;
         case 'K': cfg.nocal = true; break;
         case 'P': cfg.nogate = true; break;
+        case 'G': cfg.noagc = true; break;
         case 'W': cfg.wav = optarg; break;
         default: usage(argv[0]);
         }
@@ -1273,6 +1282,8 @@ int main(int argc, char **argv)
         linht_ctrl_atten_set(1, cfg.atten0);
         linht_ctrl_atten_set(2, cfg.atten1);
     }
+    /* -l, -p and -a are the most sensitive gains of the AGC */
+    rx_agc_init(&agc, !cfg.noagc, cfg.lna, cfg.pga, cfg.atten0, cfg.atten1);
     atomic_store(&beat_main, now_s());
     if (pthread_create(&wt, NULL, watchdog, NULL) != 0 ||
         pthread_create(&st, NULL, speaker, NULL) != 0 ||

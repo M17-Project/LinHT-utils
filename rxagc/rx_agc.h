@@ -1,0 +1,195 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * rx_agc.h: the receive AGC of the LinHT. It runs in the program that holds
+ * the SX1255 and the attenuators (linht-tetra, linht-menu, gui_test): the
+ * libraries keep their GPIO lines while a program runs, so no other program
+ * can set the gains. The level comes from rx_level.h, from whichever program
+ * reads the samples (for M17 that is zmq_proxy, while gui_test holds the
+ * chip).
+ *
+ * The gains of settings.yaml are the most sensitive setting. The AGC takes
+ * gain away in this order: PGA in 2 dB steps, LNA in 6 dB steps, then the
+ * first and the second attenuator in 2 dB steps up to 31.5 dB, and gives it
+ * back in the reverse order.
+ *
+ * Above -3 dBFS it takes 6 dB at once, above -6 dBFS 2 dB, then it waits
+ * 300 ms for the buffered samples to pass. After 2 s below -30 dBFS it gives
+ * one step back. Without fresh levels (nothing reads, a transmission) it
+ * holds. Its state is in /run/linht/rx-agc for the screens.
+ *
+ * Header only: include it in one source file of the program, link
+ * libsx1255 and liblinht-ctrl (the program does already).
+ */
+#ifndef LINHT_RX_AGC_H
+#define LINHT_RX_AGC_H
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+
+#include <liblinht-ctrl.h>
+#include <sx1255.h>
+
+#include "rx_level.h"
+
+#define RX_AGC_STATE RX_LEVEL_DIR "/rx-agc"
+#define RX_AGC_MAX_STEPS 80
+#define RX_AGC_HIGH -3.0f   /* dBFS: take 6 dB */
+#define RX_AGC_TOP -6.0f    /* dBFS: take 2 dB */
+#define RX_AGC_LOW -30.0f   /* dBFS: below it for RX_AGC_RELEASE_S, give a step */
+#define RX_AGC_RELEASE_S 2.0
+#define RX_AGC_SETTLE_S 0.3 /* after a change: the buffered samples pass */
+
+struct rx_agc_gain {
+    int lna, pga;       /* dB as libsx1255 takes them */
+    double att0, att1;  /* dB */
+    float red;          /* reduction from the most sensitive step, dB */
+};
+
+struct rx_agc {
+    bool enabled, hold, applied;
+    struct rx_agc_gain step[RX_AGC_MAX_STEPS];
+    int n, i;                 /* steps, the current one */
+    const struct rx_level *lvl;
+    uint32_t seen;            /* sequence of the last level used */
+    double settle, low_since, written;
+    float peak;
+    char who[16];
+};
+
+/* the steps from the most sensitive gains (settings.yaml) down */
+static inline void rx_agc_init(struct rx_agc *a, bool enabled, int lna, int pga, double att0,
+                               double att1)
+{
+    struct rx_agc_gain g = { lna, pga, att0, att1, 0 };
+    float red = 0;
+
+    memset(a, 0, sizeof(*a));
+    a->enabled = enabled;
+    a->step[a->n++] = g;
+    while (a->n < RX_AGC_MAX_STEPS) {
+        float d;
+        if (g.pga >= 2) {
+            g.pga -= 2;
+            d = 2;
+        } else if (g.lna >= 6) {
+            g.lna -= 6;
+            d = 6;
+        } else if (g.att0 <= 29.5) {
+            g.att0 += 2;
+            d = 2;
+        } else if (g.att1 <= 29.5) {
+            g.att1 += 2;
+            d = 2;
+        } else {
+            break;
+        }
+        red += d;
+        g.red = red;
+        a->step[a->n++] = g;
+    }
+}
+
+static inline void rx_agc_set(struct rx_agc *a, int i)
+{
+    const struct rx_agc_gain *g = &a->step[i];
+    const struct rx_agc_gain *o = &a->step[a->i];
+
+    if (!a->applied || g->lna != o->lna)
+        sx1255_set_lna_gain((uint8_t)g->lna);
+    if (!a->applied || g->pga != o->pga)
+        sx1255_set_pga_gain((uint8_t)g->pga);
+    if (!a->applied || g->att0 != o->att0)
+        linht_ctrl_atten_set(1, g->att0);
+    if (!a->applied || g->att1 != o->att1)
+        linht_ctrl_atten_set(2, g->att1);
+    a->i = i;
+    a->applied = true;
+}
+
+/* after a reset of the chip, or a program that set its own gains */
+static inline void rx_agc_reapply(struct rx_agc *a)
+{
+    if (!a->enabled)
+        return;
+    a->applied = false;
+    rx_agc_set(a, a->i);
+}
+
+/* during the program's own transmission: no change, and after it the
+ * levels of the buffered samples from the transmission are not used */
+static inline void rx_agc_hold(struct rx_agc *a, bool hold)
+{
+    if (a->hold && !hold)
+        a->settle = rx_level_now() + RX_AGC_SETTLE_S;
+    a->hold = hold;
+}
+
+/* reduction now, dB: the screens add it back to show the input level */
+static inline float rx_agc_reduction(const struct rx_agc *a)
+{
+    return a->enabled ? a->step[a->i].red : 0;
+}
+
+static inline void rx_agc_write_state(struct rx_agc *a, double now)
+{
+    const struct rx_agc_gain *g = &a->step[a->i];
+    FILE *f;
+
+    a->written = now;
+    f = fopen(RX_AGC_STATE ".tmp", "w");
+    if (!f)
+        return;
+    fprintf(f, "enabled %d\nreduction %.0f\nlna %d\npga %d\natt0 %.1f\natt1 %.1f\npeak %.1f\nwho %s\n",
+            a->enabled, (double)rx_agc_reduction(a), g->lna, g->pga, g->att0, g->att1,
+            (double)a->peak, a->who);
+    fclose(f);
+    rename(RX_AGC_STATE ".tmp", RX_AGC_STATE);
+}
+
+/* call it often (10 to 50 times a second): true when the gains changed */
+static inline bool rx_agc_poll(struct rx_agc *a)
+{
+    struct rx_level l;
+    double now = rx_level_now();
+    int i = a->i;
+
+    if (now - a->written >= 1)
+        rx_agc_write_state(a, now);
+    if (!a->enabled)
+        return false;
+    if (!a->lvl && !(a->lvl = rx_level_map(0)))
+        return false;
+    if (rx_level_read(a->lvl, &l) != 0 || l.seq == a->seen)
+        return false;
+    a->seen = l.seq;
+    if (a->hold || now - l.mono > 0.5 || now < a->settle) {
+        a->low_since = 0;
+        return false;
+    }
+    a->peak = l.peak_dbfs;
+    snprintf(a->who, sizeof(a->who), "%s", l.who);
+    if (l.peak_dbfs > RX_AGC_TOP) {
+        float want = a->step[i].red + (l.peak_dbfs > RX_AGC_HIGH ? 6 : 2);
+        while (i < a->n - 1 && a->step[i].red < want)
+            i++;
+        a->low_since = 0;
+    } else if (l.peak_dbfs < RX_AGC_LOW) {
+        if (!a->low_since)
+            a->low_since = now;
+        else if (now - a->low_since >= RX_AGC_RELEASE_S && i > 0) {
+            i--;
+            a->low_since = now;
+        }
+    } else {
+        a->low_since = 0;
+    }
+    if (i == a->i)
+        return false;
+    rx_agc_set(a, i);
+    a->settle = now + RX_AGC_SETTLE_S;
+    rx_agc_write_state(a, now);
+    return true;
+}
+
+#endif

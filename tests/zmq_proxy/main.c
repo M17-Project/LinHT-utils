@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "../../rxagc/rx_level.h" /* the level for the AGC of the chip holder */
 #include <stdint.h>
 #include <string.h>
 #include <signal.h>
@@ -344,6 +345,7 @@ int main(void)
 				continue;
 			}
 
+			rx_level_feed("zmq_proxy", rx_buff, ZMQ_LEN / 2);
 			zmq_send(zmq_pub, (uint8_t*)rx_buff,
 					 ZMQ_LEN * sizeof(*rx_buff),
 					 ZMQ_DONTWAIT);
