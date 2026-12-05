@@ -41,6 +41,7 @@
 #include <unistd.h>
 
 #include <raylib.h>
+#include <rlgl.h> /* rlDrawRenderBatchActive: the screenshot */
 #include <sqlite3.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-daemon.h>
@@ -98,23 +99,51 @@ static const Color C_GRID = { 70, 70, 70, 255 };
 
 static Font font;
 
+/* glyphs beyond ASCII (Latin-1, Latin Extended-A, Cyrillic with the
+ * Ukrainian letters), after those of font6x12.h: dev/font_ext.py */
+#include "font6x12_ext.h"
+#define extra_glyphs font6x12_ext
+#define EXTRA_N FONT6X12_EXT_N
+
+/*
+ * One glyph for every code point from 32 to FONT_LAST, in order: raylib
+ * built without SUPPORT_UNORDERED_CHARSET takes the glyph of a code point at
+ * index cp - 32, with it it searches. The ones no font has stay blank.
+ * The atlas is a grid, 64 glyphs a row: one long row would be too wide for
+ * a texture.
+ */
+#define FONT_LAST 0x491 /* the last code point: Cyrillic small ghe with upturn */
+#define FONT_N (FONT_LAST - FU_FONT_FIRST + 1)
+#define ATLAS_COLS 64
+
 static Font make_bitmap_font(void)
 {
     Font f;
-    Image atlas = GenImageColor(FW * FU_FONT_COUNT, FH, BLANK);
+    const int rows_n = (FONT_N + ATLAS_COLS - 1) / ATLAS_COLS;
+    Image atlas = GenImageColor(FW * ATLAS_COLS, FH * rows_n, BLANK);
+    static const unsigned char blank[FU_FONT_H];
 
     memset(&f, 0, sizeof(f));
     f.baseSize = FH;
-    f.glyphCount = FU_FONT_COUNT;
-    f.glyphs = MemAlloc(FU_FONT_COUNT * sizeof(GlyphInfo));
-    f.recs = MemAlloc(FU_FONT_COUNT * sizeof(Rectangle));
-    for (int i = 0; i < FU_FONT_COUNT; i++) {
+    f.glyphCount = FONT_N;
+    f.glyphs = MemAlloc(FONT_N * sizeof(GlyphInfo));
+    f.recs = MemAlloc(FONT_N * sizeof(Rectangle));
+    for (int i = 0; i < FONT_N; i++) {
+        int cp = FU_FONT_FIRST + i;
+        const unsigned char *rows = blank;
+        if (i < FU_FONT_COUNT)
+            rows = fu_font6x12[i];
+        else
+            for (int k = 0; k < EXTRA_N; k++)
+                if (extra_glyphs[k].cp == cp)
+                    rows = extra_glyphs[k].rows;
+        int ax = (i % ATLAS_COLS) * FW, ay = (i / ATLAS_COLS) * FH;
         for (int y = 0; y < FH; y++)
             for (int x = 0; x < FW; x++)
-                if (fu_font6x12[i][y] & (0x80 >> x))
-                    ImageDrawPixel(&atlas, i * FW + x, y, WHITE);
-        f.recs[i] = (Rectangle){ (float)(i * FW), 0, FW, FH };
-        f.glyphs[i].value = FU_FONT_FIRST + i;
+                if (rows[y] & (0x80 >> x))
+                    ImageDrawPixel(&atlas, ax + x, ay + y, WHITE);
+        f.recs[i] = (Rectangle){ (float)ax, (float)ay, FW, FH };
+        f.glyphs[i].value = cp;
         f.glyphs[i].advanceX = FW;
         f.glyphs[i].image = ImageFromImage(atlas, f.recs[i]);
     }
@@ -124,9 +153,27 @@ static Font make_bitmap_font(void)
     return f;
 }
 
+/* what the font has, '?' for the rest (code points past FONT_LAST, broken
+ * UTF-8): no glyph index outside the font, received text can hold anything */
 static void text_s(int x, int y, int scale, Color c, const char *s)
 {
-    DrawTextEx(font, s, (Vector2){ (float)x, (float)y }, (float)(FH * scale), 0, c);
+    char b[512];
+    size_t o = 0;
+
+    while (*s && o + 5 < sizeof(b)) {
+        int n = 0, cp = GetCodepoint(s, &n);
+        if (n <= 0)
+            n = 1;
+        if (cp < FU_FONT_FIRST || cp > FONT_LAST) {
+            b[o++] = '?';
+        } else {
+            memcpy(b + o, s, (size_t)n);
+            o += (size_t)n;
+        }
+        s += n;
+    }
+    b[o] = '\0';
+    DrawTextEx(font, b, (Vector2){ (float)x, (float)y }, (float)(FH * scale), 0, c);
 }
 
 static void text(int x, int y, Color c, const char *s)
@@ -134,14 +181,49 @@ static void text(int x, int y, Color c, const char *s)
     text_s(x, y, 1, c, s);
 }
 
+/* UTF-8: the next character */
+static const char *utf8_next(const char *s)
+{
+    if (*s)
+        s++;
+    while (((unsigned char)*s & 0xc0) == 0x80)
+        s++;
+    return s;
+}
+
+/* at most max characters of s into d (size bytes), no character cut in half */
+static void utf8_cut(char *d, size_t size, const char *s, int max)
+{
+    const char *e = s;
+
+    for (int n = 0; *e && n < max; n++) {
+        const char *x = utf8_next(e);
+        if ((size_t)(x - s) >= size)
+            break;
+        e = x;
+    }
+    memcpy(d, s, (size_t)(e - s));
+    d[e - s] = '\0';
+}
+
+/* characters, not bytes: the degree sign is two bytes of UTF-8 */
+static int text_len(const char *s)
+{
+    int n = 0;
+
+    for (; *s; s++)
+        n += ((unsigned char)*s & 0xc0) != 0x80;
+    return n;
+}
+
 static void rtext(int xr, int y, Color c, const char *s)
 {
-    text(xr - FW * (int)strlen(s), y, c, s);
+    text(xr - FW * text_len(s), y, c, s);
 }
 
 static void ctext(int y, Color c, const char *s)
 {
-    text((W - FW * (int)strlen(s)) / 2, y, c, s);
+    text((W - FW * text_len(s)) / 2, y, c, s);
 }
 
 static void rect(int x, int y, int w, int h, Color c)
@@ -843,7 +925,7 @@ static struct {
     bool tx, locked;
     float level, offset; /* TETRA: the received carrier against the LO, Hz */
     int mode;            /* the mode it was started for */
-    char info[4][27];  /* cell or channel, call, talker, text or error */
+    char info[4][64];  /* cell or channel, call, talker, text or error: 26 characters, UTF-8 */
     long issi, gssi;   /* own identity and the default group */
     char sending[SMS_MAX + 1]; /* text message on its way */
     long sending_dst;
@@ -1264,7 +1346,11 @@ static void m17_line(char *l)
         tt.call_t = now_s();
     } else if (sscanf(l, "TEXT %15s > %15s %n", a, b, &n) == 2 && n > 0) {
         msg_store("M17", a, b, l + n, false);
-        snprintf(tt.info[3], sizeof(tt.info[3]), "%.9s: %.15s", a, l + n);
+        {
+            char pv[48];
+            utf8_cut(pv, sizeof(pv), l + n, 15);
+            snprintf(tt.info[3], sizeof(tt.info[3]), "%.9s: %s", a, pv);
+        }
         say("message received");
     } else if (!strncmp(l, "SENT ", 5)) {
         bool ok = strstr(l, " ok") != NULL;
@@ -2729,18 +2815,13 @@ static struct {
 } mv;
 static char reply_to[10]; /* an M17 reply: the destination of the next SMS */
 
-/* the font has ASCII only: a UTF-8 character becomes one '?' */
-static void ascii(char *s)
+/* control characters become spaces, UTF-8 stays: the font has Latin and
+ * Cyrillic, text_s draws '?' for what it lacks */
+static void printable(char *s)
 {
-    char *o = s;
-
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p < 0x80)
-            *o++ = (char)(*p < 0x20 ? ' ' : *p);
-        else if (*p >= 0xC0)
-            *o++ = '?';
-    }
-    *o = '\0';
+    for (unsigned char *p = (unsigned char *)s; *p; p++)
+        if (*p < 0x20)
+            *p = ' ';
 }
 
 static bool own_src(const char *proto, const char *src)
@@ -2773,8 +2854,8 @@ static void ml_load(void)
             snprintf(ml[ml_n].proto, sizeof(ml[0].proto), "%.7s", c[0]);
             snprintf(ml[ml_n].src, sizeof(ml[0].src), "%.15s", c[1]);
             snprintf(ml[ml_n].dst, sizeof(ml[0].dst), "%.15s", c[2]);
-            snprintf(ml[ml_n].text, sizeof(ml[0].text), "%.39s", c[3]);
-            ascii(ml[ml_n].text);
+            utf8_cut(ml[ml_n].text, sizeof(ml[0].text), c[3], 39);
+            printable(ml[ml_n].text);
             ml[ml_n].read = sqlite3_column_int(q, 4) != 0;
             ml[ml_n].ts = sqlite3_column_int64(q, 5);
             ml[ml_n].sent = own_src(ml[ml_n].proto, ml[ml_n].src);
@@ -2821,7 +2902,7 @@ static bool mv_open(int id)
             snprintf(mv.src, sizeof(mv.src), "%.15s", c[1]);
             snprintf(mv.dst, sizeof(mv.dst), "%.15s", c[2]);
             snprintf(mv.text, sizeof(mv.text), "%s", c[3]);
-            ascii(mv.text);
+            printable(mv.text);
             mv.ts = sqlite3_column_int64(q, 4);
             mv.sent = own_src(mv.proto, mv.src);
             mv.scroll = 0;
@@ -2890,7 +2971,7 @@ static void draw_msgs(void)
         const typeof(ml[0]) *it = &ml[i - 1];
         snprintf(line, sizeof(line), "%s%.9s", it->sent ? ">" : "", it->sent ? it->dst : it->src);
         text(2, y, it->read ? C_DIM : C_WARN, line);
-        snprintf(line, sizeof(line), "%.15s", it->text);
+        utf8_cut(line, sizeof(line), it->text, 15);
         text(2 + 11 * FW, y, i == ml_sel || !it->read ? C_TXT : C_DIM, line);
     }
     footer(ml_sel ? "ENT read  P1 del  ESC" : "ENT write  ESC back", NULL);
@@ -2902,22 +2983,26 @@ static int wrap(const char *t, int first, int rows, int y0)
     const int cols = 26;
     const char *p = t;
     int line = 0;
-    char b[32];
+    char b[26 * 4 + 1];
 
     while (*p) {
         while (*p == ' ')
             p++;
         if (!*p)
             break;
-        int n = (int)strcspn(p, "\n");
-        if (n > cols) {
-            int k = cols;
-            while (k > 0 && p[k] != ' ')
-                k--;
-            n = k > 0 ? k : cols;
+        /* cols characters at most (UTF-8), broken at the last space */
+        const char *e = p, *sp = NULL;
+        for (int c = 0; *e && *e != '\n' && c < cols; c++) {
+            if (*e == ' ')
+                sp = e;
+            e = utf8_next(e);
         }
+        if (*e && *e != '\n' && *e != ' ' && sp)
+            e = sp;
+        int n = (int)(e - p);
         if (line >= first && line < first + rows) {
-            snprintf(b, sizeof(b), "%.*s", n, p);
+            utf8_cut(b, sizeof(b), p, n); /* n bytes hold at most n characters */
+            b[n < (int)sizeof(b) ? n : (int)sizeof(b) - 1] = '\0';
             text(2, y0 + 12 * (line - first), C_TXT, b);
         }
         line++;
@@ -2935,9 +3020,13 @@ static void draw_msg(void)
     header(mv.proto[0] == 'T' ? "SDS" : "SMS");
     when(mv.ts, w, sizeof(w));
     kv(0, false, mv.sent ? "To" : "From", C_VAL, "%s", mv.sent ? mv.dst : mv.src);
-    kv(1, false, mv.sent ? "Sent" : "To", C_DIM, "%s", mv.sent ? w : mv.dst);
-    if (!mv.sent)
+    if (mv.sent) {
+        kv(1, false, "Sent", C_DIM, "%s", w);
+    } else { /* the destination left, the time right: not one over the other */
+        text(2, 14 + 12, C_DIM, "To");
+        text(2 + 3 * FW, 14 + 12, C_DIM, mv.dst);
         rtext(158, 14 + 12, C_DIM, w);
+    }
     int lines = wrap(mv.text, 0, 0, 0); /* counted only */
     if (mv.scroll > lines - 6)
         mv.scroll = lines > 6 ? lines - 6 : 0;
@@ -3436,14 +3525,17 @@ static void keys_tsend(enum key k)
 static void draw_lines(const char *t, int row, int rows, Color c, bool cursor)
 {
     const int cols = 26;
-    char buf[SMS_MAX + SMS_WORD_MAX + 4], line[32];
+    char buf[SMS_MAX + SMS_WORD_MAX + 4], line[26 * 4 + 1];
 
     snprintf(buf, sizeof(buf), "%s%s", t, cursor ? "_" : "");
-    int lines = ((int)strlen(buf) + cols - 1) / cols;
+    int lines = (text_len(buf) + cols - 1) / cols;
     int first = lines > rows ? lines - rows : 0;
-    for (int i = first; i < lines; i++) {
-        snprintf(line, sizeof(line), "%.*s", cols, buf + i * cols);
-        text(2, 14 + 12 * (row + i - first), c, line);
+    const char *p = buf;
+    for (int i = 0; i < lines; i++) { /* cols characters a line (UTF-8) */
+        utf8_cut(line, sizeof(line), p, cols);
+        if (i >= first)
+            text(2, 14 + 12 * (row + i - first), c, line);
+        p += strlen(line);
     }
 }
 
@@ -4029,7 +4121,7 @@ static void draw_power(void)
     if (isnan(sysd.cpu_temp))
         kv(7, false, "CPU temp", C_DIM, "--");
     else
-        kv(7, false, "CPU temp", sysd.cpu_temp > 85 ? C_BAD : C_VAL, "%.0f C", sysd.cpu_temp);
+        kv(7, false, "CPU temp", sysd.cpu_temp > 85 ? C_BAD : C_VAL, "%.0f \u00b0C", sysd.cpu_temp);
     footer("ENT change  ESC back", NULL);
 }
 
@@ -4041,6 +4133,31 @@ static void keys_power(enum key k)
     } else if (k == K_ESC) {
         scr = S_MAIN;
     }
+}
+
+/* the busy share of all cores since the last call, from /proc/stat, -1 at
+ * the first call (the SYSTEM screen is drawn once a second) */
+static int cpu_use(void)
+{
+    static unsigned long long pt, pi;
+    unsigned long long v[8] = { 0 }, t = 0;
+    FILE *f = fopen("/proc/stat", "r");
+    int r = -1;
+
+    if (!f)
+        return -1;
+    if (fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3],
+               &v[4], &v[5], &v[6], &v[7]) == 8) {
+        for (int i = 0; i < 8; i++)
+            t += v[i];
+        unsigned long long idle = v[3] + v[4]; /* idle and iowait */
+        if (pt && t > pt)
+            r = (int)(100 * ((t - pt) - (idle - pi)) / (t - pt));
+        pt = t;
+        pi = idle;
+    }
+    fclose(f);
+    return r;
 }
 
 /* SYSTEM: version, uptime, memory, storage, USB network */
@@ -4057,7 +4174,11 @@ static void draw_system(void)
         kv(1, false, "Kernel", C_VAL, "%.14s", u.release);
     if (sysinfo(&si) == 0) {
         kv(2, false, "Uptime", C_VAL, "%ld h %02ld m", si.uptime / 3600, (si.uptime % 3600) / 60);
-        kv(3, false, "Load", C_VAL, "%.2f", si.loads[0] / 65536.0);
+        int cpu = cpu_use();
+        if (cpu >= 0)
+            kv(3, false, "CPU", C_VAL, "%d %%", cpu);
+        else
+            kv(3, false, "CPU", C_DIM, "--");
         kv(4, false, "Memory free", C_VAL, "%lu MB",
            (unsigned long)((si.freeram + si.bufferram) * (uint64_t)si.mem_unit >> 20));
     }
@@ -4083,6 +4204,17 @@ static void on_signal(int s)
     quit = 1;
 }
 
+/* SIGUSR1: the next frame to SHOT_FILE, for docs and remote debugging
+ * (kill -USR1 $(pidof linht-menu)) */
+#define SHOT_FILE "/tmp/linht-menu.png"
+static volatile sig_atomic_t shot;
+
+static void on_shot(int s)
+{
+    (void)s;
+    shot = 1;
+}
+
 static void backlight(bool on)
 {
     lcd_backlight(on);
@@ -4094,6 +4226,7 @@ int main(void)
     signal(SIGINT, on_signal);
     signal(SIGCHLD, SIG_DFL);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGUSR1, on_shot);
     mkdir(RUN_DIR, 0755);
 
     /* a crash while TETRA, FM or SSB ran leaves the proxy stopped */
@@ -4189,7 +4322,9 @@ int main(void)
 
         /* backlight off: nothing drawn, nothing sent to the panel (its SPI
          * traffic is heard by the receiver), the keys are still read */
-        if (!lit && !first_frame) {
+        if (shot)
+            need_draw = true; /* a screenshot wants a frame, lit or not */
+        if (!lit && !first_frame && !shot) {
             usleep(100000); /* not WaitTime: raylib may busy-wait the end of it */
             continue;
         }
@@ -4226,6 +4361,13 @@ int main(void)
         case S_SETUP: draw_setup(); break;
         case S_SPEC: draw_spec(); break;
         case S_GNSS: draw_gnss(); break;
+        }
+        if (shot) {
+            rlDrawRenderBatchActive(); /* raylib draws its batch in EndDrawing */
+            Image im = LoadImageFromScreen();
+            ExportImage(im, SHOT_FILE);
+            UnloadImage(im);
+            shot = 0;
         }
         EndDrawing();
         if (first_frame) {

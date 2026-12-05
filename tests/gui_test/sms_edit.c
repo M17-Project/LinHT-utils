@@ -238,7 +238,7 @@ void sms_view(const sms_edit_t *e, char *out, unsigned size)
 
 const char *sms_mode_name(const sms_edit_t *e)
 {
-	static const char *const name[SMS_MODES] = {"Abc", "abc", "ABC", "123", "T9"};
+	static const char *const name[SMS_MODES] = {"Abc", "abc", "ABC", "123", "T9-EN"};
 
 	return e->mode < SMS_MODES ? name[e->mode] : "?";
 }

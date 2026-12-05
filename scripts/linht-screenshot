@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# linht-screenshot: the screen of linht-menu as a PNG (160x128).
+#   linht-screenshot [FILE]    (default: /tmp/linht-screen-DATE.png)
+# linht-menu saves its next frame to /tmp/linht-menu.png on SIGUSR1, also
+# with the display dark. From a PC:
+#   ssh root@10.17.17.17 linht-screenshot /tmp/s.png && scp root@10.17.17.17:/tmp/s.png .
+set -eu
+out=${1:-/tmp/linht-screen-$(date +%Y%m%d-%H%M%S).png}
+pid=$(pidof linht-menu) || { echo "linht-screenshot: linht-menu is not running" >&2; exit 1; }
+rm -f /tmp/linht-menu.png
+kill -USR1 "$pid"
+i=0
+while [ ! -s /tmp/linht-menu.png ]; do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || { echo "linht-screenshot: no frame from linht-menu" >&2; exit 1; }
+    sleep 0.1
+done
+[ "$out" = /tmp/linht-menu.png ] || mv /tmp/linht-menu.png "$out"
+echo "$out"
