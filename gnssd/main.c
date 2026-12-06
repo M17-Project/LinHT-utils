@@ -241,7 +241,9 @@ static int daemon_run(void)
     if (core.cfg.settings[0])
     {
         core.want_standby = !settings_gnss_enabled(core.cfg.settings);
-        core_log(6, "GNSS %s in %s", core.want_standby ? "off" : "on", core.cfg.settings);
+        core.time_sync = settings_gnss_time_sync(core.cfg.settings);
+        core_log(6, "GNSS %s, time sync %s in %s", core.want_standby ? "off" : "on",
+                 core.time_sync ? "on" : "off", core.cfg.settings);
     }
 
     sigset_t ss;

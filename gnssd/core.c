@@ -55,6 +55,7 @@ void core_init(struct core *c, const struct core_ops *ops, void *ctx)
     c->fix_prev = -1;
     c->valid_prev = -1;
     c->last_pos = -1e9;
+    c->time_sync = 1; /* the settings may switch it off (main.c) */
     ts_init(&c->ts);
     nmea_snapshot(&c->st, 1, c->cfg.stale_s, &c->snap);
 }

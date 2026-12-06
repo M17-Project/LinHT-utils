@@ -2032,8 +2032,8 @@ static void draw_spec(void)
  * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
  * setting at its start.
  */
-enum { SU_GNSS, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_AGC, SU_PPM, SU_TZ, SU_QTH, SU_ALT, SU_CAL,
-       SU_N };
+enum { SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ, SU_QTH, SU_ALT,
+       SU_CAL, SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
 static const int su_bright[] = { 32, 64, 128, 192, 255 };
 
@@ -2043,8 +2043,8 @@ static struct {
     bool gnss0, kbd0, agc0;
     int disp0, bright0;
     int sel;
-    int ppm10, ppm10_0;          /* frequency correction, 0.1 ppm */
-    char ppm_entry[12];          /* a number being typed, for the row sel */
+    bool tsync, tsync0;          /* the clock and RTC set from GNSS (gnss: time_sync) */
+    char ppm_entry[12];          /* a number being typed (the altitude) */
     char loc[10], loc0[10];      /* QTH locator */
     int dbright, dbright0;       /* display brightness, index into su_bright */
     int tz, tz0;                 /* time zone, hours from UTC */
@@ -2107,13 +2107,13 @@ static void setup_open(void)
     char *k = t ? yaml_block(t, "keyboard") : NULL;
 
     su.gnss = g && yaml_first(g, "enabled", v, sizeof(v)) && !strcmp(v, "true");
+    /* on unless switched off, as linht-gnssd reads it */
+    su.tsync = su.tsync0 = !(g && yaml_first(g, "time_sync", v, sizeof(v)) && strcmp(v, "true"));
     su.disp = su_nearest(su_disp, 7, (int)yaml_num(d, "timeout", 15));
     su.kbd = !(k && yaml_first(k, "backlight", v, sizeof(v)) && !strcmp(v, "false"));
     su.bright = su_nearest(su_bright, 5, (int)yaml_num(k, "brightness", 255));
     {
         char *r = t ? yaml_block(t, "rf") : NULL, *q = t ? yaml_block(t, "qth") : NULL;
-        su.ppm10 = (int)lround(yaml_num(r, "freq_corr", 0) * 10);
-        su.ppm10_0 = su.ppm10;
         su.ppm_entry[0] = '\0';
         su.loc[0] = '\0';
         if (q && yaml_first(q, "locator", v, sizeof(v)))
@@ -2137,6 +2137,18 @@ static void setup_open(void)
     free(k);
     free(t);
     scr = S_SETUP;
+}
+
+/* time sync of linht-gnssd on or off, and when on a sync at once (if it
+ * has a stable GNSS time), without waiting for the answers */
+static void gnss_time_sync(bool on)
+{
+    if (!bus && sd_bus_open_system(&bus) < 0)
+        return;
+    sd_bus_call_method_async(bus, NULL, GNS, "SetTimeSync", NULL, NULL, "b", (int)on);
+    if (on)
+        sd_bus_call_method_async(bus, NULL, GNS, "SyncTimeNow", NULL, NULL, "");
+    sd_bus_flush(bus);
 }
 
 /* Wake or Standby of linht-gnssd, without waiting for its answer */
@@ -2180,11 +2192,10 @@ static void setup_save(void)
             agc.i = 0;
         agc.enabled = su.agc;
     }
-    if (su.ppm10 != su.ppm10_0) {
-        snprintf(v, sizeof(v), "%.1f", su.ppm10 / 10.0);
-        ok &= yaml_set_sub("rf", "freq_corr", v, "#reference frequency correction, ppm") == 0;
-        /* from the next tuning on: the menu, linht-m17, linht-tetra, gui_test */
-        cfg.freq_corr = su.ppm10 / 10.0;
+    if (su.tsync != su.tsync0) {
+        ok &= yaml_set_sub("gnss", "time_sync", su.tsync ? "true" : "false",
+                           "#set the clock and the RTC from GNSS") == 0;
+        gnss_time_sync(su.tsync);
     }
     if (su.dbright != su.dbright0) {
         snprintf(v, sizeof(v), "%d", su_bright[su.dbright]);
@@ -2226,7 +2237,7 @@ static void setup_save(void)
     lcd_backlight_config(su_bright[su.dbright]);
     lcd_backlight(true);
     if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0 ||
-        su.agc != su.agc0 || su.ppm10 != su.ppm10_0 || strcmp(su.loc, su.loc0) ||
+        su.agc != su.agc0 || su.tsync != su.tsync0 || strcmp(su.loc, su.loc0) ||
         su.dbright != su.dbright0 || su.alt != su.alt0 || su.tz != su.tz0)
         say(ok ? "saved" : "saving failed");
 }
@@ -2236,8 +2247,8 @@ static void keys_setup(enum key k)
     int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
     size_t pe = strlen(su.ppm_entry);
 
-    /* a number typed (correction, altitude): digits, * the point, # the sign */
-    if ((su.sel == SU_PPM || su.sel == SU_ALT) && (pe || (k >= K_0 && k <= K_9) || k == K_ENT)) {
+    /* a number typed (the altitude): digits, * the point, # the sign */
+    if (su.sel == SU_ALT && (pe || (k >= K_0 && k <= K_9) || k == K_ENT)) {
         if (k >= K_0 && k <= K_9 && pe < 8) {
             su.ppm_entry[pe] = (char)('0' + (k - K_0));
             su.ppm_entry[pe + 1] = '\0';
@@ -2257,19 +2268,11 @@ static void keys_setup(enum key k)
             su.ppm_entry[0] = '\0';
         } else if (k == K_ENT && pe) {
             double x = atof(su.ppm_entry);
-            if (su.sel == SU_ALT && x >= -500 && x <= 9000)
+            if (x >= -500 && x <= 9000)
                 su.alt = (int)lround(x);
-            else if (su.sel == SU_ALT)
-                say("-500..9000 m");
-            else if (fabs(x) <= 100)
-                su.ppm10 = (int)lround(x * 10);
             else
-                say("-100..100 ppm");
+                say("-500..9000 m");
             su.ppm_entry[0] = '\0';
-        } else if (k == K_ENT) {
-            snprintf(su.ppm_entry, sizeof(su.ppm_entry), "%s", su.ppm10 < 0 ? "-" : "");
-            if (!su.ppm_entry[0])
-                su.ppm_entry[0] = '\0';
         }
         return;
     }
@@ -2286,6 +2289,12 @@ static void keys_setup(enum key k)
     } else if (d) {
         switch (su.sel) {
         case SU_GNSS: su.gnss = !su.gnss; break;
+        case SU_TSYNC:
+            if (su.gnss)
+                su.tsync = !su.tsync;
+            else
+                say("GNSS is off");
+            break;
         case SU_KBD: su.kbd = !su.kbd;
             kbd_backlight_config(su.kbd, su_bright[su.bright]); /* seen at once */
             lcd_backlight(true);
@@ -2296,7 +2305,6 @@ static void keys_setup(enum key k)
             kbd_backlight_config(su.kbd, su_bright[su.bright]); /* seen at once */
             lcd_backlight(true);
             break;
-        case SU_PPM: su.ppm10 = su.ppm10 + d < -1000 ? -1000 : su.ppm10 + d > 1000 ? 1000 : su.ppm10 + d; break;
         case SU_DBRIGHT: su.dbright = su.dbright + d < 0 ? 0 : su.dbright + d > 4 ? 4 : su.dbright + d;
             lcd_backlight_config(su_bright[su.dbright]); /* seen at once */
             lcd_backlight(true);
@@ -2339,10 +2347,10 @@ static void draw_setup(void)
     su_row(SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "%s", su.kbd ? "on" : "off");
     su_row(SU_BRIGHT, "Keypad brightness", C_VAL, "%d%%", su_bright[su.bright] * 100 / 255);
     su_row(SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "%s", su.agc ? "on" : "off");
-    if (typing && su.sel == SU_PPM)
-        su_row(SU_PPM, "Freq. corr.", C_WARN, "%s_ ppm", su.ppm_entry);
+    if (su.gnss)
+        su_row(SU_TSYNC, "Time from GNSS", su.tsync ? C_OK : C_DIM, "%s", su.tsync ? "on" : "off");
     else
-        su_row(SU_PPM, "Freq. corr.", su.ppm10 ? C_VAL : C_DIM, "%+.1f ppm", su.ppm10 / 10.0);
+        su_row(SU_TSYNC, "Time from GNSS", C_DIM, "--");
     su_row(SU_TZ, "Time zone", C_VAL, su.tz ? "UTC%+d" : "UTC", su.tz);
     su_row(SU_QTH, "QTH", su.loc[0] ? C_VAL : C_DIM, "%s", su.loc[0] ? su.loc : "not set");
     if (typing && su.sel == SU_ALT)
@@ -2351,7 +2359,7 @@ static void draw_setup(void)
         su_row(SU_ALT, "QTH altitude", C_VAL, "%d m", su.alt);
     su_row(SU_CAL, "Calibration", C_DIM, ">");
     footer(typing ? "* .  # -  ENT ok  ESC" :
-           su.sel == SU_PPM ? "</> 0.1  ENT type  ESC save" :
+           su.sel == SU_TSYNC && !su.gnss ? "needs GNSS on  ESC save" :
            su.sel == SU_ALT ? "</> 10 m  ENT type  ESC save" :
            su.sel == SU_TZ ? "</> 1 h, no DST  ESC save" :
            su.sel == SU_QTH ? "ENT locator  ESC save" :
@@ -2379,11 +2387,12 @@ static void draw_setup(void)
  *   6  Clear: after a confirmation, i_dc q_dc 0 (calibrated false), rx_dc,
  *      iq_rx and iq_tx empty, freq_corr 0. factory/tx_cal.yaml stays: it
  *      cannot be measured again here.
- *   3  Frequency (placeholder): the reference frequency correction from a
- *      reference found on air, in this order: GNSS (PPS), digital TV, LTE450,
- *      a TETRA or P25 base station, NTP, else a failure saying what was tried.
- *      Each method reports its uncertainty, freq_corr is saved only below
- *      about 0.1 ppm. Until it is there, freq_corr is set by hand in Setup.
+ *   3  Frequency correction freq_corr, by hand for now: up/down 0.1 ppm,
+ *      left/right 0.01 ppm, ENT saves (the only place to set it). To come:
+ *      measured against a reference found on air, in this order: GNSS (PPS),
+ *      digital TV, LTE450, a TETRA or P25 base station, NTP, else a failure
+ *      saying what was tried. Each method reports its uncertainty, freq_corr
+ *      is saved only below about 0.1 ppm.
  * The DPD of the transmitters is per unit in factory/tx_cal.yaml (measured
  * with a B210), shown here, not measured here (yet).
  */
@@ -2405,6 +2414,7 @@ static struct {
     float i, q, db;     /* LO result */
     int rn;             /* RX DC: points measured */
     float rf[16], ri[16], rq[16];
+    int fc;             /* Freq: the correction being set, 0.01 ppm */
     int qr, qt;         /* IQ: RX and TX points measured */
     float qrf[16], qrre[16], qrim[16], qr0[16], qr1[16];
     float qtf[8], qtre[8], qtim[8], qt0[8], qt1[8];
@@ -2617,6 +2627,17 @@ static void cal_save(void)
 {
     bool ok = true;
 
+    if (cal.what == CAL_FREQ) {
+        char v[16];
+        snprintf(v, sizeof(v), "%.2f", cal.fc / 100.0);
+        ok = yaml_set_sub("rf", "freq_corr", v, "#reference frequency correction, ppm") == 0;
+        /* from the next tuning on: the menu, the radio programs, gui_test */
+        if (ok)
+            cfg.freq_corr = cal.fc / 100.0;
+        say(ok ? "saved" : "saving failed");
+        cal.what = CAL_NONE;
+        return;
+    }
     if (cal.what == CAL_CLEAR) {
         ok &= yaml_set_sub("rf", "i_dc", "0.0", "#baseband DC compensation - real component (-1.0..+1.0)") == 0;
         ok &= yaml_set_sub("rf", "q_dc", "0.0", "#baseband DC compensation - imaginary component (-1.0..+1.0)") == 0;
@@ -2686,6 +2707,13 @@ static void keys_cal(enum key k)
     bool idle = tt.pid <= 0 && !rf_open && rx_pid <= 0;
     bool busy = cal.what && !cal.done;
 
+    if (cal.what == CAL_FREQ) { /* by hand: +-100 ppm */
+        int d = k == K_UP ? 10 : k == K_DOWN ? -10 : k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
+        if (d) {
+            cal.fc = cal.fc + d > 10000 ? 10000 : cal.fc + d < -10000 ? -10000 : cal.fc + d;
+            return;
+        }
+    }
     if (k == K_ESC) {
         if (busy || cal.what) { /* cancel, or drop the result, first */
             cal_stop();
@@ -2702,7 +2730,10 @@ static void keys_cal(enum key k)
         } else if (k == K_2) {
             cal_rxdc_start();
         } else if (k == K_3) {
-            cal_placeholder(CAL_FREQ);
+            memset(&cal, 0, sizeof(cal));
+            cal.what = CAL_FREQ;
+            cal.done = cal.ok = true; /* nothing to measure: set by hand */
+            cal.fc = (int)lround(cfg.freq_corr * 100);
         } else if (k == K_4) {
             cal_placeholder(CAL_DPD);
         } else if (k == K_5) {
@@ -2745,7 +2776,7 @@ static void draw_cal(void)
        yaml_num(r, "q_dc", 0));
     kv(1, false, "2 RX DC", cfg.rx_dc[0] ? C_VAL : C_DIM, "%s",
        cfg.rx_dc[0] ? "table" : "not set");
-    kv(2, false, "3 Freq. corr.", C_VAL, "%+.2f ppm", yaml_num(r, "freq_corr", 0));
+    kv(2, false, "3 Freq. corr.", C_VAL, "%+.2f ppm", cfg.freq_corr);
     tx_cal_count(&ne, &nd);
     kv(3, false, "4 DPD", nd ? C_VAL : C_WARN, nd ? "%d power levels" : "none", nd);
     kv(4, false, "5 IQ", cfg.iq_rx[0] && cfg.iq_tx[0] ? C_VAL : C_DIM, "%s",
@@ -2778,6 +2809,10 @@ static void draw_cal(void)
     } else if (cal.what == CAL_LO) {
         snprintf(b, sizeof(b), "%+.4f %+.4f %.0fdB", cal.i, cal.q, cal.db);
         text(2, 14 + 12 * 6, C_OK, b);
+    } else if (cal.what == CAL_FREQ) {
+        snprintf(b, sizeof(b), "Freq. corr. %+.2f ppm", cal.fc / 100.0);
+        text(2, 14 + 12 * 6, C_WARN, b);
+        text(2, 14 + 12 * 7, C_DIM, "by hand, auto to come");
     } else if (cal.what == CAL_CLEAR) {
         text(2, 14 + 12 * 6, C_WARN, "Clear 1, 2, 3 and 5?");
         text(2, 14 + 12 * 7, C_DIM, "tx_cal.yaml (DPD) stays");
@@ -2811,6 +2846,7 @@ static void draw_cal(void)
     }
     footer(cal.what && !cal.done ? "ESC cancel" :
            cal.what == CAL_CLEAR ? "ENT clear  ESC keep" :
+           cal.what == CAL_FREQ ? "^v .1 <> .01 ENT ESC" :
            cal.what && cal.ok ? "ENT save  ESC drop" :
            cal.what ? "1-6  ESC" : "1-5 measure 6 clear ESC", NULL);
 }
@@ -2942,9 +2978,13 @@ static void draw_sats(void)
     } else if (!sv.n) {
         text(2, 14, C_DIM, "No pass in two days");
     }
-    for (int r = 0; r < sv.n && r < 7; r++) {
-        /* scrolls with the selection */
-        int first = sv.sel > 6 ? sv.sel - 6 : 0, k = first + r;
+    if (sv.n) { /* the header, its columns over those of the rows */
+        text(2, 14, C_DIM, "Name");
+        rtext(158, 14, C_DIM, "  AOS El Dur");
+    }
+    for (int r = 0; r < sv.n && r < 6; r++) {
+        /* scrolls with the selection, under the header */
+        int first = sv.sel > 5 ? sv.sel - 5 : 0, k = first + r;
         if (k >= sv.n)
             break;
         struct sat *s = &sats[sv.order[k]];
@@ -2955,7 +2995,7 @@ static void draw_sats(void)
             snprintf(t, sizeof(t), "now");
         else
             hhmm(s->aos, t, sizeof(t));
-        kv(r, k == sv.sel, s->name, on ? C_OK : C_VAL, "%5s %2.0f %2ldm", t, s->max_el,
+        kv(r + 1, k == sv.sel, s->name, on ? C_OK : C_VAL, "%5s %2.0f %2ldm", t, s->max_el,
            (long)((s->los - s->aos + 59) / 60));
     }
     if (sv.listed && with && sv.have_pos) {
@@ -3035,15 +3075,63 @@ static void sky_xy(double az, double el, int *x, int *y)
     *y = SKY_Y - (int)lround(r * cos(a));
 }
 
+/* an antialiased circle line: each pixel's alpha falls off with its
+ * distance from the radius (DrawCircleLines draws it aliased) */
+static void aa_circle(int cx, int cy, float r, Color c)
+{
+    int n = (int)ceilf(r) + 2;
+
+    for (int dy = -n; dy <= n; dy++)
+        for (int dx = -n; dx <= n; dx++) {
+            float e = fabsf(sqrtf((float)(dx * dx + dy * dy)) - r);
+            if (e < 1.0f) {
+                Color p = c;
+                p.a = (unsigned char)lroundf(c.a * (1.0f - e));
+                DrawPixel(cx + dx, cy + dy, p);
+            }
+        }
+}
+
+/* an antialiased filled disc, its edge pixels partly covered */
+static void aa_disc(int cx, int cy, float r, Color c)
+{
+    int n = (int)ceilf(r) + 1;
+
+    for (int dy = -n; dy <= n; dy++)
+        for (int dx = -n; dx <= n; dx++) {
+            float a = r + 0.5f - sqrtf((float)(dx * dx + dy * dy));
+            if (a > 0) {
+                Color p = c;
+                p.a = (unsigned char)lroundf(c.a * (a > 1 ? 1 : a));
+                DrawPixel(cx + dx, cy + dy, p);
+            }
+        }
+}
+
+/* a dashed line, 3 pixels on and 3 off, the pattern continued from *ph
+ * across the segments of a track */
+static void dash_line(int x0, int y0, int x1, int y1, Color c, float *ph)
+{
+    float dx = (float)(x1 - x0), dy = (float)(y1 - y0), len = sqrtf(dx * dx + dy * dy);
+    int n = (int)ceilf(len);
+
+    for (int i = 0; i <= n; i++) {
+        float t = n ? (float)i / (float)n : 0;
+        if (fmodf(*ph + t * len, 6.0f) < 3.0f)
+            DrawPixel(x0 + (int)lroundf(t * dx), y0 + (int)lroundf(t * dy), c);
+    }
+    *ph += len;
+}
+
 static void draw_sky(const struct sat *s, const struct sat_look *l, time_t now)
 {
     char b[32];
     int x, y, px = 0, py = 0;
 
     /* horizon, 30 and 60 degrees, the cross */
-    DrawCircleLines(SKY_X, SKY_Y, SKY_R, C_GRID);
-    DrawCircleLines(SKY_X, SKY_Y, SKY_R * 2 / 3, C_GRID);
-    DrawCircleLines(SKY_X, SKY_Y, SKY_R / 3, C_GRID);
+    aa_circle(SKY_X, SKY_Y, SKY_R, C_GRID);
+    aa_circle(SKY_X, SKY_Y, SKY_R * 2.0f / 3, C_GRID);
+    aa_circle(SKY_X, SKY_Y, SKY_R / 3.0f, C_GRID);
     for (int d = -SKY_R; d <= SKY_R; d += 3) {
         DrawPixel(SKY_X + d, SKY_Y, C_GRID);
         DrawPixel(SKY_X, SKY_Y + d, C_GRID);
@@ -3052,21 +3140,37 @@ static void draw_sky(const struct sat *s, const struct sat_look *l, time_t now)
     text(SKY_X + SKY_R - 6, SKY_Y - 6, C_DIM, "E");
     text(SKY_X - 2, SKY_Y + SKY_R - 12, C_DIM, "S");
     text(SKY_X - SKY_R + 2, SKY_Y - 6, C_DIM, "W");
-    /* the track: what was flown dim, what comes bright */
+    /* the track: what was flown dashed and dim, what comes solid */
     sky_track();
+    float ph = 0;
     for (int i = 0; i < sv.trk_n; i++) {
         sky_xy(sv.trk_az[i], sv.trk_el[i], &x, &y);
-        if (i)
-            DrawLine(px, py, x, y, sv.trk_t[i] < now ? C_DIM : C_VAL);
+        if (i && sv.trk_t[i] < now)
+            dash_line(px, py, x, y, C_DIM, &ph);
+        else if (i)
+            DrawLine(px, py, x, y, C_VAL);
         px = x, py = y;
     }
-    if (sv.trk_n) { /* where it comes up */
-        sky_xy(sv.trk_az[0], 0, &x, &y);
-        DrawRectangle(x - 1, y - 1, 3, 3, C_WARN);
+    /* the Sun and the Moon while they are up: an orange ring with rays, a
+     * grey crescent, not to be taken for the satellite or its AOS */
+    double baz, bel;
+    if (sats_body(sv.lat, sv.lon, sv.alt, now, false, &baz, &bel) && bel > 0) {
+        sky_xy(baz, bel, &x, &y);
+        aa_circle(x, y, 2.5f, (Color){ 255, 140, 0, 255 });
+        for (int k = 0; k < 4; k++) {
+            int ux = k == 0 ? 1 : k == 1 ? -1 : 0, uy = k == 2 ? 1 : k == 3 ? -1 : 0;
+            DrawPixel(x + 4 * ux, y + 4 * uy, (Color){ 255, 140, 0, 255 });
+            DrawPixel(x + 5 * ux, y + 5 * uy, (Color){ 255, 140, 0, 255 });
+        }
     }
-    if (l->el > 0) {
+    if (sats_body(sv.lat, sv.lon, sv.alt, now, true, &baz, &bel) && bel > 0) {
+        sky_xy(baz, bel, &x, &y);
+        DrawCircle(x, y, 3, C_DIM);
+        DrawCircle(x + 2, y - 1, 3, C_BG);
+    }
+    if (l->el > 0) { /* the satellite */
         sky_xy(l->az, l->el, &x, &y);
-        DrawCircle(x, y, 3, C_OK);
+        aa_disc(x, y, 1.8f, C_OK);
     }
 
     /* the numbers on the right */

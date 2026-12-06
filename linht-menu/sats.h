@@ -39,6 +39,8 @@ int sats_load(void);
 void sats_free(void);
 /* the next pass of each from now on, order[] by AOS, returns how many */
 int sats_passes(double lat, double lon, double alt_m, time_t now, int order[SATS_MAX]);
+/* the Sun (moon false) or the Moon at now, azimuth and elevation in degrees */
+bool sats_body(double lat, double lon, double alt_m, time_t now, bool moon, double *az, double *el);
 /* where it is now, seen from there */
 bool sats_look(int i, double lat, double lon, double alt_m, time_t now, struct sat_look *l);
 

@@ -88,6 +88,7 @@ org.m17project.linht.Gnss1
 | `Wake()` | Sends one command (the version query), which ends the standby, and returns at the first RMC or GGA. |
 | `Restart(s mode)` | `hot`, `warm`, `cold`, `full-cold` (`$PMTK101` to `$PMTK104`, no ACK by design) or `reset` (RESET_N pulse). `full-cold` also resets the configuration to factory values. |
 | `SetUpdateRate(u milliseconds)` | `$PMTK220`, 1000 to 10000 ms in whole seconds, returns after the ACK. Faster rates do not fit through 9600 baud and are refused. |
+| `SetTimeSync(b enable)` | Time sync on or off at run time (the clock steps and the RTC writes), as `gnss: time_sync` of `settings.yaml`, which is read at start (missing: on). Root only. linht-menu (Setup) writes both. |
 | `SyncTimeNow() -> (d offset, b stepped, b rtc_written)` | Does now what `system_clock` and `rtc` allow, also below the threshold and before the hourly RTC write is due. Root only. See SyncTimeNow below. `offset` is the system clock minus GNSS before the call. |
 | `SendCommand(s command) -> (as replies)` | Raw command for experiments, for example `PMTK414`. `$` and the checksum are added when missing. Returns the `$P...` sentences of the next 1.5 s. Root only, and only with `send_command = on`. The daemon does not track what the command changes. |
 
@@ -96,7 +97,7 @@ Errors: `org.m17project.linht.Gnss1.Error.Busy` (another command waits),
 open), `.Timeout` (no ACK or no NMEA), `.Rejected` (PMTK001 flag 0 or 1),
 `.Failed` (PMTK001 flag 2 or a failed clock step), `.Disabled`
 (`send_command = off`, or `SyncTimeNow` with `system_clock = off` and
-`rtc = off`), `.NoFix` (no stable GNSS time for `SyncTimeNow`),
+`rtc = off`, or with time sync off), `.NoFix` (no stable GNSS time for `SyncTimeNow`),
 `.NtpSynchronized` (NTP keeps the clock and it differs from GNSS by more
 than the threshold).
 
@@ -121,6 +122,7 @@ All are read only. The first table sends `PropertiesChanged`.
 | `AntennaStatus` | s | text after `ANTSTATUS=` in `$GPTXT`, see Antenna status |
 | `ModuleVersion` | s | `$PQVERNO` and `$PMTK705` replies |
 | `TimeValid` | b | RMC status A |
+| `TimeSync` | b | the switch of `SetTimeSync` and `gnss: time_sync` |
 | `LastTimeSync` | s | UTC of the last clock step or RTC write, empty = never |
 
 Values, poll them with `GetAll` every 1 to 5 s:

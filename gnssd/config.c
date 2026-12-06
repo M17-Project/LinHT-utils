@@ -159,14 +159,16 @@ int config_load(struct gnssd_config *c, const char *path)
     return rc;
 }
 
-int settings_gnss_enabled(const char *path)
+// a boolean key of the gnss: block of settings.yaml, dflt when it is missing
+static int settings_gnss_bool(const char *path, const char *key, int dflt)
 {
     FILE *f = fopen(path, "r");
     char line[256];
-    int in = 0, depth = -1, on = 0;
+    size_t kl = strlen(key);
+    int in = 0, depth = -1, on = dflt;
 
     if (!f)
-        return 0;
+        return dflt;
     while (fgets(line, sizeof(line), f))
     {
         char *k = line;
@@ -183,9 +185,9 @@ int settings_gnss_enabled(const char *path)
             depth = ind;
             continue;
         }
-        if (in && !strncmp(k, "enabled:", 8))
+        if (in && !strncmp(k, key, kl) && k[kl] == ':')
         {
-            char *v = trim(k + 8);
+            char *v = trim(k + kl + 1);
             char *h = strchr(v, '#');
             if (h)
                 *h = 0;
@@ -196,4 +198,14 @@ int settings_gnss_enabled(const char *path)
     }
     fclose(f);
     return on;
+}
+
+int settings_gnss_enabled(const char *path)
+{
+    return settings_gnss_bool(path, "enabled", 0);
+}
+
+int settings_gnss_time_sync(const char *path)
+{
+    return settings_gnss_bool(path, "time_sync", 1);
 }

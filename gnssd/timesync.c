@@ -168,6 +168,8 @@ static int act(struct core *c, double now, int manual, int *stepped)
     double off = t->offset;
     *stepped = 0;
 
+    if (!c->time_sync) // switched off in Setup
+        return manual ? -EPERM : 0;
     if (mode == SC_OFF && !rtc)
         return 0;
     // A clock before the build year is not valid (systemd starts it at its
@@ -259,7 +261,7 @@ void ts_rmc(struct core *c, size_t len, double now)
 int ts_sync_now(struct core *c, double now, int *stepped, int *rtc_written)
 {
     *stepped = *rtc_written = 0;
-    if (c->cfg.system_clock == SC_OFF && !c->cfg.rtc)
+    if (!c->time_sync || (c->cfg.system_clock == SC_OFF && !c->cfg.rtc))
         return -EPERM;
     if (!ts_stable(c, now))
         return -ENODATA;

@@ -51,5 +51,7 @@ int config_load(struct gnssd_config *c, const char *path);
 // 0 for anything else, a missing key or a missing file (GNSS is off by
 // default).
 int settings_gnss_enabled(const char *path);
+// gnss: time_sync of settings.yaml, 1 when it is missing (Setup in linht-menu)
+int settings_gnss_time_sync(const char *path);
 
 #endif

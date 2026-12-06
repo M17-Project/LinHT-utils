@@ -161,6 +161,58 @@ static predict_observer_t *observer(double lat, double lon, double alt_m)
     return predict_create_observer("LinHT", lat * M_PI / 180, lon * M_PI / 180, alt_m);
 }
 
+/* the elevation of a satellite at t, radians */
+static double elev(predict_observer_t *o, predict_orbital_elements_t *el, predict_julian_date_t t)
+{
+    struct predict_position p;
+    struct predict_observation ob;
+
+    predict_orbit(el, &p, t);
+    predict_observe_orbit(o, &p, &ob);
+    return ob.elevation;
+}
+
+/* the AOS of a pass going on at t: back in 10 s steps to below the
+ * horizon (an hour at most), then halved down to a second */
+static predict_julian_date_t aos_before(predict_observer_t *o, predict_orbital_elements_t *el,
+                                        predict_julian_date_t t)
+{
+    const double s10 = 10.0 / 86400, s1 = 1.0 / 86400;
+    predict_julian_date_t up = t, down = t;
+
+    for (int i = 0; i < 360; i++) {
+        down = up - s10;
+        if (elev(o, el, down) <= 0)
+            break;
+        up = down;
+    }
+    while (up - down > s1) {
+        predict_julian_date_t m = (up + down) / 2;
+        if (elev(o, el, m) > 0)
+            up = m;
+        else
+            down = m;
+    }
+    return up;
+}
+
+bool sats_body(double lat, double lon, double alt_m, time_t now, bool moon, double *az, double *el)
+{
+    predict_observer_t *o = observer(lat, lon, alt_m);
+    struct predict_observation ob;
+
+    if (!o)
+        return false;
+    if (moon)
+        predict_observe_moon(o, to_julian(now), &ob);
+    else
+        predict_observe_sun(o, to_julian(now), &ob);
+    predict_destroy_observer(o);
+    *az = ob.azimuth * 180 / M_PI;
+    *el = ob.elevation * 180 / M_PI;
+    return true;
+}
+
 int sats_passes(double lat, double lon, double alt_m, time_t now, int order[SATS_MAX])
 {
     predict_observer_t *o = observer(lat, lon, alt_m);
@@ -179,8 +231,8 @@ int sats_passes(double lat, double lon, double alt_m, time_t now, int order[SATS
             continue;
         predict_orbit(s->el, &p, t);
         predict_observe_orbit(o, &p, &ob);
-        if (ob.elevation > 0) { /* going on: from now to its LOS */
-            aos.time = t;
+        if (ob.elevation > 0) { /* going on: from its real AOS to its LOS */
+            aos.time = aos_before(o, s->el, t);
             los = predict_next_los(o, s->el, t);
         } else {
             aos = predict_next_aos(o, s->el, t);
