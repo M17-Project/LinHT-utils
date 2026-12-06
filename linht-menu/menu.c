@@ -12,6 +12,8 @@
  *   FM, AM,     linht-analog. PTT transmits in FM, USB and LSB (the SSB
  *   USB, LSB    filter of the RX screen also on transmit), AM receives only.
  *   TETRA       TMO and DMO: linht-tetra, PTT transmits.
+ *   CARI (0)    linht-cari, the radio as a CARI 2.1 slave for a master on
+ *               the network (the I/Q streams over ZeroMQ), its status lines.
  *   All of them open hw:SX1255 themselves, so linht-zmq-proxy is stopped
  *   while they run. MSG still opens the message list of gui_test.
  *
@@ -68,6 +70,7 @@
 #define TETRA_BIN "/usr/bin/linht-tetra"
 #define M17_BIN "/usr/bin/linht-m17"
 #define ANALOG_BIN "/usr/bin/linht-analog"
+#define CARI_BIN "/usr/bin/linht-cari"
 #define TLE_FETCH "/usr/bin/linht-tle-fetch"
 #define M17_META_FILE "/var/lib/linht/m17-meta-text"
 #define TX_OFF "/usr/bin/linht-tx-off"
@@ -489,6 +492,7 @@ static void load_settings(void)
 
 /* in the order of the RADIO list, kept in menu-state by key[] */
 enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_COUNT };
+#define M_REMOTE M_COUNT /* linht-cari, not a RADIO mode */
 
 static const struct {
     const char *name, *tile, *hint, *key; /* tile: fits a main menu cell */
@@ -1251,7 +1255,7 @@ static void tetra_start(int mode)
         close(a[1]);
         return;
     }
-    snprintf(f, sizeof(f), "%ld", st.freq[mode]);
+    snprintf(f, sizeof(f), "%ld", mode < M_COUNT ? st.freq[mode] : 0L);
     snprintf(att, sizeof(att), "%.1f:%.1f", cfg.atten0, cfg.atten1);
     snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
     snprintf(lna, sizeof(lna), "%d", (int)cfg.lna);
@@ -1274,6 +1278,14 @@ static void tetra_start(int mode)
     tt.mode = mode;
     tt.locked = false;
     tt.pid = fork();
+    if (tt.pid == 0 && mode == M_REMOTE) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        dup2(a[0], STDIN_FILENO);
+        dup2(b[1], STDOUT_FILENO);
+        execl(CARI_BIN, "linht-cari", "-x", ppm, "-l", lna, "-p", pga, "-A", att, "-M", mix,
+              "-d", dac, "-o", dc, (char *)NULL);
+        _exit(127);
+    }
     if (tt.pid == 0 && is_analog(mode)) {
         char band[24], sq[4], sh[16], em[4], mic[8];
         snprintf(band, sizeof(band), "%d:%d", cfg.ssb_lo, cfg.ssb_hi);
@@ -1386,10 +1398,25 @@ static void analog_line(char *l)
     }
 }
 
+/* linht-cari: status lines L0..L6, TX 1|0 */
+static char remote_l[7][40];
+
+static void remote_line(char *l)
+{
+    if (l[0] == 'L' && l[1] >= '0' && l[1] <= '6' && l[2] == ' ')
+        snprintf(remote_l[l[1] - '0'], sizeof(remote_l[0]), "%.39s", l + 3);
+    else if (!strncmp(l, "TX ", 3))
+        tt.tx = l[3] == '1';
+}
+
 static void tetra_line(char *l)
 {
     tt.seen = now_s();
     need_draw = true; /* a call, a level, a message: show it */
+    if (tt.mode == M_REMOTE) {
+        remote_line(l);
+        return;
+    }
     if (tt.mode == M_M17) {
         m17_line(l);
         return;
@@ -1493,7 +1520,7 @@ static void tetra_stop(void)
 /* ---- screens --------------------------------------------------------- */
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
-              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET };
+              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET, S_REMOTE };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1636,6 +1663,10 @@ static void cell_status(int i, char *s, size_t n, Color *c)
         snprintf(s, n, "passes");
         *c = C_DIM;
         break;
+    case 10:
+        snprintf(s, n, "enable");
+        *c = C_VAL;
+        break;
     default:
         break;
     }
@@ -1644,7 +1675,7 @@ static void cell_status(int i, char *s, size_t n, Color *c)
 #define CELLS 12
 static const char *cell_name[CELLS] = { "RADIO", "FART", "MSG", "GNSS", "SPECTR",
                                         "APRS", "SETUP", "SYSTEM", "POWER",
-                                        "SATS", "", "" };
+                                        "SATS", "CARI", "" };
 static const char *const cell_key[CELLS] = { "1", "2", "3", "4", "5", "6", "7", "8", "9",
                                              "*", "0", "#" };
 
@@ -3101,6 +3132,44 @@ static void keys_mdel(enum key k)
     }
 }
 
+/* CARI: linht-cari owns the SX1255 while this screen is open */
+static void remote_open(void)
+{
+    if (tt.pid > 0)
+        tetra_stop(); /* the radio mode lets go of the chip */
+    memset(remote_l, 0, sizeof(remote_l));
+    tetra_start(M_REMOTE);
+    scr = S_REMOTE;
+}
+
+static void draw_remote(void)
+{
+    header("CARI");
+    if (tt.pid > 0 && tt.mode == M_REMOTE) {
+        for (int i = 0; i < 7; i++)
+            text(2, 14 + 12 * i, i == 1 ? C_VAL : C_TXT, remote_l[i]);
+    } else {
+        kv(0, false, "State", C_BAD, "stopped (%d)", rx_status);
+    }
+    if (tt.tx && tt.pid > 0) {
+        rect(0, 116, W, 12, C_BAD);
+        text(2, 116, C_TXT, "TX  (from the master)");
+        return;
+    }
+    footer(tt.pid > 0 ? "CARI slave  ESC stop" : "ENT start  ESC back", NULL);
+}
+
+static void keys_remote(enum key k)
+{
+    if (k == K_ESC) {
+        if (tt.pid > 0 && tt.mode == M_REMOTE)
+            tetra_stop();
+        scr = S_MAIN;
+    } else if (k == K_ENT && tt.pid <= 0) {
+        remote_open();
+    }
+}
+
 static void open_cell(int i)
 {
     switch (i) {
@@ -3134,6 +3203,9 @@ static void open_cell(int i)
         break;
     case 9:
         sats_open();
+        break;
+    case 10:
+        remote_open();
         break;
     default:
         say("not yet");
@@ -4270,6 +4342,7 @@ int main(void)
             case S_RX: keys_rx(k); break;
             case S_POWER: keys_power(k); break;
             case S_SYSTEM: if (k == K_ESC) scr = S_MAIN; break;
+            case S_REMOTE: keys_remote(k); break;
             case S_TWRITE: keys_twrite(k); break;
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
@@ -4346,6 +4419,7 @@ int main(void)
         case S_RX: draw_rx(); break;
         case S_POWER: draw_power(); break;
         case S_SYSTEM: draw_system(); break;
+        case S_REMOTE: draw_remote(); break;
         case S_TWRITE: draw_twrite(); break;
         case S_TSEND: draw_tsend(); break;
         case S_TSET: draw_tset(); break;
