@@ -331,6 +331,19 @@ static snd_pcm_t *audio_open(snd_pcm_stream_t dir, int mode)
         snd_pcm_close(p);
         return NULL;
     }
+    if (dir == SND_PCM_STREAM_PLAYBACK) {
+        /* playing from the first write, behind 40 ms of silence against the
+         * uneven arrival of the RX blocks, not once the 80 ms buffer is full:
+         * the speaker comes about 40 ms sooner */
+        static const int16_t z[AUDIO_RATE / 25];
+        snd_pcm_sw_params_t *sw;
+
+        snd_pcm_sw_params_alloca(&sw);
+        if (snd_pcm_sw_params_current(p, sw) == 0 &&
+            snd_pcm_sw_params_set_start_threshold(p, sw, 1) == 0)
+            snd_pcm_sw_params(p, sw);
+        snd_pcm_writei(p, z, sizeof(z) / sizeof(z[0]));
+    }
     return p;
 }
 
@@ -660,7 +673,10 @@ static void *radio_rx(void *arg)
                  * not a quieted one */
                 if (d.yacc / d.nn < 1e-14)
                     v = 1;
-                d.noise += 0.3f * (v - d.noise);
+                /* light smoothing: the squelch follows the carrier within
+                 * one or two blocks, the hysteresis and the tail keep it
+                 * from flapping */
+                d.noise += (v < d.noise ? 0.6f : 0.5f) * (v - d.noise);
                 d.nacc = 0;
                 d.yacc = 0;
                 d.nn = 0;
@@ -711,7 +727,9 @@ static void *radio_rx(void *arg)
             /* voice */
             float a = de ? bq_run(&d.de, f) : f;
             a = bq_run(&d.hp[1], bq_run(&d.hp[0], a));
-            if (!(d.open && d.tone_ok))
+            /* silent in the tail as well: the squelch holds open across a
+             * short fade, but the noise after the carrier is not played */
+            if (!(d.open && d.tone_ok) || d.closing)
                 a = 0;
             float o[3];
             int m = dsp_rs_push(&d.up, a, o);
