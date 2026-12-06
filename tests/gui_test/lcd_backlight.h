@@ -92,7 +92,14 @@ static inline int bl_set(const char *chip, long duty)
 	if (stat(pwm, &sb) != 0 &&
 	    (lcd_bl_put(chip, "export", LCD_BL_CH) != 0 || stat(pwm, &sb) != 0))
 		return -1;
-	/* the period first: the duty may not exceed it */
+	/*
+	 * The kernel refuses any state with the duty above the period. The
+	 * duty first, while the old period still holds it (a PWM that U-Boot
+	 * left running has a period a little over LCD_BL_PERIOD_NS, at full
+	 * duty), then the period, then the duty again for a period that was
+	 * shorter than it. The first write may fail.
+	 */
+	lcd_bl_put(pwm, "duty_cycle", duty);
 	if (lcd_bl_put(pwm, "period", LCD_BL_PERIOD_NS) != 0 ||
 	    lcd_bl_put(pwm, "duty_cycle", duty) != 0 ||
 	    lcd_bl_put(pwm, "enable", 1) != 0)

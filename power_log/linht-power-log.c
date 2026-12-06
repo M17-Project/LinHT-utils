@@ -30,7 +30,7 @@
 
 #define SVC "org.m17project.linht.Charger1"
 #define OBJ "/org/m17project/linht/Charger1"
-#define LCD_DUTY "/sys/class/pwm/pwmchip0/pwm3/duty_cycle"
+#define LCD_PWM_DEV "424e0000.pwm" /* TPM3, channel 3: the LCD backlight */
 #define MENU_STATE "/var/lib/linht/menu-state"
 
 static volatile sig_atomic_t quit;
@@ -94,6 +94,33 @@ static int cpu_use(void)
     }
     fclose(f);
     return r;
+}
+
+/* the LCD backlight duty file: the pwmchip number depends on the kernel */
+static const char *lcd_duty(void)
+{
+    static char path[128];
+    DIR *d;
+    struct dirent *e;
+
+    if (path[0])
+        return path;
+    if (!(d = opendir("/sys/class/pwm")))
+        return "";
+    while ((e = readdir(d))) {
+        char l[300], p[96];
+        snprintf(p, sizeof(p), "/sys/class/pwm/%.64s", e->d_name);
+        ssize_t k = readlink(p, l, sizeof(l) - 1);
+        if (!strncmp(e->d_name, "pwmchip", 7) && k > 0) {
+            l[k] = '\0';
+            if (strstr(l, "/" LCD_PWM_DEV "/")) {
+                snprintf(path, sizeof(path), "%s/pwm3/duty_cycle", p);
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return path;
 }
 
 static void menu_mode(char *m, size_t n)
@@ -186,7 +213,7 @@ int main(int argc, char **argv)
         fprintf(out, "%ld,%d,%.3f,%.4f,%.3f,%.1f,%d,%ld,%s,%s\n", (long)time(NULL),
                 prop_b(b, "UsbPresent"), prop_d(b, "BatteryVoltage"), prop_d(b, "BatteryCurrent"),
                 prop_d(b, "BatteryPower"), prop_d(b, "StateOfChargePercent"), cpu_use(),
-                read_long(LCD_DUTY), m, pr);
+                read_long(lcd_duty()), m, pr);
         fflush(out);
     }
     fclose(out);
