@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * pi/4-DQPSK modulator for the SX1255 at 125 kS/s, with the LO (DC) and
- * gain (DPD) correction of tx_cal.yaml.
+ * gain (DPD) correction of tx_cal.yaml. The correction alone (struct
+ * txcor) is also used by linht-analog for SSB.
  */
 #ifndef MOD_H
 #define MOD_H
@@ -26,6 +27,20 @@ struct tx_cal {
 /* the entry for a mixer gain and amplitude, false if there is none */
 bool tx_cal_load(const char *path, float mix_gain, float amplitude,
                  struct tx_cal *cal);
+
+/* the LO (DC) and gain (DPD) correction of a tx_cal entry, for any
+ * modulation with a varying envelope */
+struct txcor {
+    float complex lut[MOD_LUT + 1];
+    float complex dc;
+    float amplitude;
+    bool cal;
+};
+
+/* cal may be NULL: no correction, this amplitude */
+void txcor_init(struct txcor *t, const struct tx_cal *cal, float amplitude);
+/* one sample of at most unit magnitude to the DAC value */
+float complex txcor_apply(const struct txcor *t, float complex x);
 
 struct mod {
     float tab[MOD_PHASES][MOD_TAPS];

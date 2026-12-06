@@ -88,7 +88,7 @@ static float complex gain(const struct tx_cal *c, float a)
  * The predistorter: for each wanted output level (0..1) the input that gives
  * it, as a complex factor. The inverse of a * |G(a)| up to its maximum.
  */
-static void make_lut(struct mod *m, const struct tx_cal *c)
+static void make_lut(float complex *lut, const struct tx_cal *c)
 {
     float a = 0, top = 1;
 
@@ -109,12 +109,39 @@ static void make_lut(struct mod *m, const struct tx_cal *c)
         while (a < 1.25f && a * cabsf(gain(c, a)) < want)
             a += 0.0002f;
         if (i == 0) {
-            m->lut[0] = 1;
+            lut[0] = 1;
             continue;
         }
-        m->lut[i] = a / ((float)i / MOD_LUT) * cexpf(-I * cargf(gain(c, a)));
+        lut[i] = a / ((float)i / MOD_LUT) * cexpf(-I * cargf(gain(c, a)));
     }
-    m->lut[0] = m->lut[1];
+    lut[0] = lut[1];
+}
+
+void txcor_init(struct txcor *t, const struct tx_cal *cal, float amplitude)
+{
+    memset(t, 0, sizeof(*t));
+    t->amplitude = amplitude;
+    if (cal) {
+        t->dc = cal->i_dc + I * cal->q_dc;
+        t->amplitude = cal->amplitude;
+        if (cal->has_dpd) {
+            make_lut(t->lut, cal);
+            t->cal = true;
+        }
+    }
+}
+
+float complex txcor_apply(const struct txcor *t, float complex x)
+{
+    float a = cabsf(x);
+
+    if (a > 1) {
+        x /= a;
+        a = 1;
+    }
+    if (t->cal)
+        x *= t->lut[(int)(a * MOD_LUT + 0.5f)];
+    return x * t->amplitude + t->dc;
 }
 
 void mod_init(struct mod *m, const struct tx_cal *cal, float amplitude)
@@ -131,7 +158,7 @@ void mod_init(struct mod *m, const struct tx_cal *cal, float amplitude)
         m->dc = cal->i_dc + I * cal->q_dc;
         m->amplitude = cal->amplitude;
         if (cal->has_dpd) {
-            make_lut(m, cal);
+            make_lut(m->lut, cal);
             m->cal = true;
         }
     }

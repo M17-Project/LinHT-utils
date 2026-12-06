@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * linht-analog: the analog modes of the LinHT, FM (receive and transmit),
- * AM, USB and LSB (receive), run by linht-menu like linht-m17 -R: it owns
+ * linht-analog: the analog modes of the LinHT, FM, USB and LSB (receive and
+ * transmit) and AM (receive), run by linht-menu like linht-m17 -R: it owns
  * the SX1255 and hw:SX1255, commands come on stdin, events go to stdout.
  *
  * FM receive, 125 kS/s I/Q: DC blocker, channel filter to 25 kS/s (12.5 or
@@ -13,9 +13,18 @@
  * delayed as much), the audio band of lo and hi (SSB), an AGC (fast attack,
  * a hang of 0.4 s, slow decay, its gain limited so that the noise stays well
  * under the speech), to 48 kHz.
- * Transmit: microphone at 48 kHz, 300 Hz high pass, pre-emphasis, clipper,
- * 3 kHz low pass, the CTCSS tone or the DCS code added, FM at 125 kS/s.
- * The transmitter is on RX + shift, 420 to 450 MHz only.
+ * FM transmit: microphone at 48 kHz, 300 Hz high pass, pre-emphasis,
+ * clipper, 3 kHz low pass, the CTCSS tone or the DCS code added, FM at
+ * 125 kS/s, on RX + shift.
+ * SSB transmit: microphone at 48 kHz, 300 Hz high pass, to 8333 S/s, the
+ * audio band of lo and hi (the same filter as on receive), a leveler (fast attack, a hold of 0.3 s, slow
+ * decay, 15.6 dB at most), the analytic signal (USB: x + jH{x}, LSB:
+ * x - jH{x}, H the receive Hilbert FIR, x delayed as much), its envelope
+ * limited to 1, to 125 kS/s, then the LO and gain (DPD) correction of
+ * tx_cal.yaml, the entry TETRA uses (mixer -19.5 dB, amplitude 0.8). Without
+ * it: the mixer and DC of -M and -o, a third of full scale, no DPD. On the
+ * receive frequency.
+ * The transmitter: 420 to 450 MHz only.
  *
  * Tones: 0 none, 88.5 a CTCSS tone (Hz), D023N or D023I a DCS code
  * (octal, normal or inverted). DCS: the 23-bit Golay (23,12) word of the
@@ -47,6 +56,7 @@
 #include <unistd.h>
 
 #include "../linht-m17/dsp.h"
+#include "../linht-tetra/mod.h"
 #include "../rxagc/rx_agc.h"
 
 #define SPI_DEV "/dev/spidev0.0"
@@ -69,6 +79,12 @@
 #define HIL_N 129             /* Hilbert and band filter taps at NB_RATE */
 #define SSB_GMAX 1800.0f      /* the AGC top gain: noise about -29 dBFS, as som_rx */
 #define AM_GMAX 4000.0f       /* the same for AM: 1 / carrier, at most this */
+#define TX_CAL "/var/lib/linht/factory/tx_cal.yaml"
+#define SSB_MIX -19.5f        /* SSB transmit: the tx_cal entry of TETRA, */
+#define SSB_AMP 0.8f          /* ACPR -46.7 dBc with TETRA */
+#define SSB_AMP_NOCAL 0.33f   /* without that entry: backed off, no DPD */
+#define SSB_TX_LEVEL 0.6f     /* the leveler's envelope, Hilbert peaks above it limited */
+#define SSB_TX_GMAX 6.0f      /* the leveler's top gain: the mic noise stays low */
 
 enum { A_FM, A_AM, A_USB, A_LSB };
 static const char *const mode_name[] = { "fm", "am", "usb", "lsb" };
@@ -108,8 +124,8 @@ static struct {
     int lna, pga, dac;
     bool noagc;
     float complex dc;
-    const char *audio;
-} rad = { .mix = -13.5f, .lna = 20, .pga = 24, .audio = "plughw:AUDIO" };
+    const char *audio, *cal;
+} rad = { .mix = -13.5f, .lna = 20, .pga = 24, .audio = "plughw:AUDIO", .cal = TX_CAL };
 
 static volatile sig_atomic_t quit;
 static struct rx_agc agc;
@@ -398,6 +414,16 @@ static void bp_build(float *h, int lo, int hi)
         h[i] = a[i] - b[i];
 }
 
+/* Hilbert: 2 / (pi n) at odd n, Hamming window */
+static void hil_build(float *h)
+{
+    for (int i = 0; i < HIL_N; i++) {
+        int k = i - HIL_N / 2;
+        float w = 0.54f - 0.46f * cosf(2 * (float)M_PI * i / (HIL_N - 1));
+        h[i] = (k & 1) ? w * 2 / ((float)M_PI * k) : 0;
+    }
+}
+
 static void rx_build(struct rxdsp *d, int mode, bool wide, int lo, int hi)
 {
     static float ch[201], s1[101], up[48 * 32], nb[61], up8[144 * 16];
@@ -417,12 +443,7 @@ static void rx_build(struct rxdsp *d, int mode, bool wide, int lo, int hi)
         dsp_cdec_init(&d->chan, RF_RATE / IF_RATE, ch, 201);
         dsp_lowpass(nb, 61, 3600.0f / IF_RATE, 1);
         dsp_cdec_init(&d->nb, IF_RATE / NB_RATE, nb, 61);
-        /* Hilbert: 2 / (pi n) at odd n, Hamming window */
-        for (int i = 0; i < HIL_N; i++) {
-            int k = i - HIL_N / 2;
-            float w = 0.54f - 0.46f * cosf(2 * (float)M_PI * i / (HIL_N - 1));
-            d->hil[i] = (k & 1) ? w * 2 / ((float)M_PI * k) : 0;
-        }
+        hil_build(d->hil);
         bp_build(d->bp, lo, hi);
         /* 8333 -> 48k: L 144, M 25, the prototype at 1.2 MHz */
         dsp_lowpass(up8, 144 * 16, 3600.0f / (NB_RATE * 144.0f), 144);
@@ -823,7 +844,7 @@ static void *mic_thread(void *arg)
     return NULL;
 }
 
-static void sx_setup(uint32_t f)
+static void sx_setup(uint32_t f, float mix)
 {
     sx1255_reset();
     sx1255_set_rate(SX1255_RATE_125K);
@@ -832,7 +853,7 @@ static void sx_setup(uint32_t f)
     sx1255_set_lna_gain((uint8_t)rad.lna);
     sx1255_set_pga_gain((uint8_t)rad.pga);
     sx1255_set_dac_gain((int8_t)rad.dac);
-    sx1255_set_mixer_gain(rad.mix);
+    sx1255_set_mixer_gain(mix);
     sx1255_set_tx_pll_bw((uint16_t)set.txpll);
 }
 
@@ -846,10 +867,10 @@ static void rf_off(void)
     atomic_store(&tx_on, false);
 }
 
-static int rf_on(uint32_t f)
+static int rf_on(uint32_t f, float mix)
 {
     sx1255_enable_rx(false);
-    sx_setup(f); /* without the reset all but the first transmission are noise */
+    sx_setup(f, mix); /* without the reset all but the first transmission are noise */
     sx1255_enable_tx(true);
     if (sx1255_wait_pll_lock(true, false, 200000) != 0) {
         sx1255_enable_tx(false);
@@ -893,6 +914,93 @@ static void *watchdog(void *arg)
 
 #define TX_CHUNK 960 /* 20 ms of audio */
 
+/* ---- SSB transmit ---------------------------------------------------------- */
+
+struct ssbtx {
+    struct dsp_rs dec;    /* 48k -> 8333 */
+    struct dsp_rs ui, uq; /* 8333 -> 125k */
+    float hil[HIL_N], bp[HIL_N];
+    float xa[2 * HIL_N], xb[2 * HIL_N];
+    int n;
+    float env;
+    int hang;
+    bool lsb;
+    struct txcor cor;
+};
+
+static void ssbtx_init(struct ssbtx *s, bool lsb, int lo, int hi, const struct tx_cal *cal)
+{
+    static float dec[25 * 144], up[15 * 48];
+
+    memset(s, 0, sizeof(*s));
+    s->lsb = lsb;
+    hil_build(s->hil);
+    bp_build(s->bp, lo, hi);
+    /* 48k -> 8333: L 25, M 144, the prototype at 1.2 MHz */
+    dsp_lowpass(dec, 25 * 144, 3700.0f / (AUDIO_RATE * 25.0f), 25);
+    dsp_rs_init(&s->dec, 25, 144, dec, 25 * 144);
+    /* 8333 -> 125k: L 15, M 1 */
+    dsp_lowpass(up, 15 * 48, 3700.0f / RF_RATE, 15);
+    dsp_rs_init(&s->ui, 15, 1, up, 15 * 48);
+    dsp_rs_init(&s->uq, 15, 1, up, 15 * 48);
+    txcor_init(&s->cor, cal, SSB_AMP_NOCAL);
+    if (!cal)
+        s->cor.dc = rad.dc;
+}
+
+static void ssbtx_free(struct ssbtx *s)
+{
+    dsp_rs_free(&s->dec);
+    dsp_rs_free(&s->ui);
+    dsp_rs_free(&s->uq);
+}
+
+/* one microphone sample at 48 kHz in, the DAC values at 125 kS/s to out
+ * (at most 15), returns how many */
+static int ssbtx_push(struct ssbtx *s, float v, float complex *out)
+{
+    float x, oi[16], oq[16];
+    int n = s->n;
+
+    if (!dsp_rs_push(&s->dec, v, &x))
+        return 0;
+    /* the audio band */
+    s->xa[n] = s->xa[n + HIL_N] = x;
+    s->n = (n + 1) % HIL_N;
+    const float *a = &s->xa[s->n]; /* a[0] the oldest */
+    float b = 0;
+    for (int k = 0; k < HIL_N; k++)
+        b += s->bp[k] * a[HIL_N - 1 - k];
+    /* the leveler: attack in about 2 ms, hold 0.3 s, then about 0.5 s decay */
+    float m = fabsf(b);
+    if (m > s->env) {
+        s->env += 0.05f * (m - s->env);
+        s->hang = NB_RATE * 3 / 10;
+    } else if (s->hang > 0) {
+        s->hang--;
+    } else {
+        s->env *= 0.99975f;
+    }
+    b *= s->env > SSB_TX_LEVEL / SSB_TX_GMAX ? SSB_TX_LEVEL / s->env : SSB_TX_GMAX;
+    /* the analytic signal: the band delayed as much as the Hilbert FIR */
+    s->xb[n] = s->xb[n + HIL_N] = b;
+    const float *q = &s->xb[s->n];
+    float h = 0;
+    for (int k = 1; k < HIL_N; k += 2)
+        h += s->hil[k] * q[HIL_N - 1 - k];
+    float yi = q[HIL_N / 2], yq = s->lsb ? -h : h;
+    float e = sqrtf(yi * yi + yq * yq);
+    if (e > 1) {
+        yi /= e;
+        yq /= e;
+    }
+    int k = dsp_rs_push(&s->ui, yi, oi);
+    dsp_rs_push(&s->uq, yq, oq);
+    for (int j = 0; j < k; j++)
+        out[j] = txcor_apply(&s->cor, oi[j] + I * oq[j]);
+    return k;
+}
+
 static void *radio_tx(void *arg)
 {
     static float lp[101], up[125 * 40];
@@ -910,10 +1018,19 @@ static void *radio_tx(void *arg)
     snd_pcm_t *p;
     bool ok = true;
     long last_stat = 0;
+    static struct ssbtx sx;
+    static float complex cq[TX_CHUNK * 125 / 48 + 32];
+    struct tx_cal cal;
+    bool ssb, have_cal = false;
+    float mix = rad.mix;
+    int lo, hi;
 
     (void)arg;
     atomic_store(&beat_tx, now_s());
     pthread_mutex_lock(&setl);
+    ssb = set.mode == A_USB || set.mode == A_LSB;
+    lo = set.lo;
+    hi = set.hi;
     dev = set.wide ? 5000 : 2500;
     sub_dev = set.wide ? 600 : 350;
     mic_g = powf(10, set.mic_db / 20);
@@ -927,12 +1044,22 @@ static void *radio_tx(void *arg)
     /* 48k -> 125k: L 125, M 48, the prototype at 6 MHz */
     dsp_lowpass(up, 125 * 40, 4000.0f / (AUDIO_RATE * 125.0f), 125);
     dsp_rs_init(&ip, 125, 48, up, 125 * 40);
+    if (ssb) {
+        /* the loopback test has no PA to correct: no DPD there */
+        have_cal = !loop_test && tx_cal_load(rad.cal, SSB_MIX, SSB_AMP, &cal);
+        if (have_cal)
+            mix = SSB_MIX;
+        else if (!loop_test)
+            ev("ERR no TX calibration for SSB: %.0f %% of full scale, no DPD",
+               SSB_AMP_NOCAL * 100);
+        ssbtx_init(&sx, set.mode == A_LSB, lo, hi, have_cal ? &cal : NULL);
+    }
 
     mic.n = mic.head = 0;
     atomic_store(&mic_run, true);
     have_mic = pthread_create(&mt, NULL, mic_thread, NULL) == 0;
     p = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 4096);
-    if (!p || rf_on(tx_freq) != 0) {
+    if (!p || rf_on(tx_freq, mix) != 0) {
         ev("ERR transmitter");
         ok = false;
     }
@@ -975,7 +1102,16 @@ static void *radio_tx(void *arg)
 
         int k = 0;
         bool bursting = mono_ms() < burst;
-        for (int i = 0; i < TX_CHUNK; i++) {
+        if (ssb) {
+            int nq = 0;
+            for (int i = 0; i < TX_CHUNK; i++)
+                nq += ssbtx_push(&sx, bq_run(&hp[1], bq_run(&hp[0], a[i] * mic_g)), &cq[nq]);
+            for (k = 0; k < nq; k++) {
+                iq[2 * k] = full(crealf(cq[k]));
+                iq[2 * k + 1] = full(cimagf(cq[k]));
+            }
+        }
+        for (int i = 0; i < TX_CHUNK && !ssb; i++) {
             float v = bq_run(&hp[1], bq_run(&hp[0], a[i] * mic_g));
             if (use_pre)
                 v = bq_run(&pre, v);
@@ -1048,6 +1184,8 @@ static void *radio_tx(void *arg)
     }
     dsp_rs_free(&ip);
     dsp_rs_free(&flt);
+    if (ssb)
+        ssbtx_free(&sx);
     ev("TX off, underruns %u%s", under, ok ? "" : " FAILED");
     atomic_store(&tx_run, false);
     return NULL;
@@ -1066,7 +1204,7 @@ static void radio_rx_start(void)
     set.gen++; /* the receiver starts afresh */
     set.retune = 0;
     pthread_mutex_unlock(&setl);
-    sx_setup(f);
+    sx_setup(f, rad.mix);
     sx1255_enable_rx(true);
     atomic_store(&rx_run, true);
     rx_active = pthread_create(&rx_t, NULL, radio_rx, NULL) == 0;
@@ -1098,13 +1236,13 @@ static bool radio_command(char *line)
     struct tone t;
 
     if (sscanf(line, "ptt %u", &v) == 1) {
-        if (v && set.mode != A_FM) {
-            ev("ERR TX only in FM");
+        if (v && set.mode == A_AM) {
+            ev("ERR no TX in AM");
             return true;
         }
         if (v && !tx_active) {
             pthread_mutex_lock(&setl);
-            long f = (long)set.freq + set.shift;
+            long f = (long)set.freq + (set.mode == A_FM ? set.shift : 0);
             pthread_mutex_unlock(&setl);
             if (f < F_MIN_TX || f > F_MAX_TX) {
                 ev("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
@@ -1229,7 +1367,7 @@ static int radio(void)
         ev("ERR SX1255");
         return 1;
     }
-    sx_setup(set.freq);
+    sx_setup(set.freq, rad.mix);
     rf_off();
     if (linht_ctrl_atten_init() == 0) {
         linht_ctrl_atten_set(1, rad.att0);
@@ -1345,8 +1483,9 @@ static int loop(const char *path)
     rf_off();
     sx1255_cleanup();
     fclose(f);
-    ev("LOOP %s: %d s at 125 kS/s, RX %+d Hz, silence 0-3 s, 1 kHz at 60 %% 3-6 s, dev %s kHz",
-       path, LOOP_S, LOOP_OFS, set.wide ? "5" : "2.5");
+    ev("LOOP %s: %s, %d s at 125 kS/s, RX %+d Hz, silence 0-3 s, 1 kHz at 60 %% 3-6 s%s", path,
+       mode_name[set.mode], LOOP_S, LOOP_OFS,
+       set.mode == A_FM ? (set.wide ? ", dev 5 kHz" : ", dev 2.5 kHz") : "");
     return 0;
 }
 
@@ -1362,10 +1501,12 @@ static void usage(const char *p)
             "usage: %s [-m MODE] [-f HZ] [-w LO:HI] [-s SHIFT] [-b 12.5|25] [-q SQ] [-r TONE]\n"
             "          [-t TONE] [-e EMPH]\n"
             "          [-g MIC_DB] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
-            "          [-o DC] [-a AUDIO] [-G]\n"
-            "  -m  fm, am, usb or lsb (fm), transmit in fm only\n"
-            "  -L  loopback test of FM transmit into the chip's receiver, nothing to the\n"
-            "      antenna: the I/Q to FILE (silence 3 s, 1 kHz at 60 %% 3 s)\n"
+            "          [-o DC] [-a AUDIO] [-C TX_CAL] [-G]\n"
+            "  -m  fm, am, usb or lsb (fm), transmit in fm, usb and lsb\n"
+            "  -L  loopback test of the transmitter (FM, USB or LSB) into the chip's\n"
+            "      receiver, nothing to the antenna: the I/Q to FILE (silence 3 s, 1 kHz\n"
+            "      at 60 %% 3 s)\n"
+            "  -C  TX calibration for SSB (" TX_CAL ")\n"
             "  -f  receive frequency, Hz; -s transmit shift, Hz (TX = RX + shift)\n"
             "  -w  SSB audio band, Hz (300:3000)\n"
             "  -b  channel, 12.5 or 25 kHz (2.5 or 5 kHz deviation)\n"
@@ -1394,7 +1535,7 @@ int main(int argc, char **argv)
     tone_parse("0", &set.tx_tone);
     const char *loop_path = NULL;
 
-    while ((c = getopt(argc, argv, "L:m:w:f:s:b:q:r:t:e:g:x:l:p:A:M:d:o:a:Gh")) != -1) {
+    while ((c = getopt(argc, argv, "L:m:w:f:s:b:q:r:t:e:g:x:l:p:A:M:d:o:a:C:Gh")) != -1) {
         switch (c) {
         case 'L': loop_path = optarg; break;
         case 'm':
@@ -1444,6 +1585,7 @@ int main(int argc, char **argv)
             break;
         }
         case 'a': rad.audio = optarg; break;
+        case 'C': rad.cal = optarg; break;
         case 'G': rad.noagc = true; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }

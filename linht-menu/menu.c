@@ -9,8 +9,8 @@
  *
  * RADIO picks the operating mode:
  *   M17         linht-m17 -R, PTT transmits, # writes an SMS, * settings.
- *   FM, SSB     run here, receive only: the TX path of the SX1255 and the
- *               PA stay off.
+ *   FM, AM,     linht-analog. PTT transmits in FM, USB and LSB (the SSB
+ *   USB, LSB    filter of the RX screen also on transmit), AM receives only.
  *   TETRA       TMO and DMO: linht-tetra, PTT transmits.
  *   All of them open hw:SX1255 themselves, so linht-zmq-proxy is stopped
  *   while they run. MSG still opens the message list of gui_test.
@@ -3330,7 +3330,7 @@ static void draw_rx(void)
     footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? "PTT  # sms  * set  0-9 freq" :
            is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" :
            is_ssb(st.mode) && ssbf_sel >= 0 ? "</> 20 Hz  * next  ESC undo" :
-           is_ssb(st.mode) ? "0-9 freq  </> step  * filt" :
+           is_ssb(st.mode) ? "PTT  0-9 freq  * filt" :
            st.mode == M_FM ? "PTT  * set  0-9 freq" : "0-9 freq  </> step", NULL);
 }
 
@@ -4014,7 +4014,7 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_PTT || k == K_PTT_UP) {
-            if (is_analog(st.mode) && st.mode != M_FM) {
+            if (st.mode == M_AM) {
                 if (k == K_PTT)
                     say("receive only");
                 return;
