@@ -367,6 +367,7 @@ static struct {
     double atten0, atten1, lna, pga, mix, dac;
     char rx_dc[400]; /* receive DC offset table MHZ:I:Q,... from CAL, "" none */
     char iq_rx[400], iq_tx[400]; /* IQ correction tables MHZ:RE:IM,... from CAL */
+    bool tx_cal_ok; /* rf: calibrated: true, the TX DC of CAL 1 */
     long m17_freq;
     int disp_timeout;
     int ssb_lo, ssb_hi; /* USB/LSB audio filter, Hz */
@@ -443,6 +444,10 @@ static void load_settings(void)
     cfg.dac = yaml_num(t, "dac_gain", 0);
     if (!t || !yaml_first(t, "rx_dc", cfg.rx_dc, sizeof(cfg.rx_dc)))
         cfg.rx_dc[0] = '\0';
+    {
+        char cv[8];
+        cfg.tx_cal_ok = t && yaml_first(t, "calibrated", cv, sizeof(cv)) && !strcmp(cv, "true");
+    }
     if (!t || !yaml_first(t, "iq_rx", cfg.iq_rx, sizeof(cfg.iq_rx)))
         cfg.iq_rx[0] = '\0';
     if (!t || !yaml_first(t, "iq_tx", cfg.iq_tx, sizeof(cfg.iq_tx)))
@@ -524,6 +529,15 @@ static struct {
            [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000 },
          433475000 };
 
+/* close a file written to replace another, its data on the flash first: a
+ * rename alone can leave the old content (or none) after a sudden power off */
+static int close_synced(FILE *f)
+{
+    int r = fflush(f) == 0 && fsync(fileno(f)) == 0 ? 0 : -1;
+
+    return fclose(f) == 0 && r == 0 ? 0 : -1;
+}
+
 static void load_state(void)
 {
     char *t = read_file(STATE_FILE);
@@ -566,8 +580,8 @@ static void save_state(void)
     for (int i = 0; i < M_COUNT; i++)
         fprintf(f, "f_%s: %ld\n", modes[i].key, st.freq[i]);
     fprintf(f, "f_spec: %ld\n", st.f_spec);
-    fclose(f);
-    rename(STATE_FILE ".tmp", STATE_FILE);
+    if (close_synced(f) == 0)
+        rename(STATE_FILE ".tmp", STATE_FILE);
 }
 
 /* ---- live data: D-Bus and sysfs, refreshed once a second ------------- */
@@ -1166,7 +1180,7 @@ static int yaml_set(const char *section, const char *key, const char *value,
     fwrite(t, 1, (size_t)(at - t), o);
     fputs(line, o);
     fputs(rest, o);
-    r = fclose(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
+    r = close_synced(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
     free(t);
     return r;
 }
@@ -1243,7 +1257,7 @@ static int yaml_set_sub(const char *block, const char *key, const char *value,
     fwrite(t, 1, (size_t)(at - t), o);
     fputs(line, o);
     fputs(rest, o);
-    r = fclose(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
+    r = close_synced(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
     free(t);
     return r;
 }
@@ -1670,9 +1684,14 @@ static void cell_status(int i, char *s, size_t n, Color *c)
         snprintf(s, n, "%d.%03d", (int)(st.f_spec / 1000000 % 1000), (int)(st.f_spec / 1000 % 1000));
         *c = C_VAL;
         break;
-    case 6:
-        snprintf(s, n, "GNSS %s", gns.ok && strcmp(gns.power, "standby") ? "on" : "off");
-        *c = C_VAL;
+    case 6: /* the calibration of Setup > Calibration: 1 TX DC, 2 RX DC, 5 IQ */
+        if (cfg.tx_cal_ok && cfg.rx_dc[0] && cfg.iq_rx[0] && cfg.iq_tx[0]) {
+            snprintf(s, n, "CAL OK");
+            *c = C_OK;
+        } else {
+            snprintf(s, n, "no CAL");
+            *c = C_WARN;
+        }
         break;
     case 7:
         snprintf(s, n, "%.8s", image_version());
@@ -2357,6 +2376,9 @@ static void draw_setup(void)
  *   4  DPD (placeholder): a self-calibration of the PA's DPD, through the
  *      T/R switch's leakage after the PA with the SX1255 in full duplex, if
  *      it proves out against the B210. Until then factory/tx_cal.yaml.
+ *   6  Clear: after a confirmation, i_dc q_dc 0 (calibrated false), rx_dc,
+ *      iq_rx and iq_tx empty, freq_corr 0. factory/tx_cal.yaml stays: it
+ *      cannot be measured again here.
  *   3  Frequency (placeholder): the reference frequency correction from a
  *      reference found on air, in this order: GNSS (PPS), digital TV, LTE450,
  *      a TETRA or P25 base station, NTP, else a failure saying what was tried.
@@ -2370,7 +2392,7 @@ static void draw_setup(void)
 #define CAL_IQ_TX_N 4  /* as IQ_TX_POINTS */
 #define TX_CAL_FILE "/var/lib/linht/factory/tx_cal.yaml"
 
-enum { CAL_NONE, CAL_LO, CAL_RXDC, CAL_FREQ, CAL_DPD, CAL_IQ };
+enum { CAL_NONE, CAL_LO, CAL_RXDC, CAL_FREQ, CAL_DPD, CAL_IQ, CAL_CLEAR };
 
 static struct {
     int what;           /* CAL_* */
@@ -2595,6 +2617,22 @@ static void cal_save(void)
 {
     bool ok = true;
 
+    if (cal.what == CAL_CLEAR) {
+        ok &= yaml_set_sub("rf", "i_dc", "0.0", "#baseband DC compensation - real component (-1.0..+1.0)") == 0;
+        ok &= yaml_set_sub("rf", "q_dc", "0.0", "#baseband DC compensation - imaginary component (-1.0..+1.0)") == 0;
+        ok &= yaml_set_sub("rf", "calibrated", "false", "#set to true if the baseband compensation parameters are valid") == 0;
+        ok &= yaml_set_sub("rf", "rx_dc", "\"\"", "#receiver DC offset, MHZ:I:Q per point, from CAL (CARI)") == 0;
+        ok &= yaml_set_sub("rf", "iq_rx", "\"\"", "#receiver IQ correction, MHZ:RE:IM per point, from CAL (CARI)") == 0;
+        ok &= yaml_set_sub("rf", "iq_tx", "\"\"", "#transmitter IQ correction, MHZ:RE:IM per point, from CAL (CARI)") == 0;
+        ok &= yaml_set_sub("rf", "freq_corr", "0.0", "#reference frequency correction, ppm") == 0;
+        cfg.i_dc = cfg.q_dc = 0;
+        cfg.tx_cal_ok = false;
+        cfg.rx_dc[0] = cfg.iq_rx[0] = cfg.iq_tx[0] = '\0';
+        cfg.freq_corr = 0;
+        say(ok ? "calibration cleared" : "clearing failed");
+        cal.what = CAL_NONE;
+        return;
+    }
     if (cal.what == CAL_RXDC) {
         char v[400], q[404];
         int n = 0;
@@ -2633,6 +2671,7 @@ static void cal_save(void)
         snprintf(v, sizeof(v), "%.4f", cal.q);
         ok &= yaml_set_sub("rf", "q_dc", v, "#baseband DC compensation - imaginary component (-1.0..+1.0)") == 0;
         ok &= yaml_set_sub("rf", "calibrated", "true", "#set to true if the baseband compensation parameters are valid") == 0;
+        cfg.tx_cal_ok = ok;
         if (ok) {
             cfg.i_dc = cal.i;
             cfg.q_dc = cal.q;
@@ -2653,7 +2692,7 @@ static void keys_cal(enum key k)
             return;
         }
         scr = S_SETUP;
-    } else if (k >= K_1 && k <= K_5) {
+    } else if (k >= K_1 && k <= K_6) {
         if (busy) {
             say("measuring, ESC cancels");
         } else if (!idle) {
@@ -2666,8 +2705,12 @@ static void keys_cal(enum key k)
             cal_placeholder(CAL_FREQ);
         } else if (k == K_4) {
             cal_placeholder(CAL_DPD);
-        } else {
+        } else if (k == K_5) {
             cal_iq_start();
+        } else { /* 6: asks first, ENT clears */
+            memset(&cal, 0, sizeof(cal));
+            cal.what = CAL_CLEAR;
+            cal.done = cal.ok = true;
         }
     } else if (k == K_ENT && cal.done && cal.ok) {
         cal_save();
@@ -2710,7 +2753,7 @@ static void draw_cal(void)
     free(r);
     free(t);
 
-    static const char *const name[] = { "", "TX LO", "RX DC", "Freq", "DPD", "IQ" };
+    static const char *const name[] = { "", "TX LO", "RX DC", "Freq", "DPD", "IQ", "Clear" };
     if (cal.what && !cal.done) {
         if (cal.what == CAL_RXDC)
             snprintf(b, sizeof(b), "%s: measuring %d/%d", name[cal.what], cal.rn, CAL_RXDC_N);
@@ -2735,6 +2778,9 @@ static void draw_cal(void)
     } else if (cal.what == CAL_LO) {
         snprintf(b, sizeof(b), "%+.4f %+.4f %.0fdB", cal.i, cal.q, cal.db);
         text(2, 14 + 12 * 6, C_OK, b);
+    } else if (cal.what == CAL_CLEAR) {
+        text(2, 14 + 12 * 6, C_WARN, "Clear 1, 2, 3 and 5?");
+        text(2, 14 + 12 * 7, C_DIM, "tx_cal.yaml (DPD) stays");
     } else if (cal.what == CAL_IQ) {
         /* the worst point before and after */
         float r0 = 999, r1 = 999, t0 = 999, t1 = 999;
@@ -2764,8 +2810,9 @@ static void draw_cal(void)
         text(2, 14 + 12 * 7, C_OK, b);
     }
     footer(cal.what && !cal.done ? "ESC cancel" :
+           cal.what == CAL_CLEAR ? "ENT clear  ESC keep" :
            cal.what && cal.ok ? "ENT save  ESC drop" :
-           cal.what ? "1-5 measure  ESC" : "1-5 measure  ESC back", NULL);
+           cal.what ? "1-6  ESC" : "1-5 measure 6 clear ESC", NULL);
 }
 
 /* ---- SATS: passes, the live position and Doppler-tuned reception ----- */
@@ -3759,7 +3806,7 @@ static int yaml_set_vfo0(const char *key, const char *value)
         fwrite(t, 1, (size_t)(l - t), o);
         fputs(line, o);
         fputs(eol, o);
-        r = fclose(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
+        r = close_synced(o) == 0 ? rename(SETTINGS_TMP, SETTINGS_FILE) : -1;
         break;
     }
     free(t);
@@ -3813,6 +3860,9 @@ static void mset_load(void)
     free(t);
 }
 
+static double state_dirty_at; /* when a frequency changed, 0 saved */
+static bool vfo0_dirty;
+
 static void set_freq(long hz)
 {
     if (hz < F_MIN || hz > F_MAX) {
@@ -3828,14 +3878,30 @@ static void set_freq(long hz)
         tetra_cmd("freq %ld\n", hz);
     else
         sx_tune(hz);
-    if (st.mode == M_M17) { /* vfo_0, which gui_test uses as well */
+    if (st.mode == M_M17) {
+        cfg.m17_freq = hz;
+        vfo0_dirty = true;
+    }
+    /* saved 2 s after the last change (state_flush): not a write per
+     * step while tuning fast */
+    state_dirty_at = now_s();
+}
+
+/* the frequencies to menu-state (and M17's to vfo_0 of settings.yaml, which
+ * gui_test uses as well), if they changed */
+static void state_flush(void)
+{
+    if (!state_dirty_at)
+        return;
+    if (vfo0_dirty) {
         char v[16];
-        snprintf(v, sizeof(v), "%ld", hz);
+        snprintf(v, sizeof(v), "%ld", cfg.m17_freq);
         yaml_set_vfo0("rx_freq", v);
         yaml_set_vfo0("tx_freq", v);
-        cfg.m17_freq = hz;
+        vfo0_dirty = false;
     }
     save_state();
+    state_dirty_at = 0;
 }
 
 static uint32_t mono_ms(void)
@@ -4062,7 +4128,7 @@ static void mset_save(void)
     ok &= yaml_set_vfo0("meta", v) == 0;
     if ((f = fopen(M17_META_FILE ".tmp", "w"))) {
         fprintf(f, "%s\n", mset.text);
-        ok &= fclose(f) == 0 && rename(M17_META_FILE ".tmp", M17_META_FILE) == 0;
+        ok &= close_synced(f) == 0 && rename(M17_META_FILE ".tmp", M17_META_FILE) == 0;
     } else
         ok = false;
     /* linht-m17 reads them at each transmission */
@@ -4686,6 +4752,8 @@ int main(void)
             backlight(false);
             lit = false;
         }
+        if (state_dirty_at && now_s() - state_dirty_at > 2)
+            state_flush();
         if (now_s() >= next_refresh) {
             refresh_live();
             next_refresh = now_s() + 1.0;
@@ -4767,6 +4835,7 @@ int main(void)
         }
     }
 
+    state_flush(); /* a frequency changed in the last 2 s */
     /* the spectrum first: rx_stop hands the SX1255 back to zmq_proxy,
      * which cannot open the sound card while the spectrum holds it */
     if (scr == S_SPEC)
