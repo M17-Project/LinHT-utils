@@ -11,17 +11,33 @@
  *   125 kS/s only (a start at another rate is refused with status 8).
  *   Signal formats CF32, CS16, CS8. LNA gain 0-48 dB in 6 dB steps (rounded),
  *   the PGA as given with -p. Frequency correction (ppm). DC offset
- *   correction: the LO leakage correction of the transmitter.
+ *   correction (0x09, on by default): on receive the SX1255's own offset,
+ *   from the table of -R (CAL in linht-menu, see -K), interpolated for the
+ *   frequency, then a DC tracker with a 1 s time constant for what is left
+ *   (a notch of about +-0.16 Hz: a carrier in the middle survives), on
+ *   transmit the LO leakage correction of tx_cal.yaml.
+ *   The offset (measured 2026-12-06): the same at any LNA gain and sample
+ *   rate, I from -0.3e-4 to +2.4e-4 of full scale over 360-510 MHz, Q about
+ *   +1.5e-4, steady to +-0.1e-4. Without a table: the tracker alone, its DC
+ *   bin about 45 dB down after the first seconds.
+ * -K measures the table: attenuators at their maximum, LNA 0 dB, the mean
+ *   I/Q over 1.2 s at 10 frequencies (about 14 s), "CAL rxdc MHZ I Q" lines,
+ *   then exits. Neither the attenuators nor the LNA move the offset (checked:
+ *   within +-0.1e-4), it drifts by about that over minutes: the tracker
+ *   above takes that.
  *   While the transmitter is keyed the DL stream sends nothing (with -T it
  *   sends the loopback: the transmitter 20 kHz below the middle).
  * Receive response: the SX1255's decimation droops like sinc(k f/fs)^N, about
  *   -4 dB at 0.2 fs, -9 dB at 0.3 fs and -16 to -18 dB at 0.4 fs, the same
  *   shape at all three rates (measured 2026-12-06: the median of the noise
  *   spectrum over 41 frequencies 360-510 MHz, the model fits it to 0.1 dB
- *   rms). DL is corrected with its inverse, a 31 tap FIR per rate: flat to
- *   +-0.2 dB up to 0.4 fs, the edge above 0.45 fs stays about 15 dB down.
- *   It boosts the edge by up to 18 dB: a strong signal there can clip in
- *   CS16 and CS8. -F streams the response as it is.
+ *   rms, measured and model differ by up to 0.5 dB at 0.47 fs, where the
+ *   noise aliased from outside adds to the measurement). DL is corrected with
+ *   the inverse of the model, a symmetric 63 tap FIR per rate (weighted least
+ *   squares with a zero at fs/2): -0.3 to +0.1 dB up to 0.47 fs (94 % of the
+ *   stream), -3.6 dB at 0.48 fs, -13.6 dB at 0.49 fs, a null at fs/2. It boosts
+ *   the edge by 22 to 24 dB, the aliases near +-0.5 fs with it, and a strong
+ *   signal there can clip in CS16 and CS8. -F streams the response as it is.
  * Transmit: the UL samples (|x| <= 1 the set output power, limited to 1)
  *   through the LO and gain (DPD) correction of tx_cal.yaml, the entry TETRA
  *   and SSB use (mixer -19.5 dB, amplitude 0.8). Without it: the mixer and DC
@@ -83,7 +99,7 @@
 #define TX_HOLD_MS 2  /* held back for the ramp down */
 #define TX_FIFO_MS 100
 
-#define RX_COMP_N 31
+#define RX_COMP_N 63
 
 #define CARI_VERSION 0x21
 #define IDENT "LinHT (M17 Project), SX1255, CARI 2.1 slave: 1 subdevice, I/Q, " \
@@ -106,6 +122,9 @@ static struct {
     bool loop;   /* test: the board PA off, the chip's driver into its receiver */
     bool daemon; /* stdin not read (started by hand or by a unit) */
     bool flat_off; /* DL without the receive response correction */
+    int rxdc_n;    /* the receive DC table, -R */
+    float rxdc_f[16];
+    float complex rxdc[16];
 } cfg = { .mix = -13.5f, .lna = 20, .pga = 24, .cal = TX_CAL, .port = CTRL_PORT };
 
 /* the subdevice's parameters, written by the main thread only */
@@ -267,14 +286,56 @@ static snd_pcm_t *rf_pcm(const char *dev, snd_pcm_stream_t dir, snd_pcm_uframes_
 
 /* ---- receive (DL) --------------------------------------------------------- */
 
+/* the inverse of the SX1255 receive response per rate, symmetric (see the
+ * comment at the top) */
 static const float rx_comp[3][RX_COMP_N] = {
     /* 125 kS/s: sinc(0.976 f/fs)^6.78 */
-    { -0.0159102f, 0.0361151f, -0.0610152f, 0.0844765f, -0.0972349f, 0.0883176f, -0.0475002f, -0.0314937f, 0.1474916f, -0.2884253f, 0.4277910f, -0.5195759f, 0.4872191f, -0.1959337f, -0.6036378f, 2.1711066f, -0.6036378f, -0.1959337f, 0.4872191f, -0.5195759f, 0.4277910f, -0.2884253f, 0.1474916f, -0.0314937f, -0.0475002f, 0.0883176f, -0.0972349f, 0.0844765f, -0.0610152f, 0.0361151f, -0.0159102f },
+    { 0.00851359f, -0.01419440f, 0.02110141f, -0.02931229f, 0.03887389f, -0.04982270f, 0.06215807f,
+      -0.07586297f, 0.09087749f, -0.10711985f, 0.12446000f, -0.14274058f, 0.16174999f, -0.18124213f,
+      0.20090741f, -0.22038867f, 0.23924596f, -0.25696227f, 0.27289164f, -0.28623752f, 0.29595494f,
+      -0.30065010f, 0.29834306f, -0.28611133f, 0.25936242f, -0.21049315f, 0.12607969f, 0.01911502f,
+      -0.27584040f, 0.75193942f, -1.67319784f, 3.28312969f, -1.67319784f, 0.75193942f, -0.27584040f,
+      0.01911502f, 0.12607969f, -0.21049315f, 0.25936242f, -0.28611133f, 0.29834306f, -0.30065010f,
+      0.29595494f, -0.28623752f, 0.27289164f, -0.25696227f, 0.23924596f, -0.22038867f, 0.20090741f,
+      -0.18124213f, 0.16174999f, -0.14274058f, 0.12446000f, -0.10711985f, 0.09087749f, -0.07586297f,
+      0.06215807f, -0.04982270f, 0.03887389f, -0.02931229f, 0.02110141f, -0.01419440f, 0.00851359f },
     /* 250 kS/s: sinc(0.966 f/fs)^7.13 */
-    { -0.0169761f, 0.0385080f, -0.0650117f, 0.0899260f, -0.1033584f, 0.0936134f, -0.0498301f, -0.0345846f, 0.1581972f, -0.3078439f, 0.4548312f, -0.5495512f, 0.5100237f, -0.1941575f, -0.6514809f, 2.2473540f, -0.6514809f, -0.1941575f, 0.5100237f, -0.5495512f, 0.4548312f, -0.3078439f, 0.1581972f, -0.0345846f, -0.0498301f, 0.0936134f, -0.1033584f, 0.0899260f, -0.0650117f, 0.0385080f, -0.0169761f },
+    { 0.00924847f, -0.01540817f, 0.02289616f, -0.03179623f, 0.04215860f, -0.05402222f, 0.06738561f,
+      -0.08222938f, 0.09848746f, -0.11606985f, 0.13483393f, -0.15460710f, 0.17515748f, -0.19621526f,
+      0.21744093f, -0.23844246f, 0.25873660f, -0.27775472f, 0.29478574f, -0.30895166f, 0.31909991f,
+      -0.32369236f, 0.32054475f, -0.30643621f, 0.27631601f, -0.22185001f, 0.12839753f, 0.03136099f,
+      -0.31173367f, 0.82593603f, -1.80214513f, 3.44357799f, -1.80214513f, 0.82593603f, -0.31173367f,
+      0.03136099f, 0.12839753f, -0.22185001f, 0.27631601f, -0.30643621f, 0.32054475f, -0.32369236f,
+      0.31909991f, -0.30895166f, 0.29478574f, -0.27775472f, 0.25873660f, -0.23844246f, 0.21744093f,
+      -0.19621526f, 0.17515748f, -0.15460710f, 0.13483393f, -0.11606985f, 0.09848746f, -0.08222938f,
+      0.06738561f, -0.05402222f, 0.04215860f, -0.03179623f, 0.02289616f, -0.01540817f, 0.00924847f },
     /* 500 kS/s: sinc(0.722 f/fs)^14.44 */
-    { -0.0210220f, 0.0476124f, -0.0802558f, 0.1107801f, -0.1269087f, 0.1141830f, -0.0592721f, -0.0457197f, 0.1985231f, -0.3820097f, 0.5593425f, -0.6671958f, 0.6021132f, -0.1912868f, -0.8392274f, 2.5507191f, -0.8392274f, -0.1912868f, 0.6021132f, -0.6671958f, 0.5593425f, -0.3820097f, 0.1985231f, -0.0457197f, -0.0592721f, 0.1141830f, -0.1269087f, 0.1107801f, -0.0802558f, 0.0476124f, -0.0210220f },
-};
+    { 0.01182908f, -0.01968443f, 0.02923126f, -0.04057564f, 0.05378060f, -0.06889464f, 0.08591441f,
+      -0.10481354f, 0.12550566f, -0.14787355f, 0.17173225f, -0.19685795f, 0.22295023f, -0.24965920f,
+      0.27654437f, -0.30309614f, 0.32868546f, -0.35257018f, 0.37382016f, -0.39128343f, 0.40344415f,
+      -0.40827400f, 0.40288803f, -0.38302769f, 0.34201859f, -0.26887247f, 0.14439188f, 0.06685138f,
+      -0.43372107f, 1.09295279f, -2.28695291f, 4.05548171f, -2.28695291f, 1.09295279f, -0.43372107f,
+      0.06685138f, 0.14439188f, -0.26887247f, 0.34201859f, -0.38302769f, 0.40288803f, -0.40827400f,
+      0.40344415f, -0.39128343f, 0.37382016f, -0.35257018f, 0.32868546f, -0.30309614f, 0.27654437f,
+      -0.24965920f, 0.22295023f, -0.19685795f, 0.17173225f, -0.14787355f, 0.12550566f, -0.10481354f,
+      0.08591441f, -0.06889464f, 0.05378060f, -0.04057564f, 0.02923126f, -0.01968443f, 0.01182908f },
+};/* the receive DC offset of the table for f, linear between its points */
+static float complex rx_dc_at(uint64_t f)
+{
+    float m = (float)(f / 1e6);
+    int n = cfg.rxdc_n;
+
+    if (n == 0)
+        return 0;
+    if (n == 1 || m <= cfg.rxdc_f[0])
+        return cfg.rxdc[0];
+    for (int i = 0; i < n - 1; i++)
+        if (m <= cfg.rxdc_f[i + 1]) {
+            float a = (m - cfg.rxdc_f[i]) / (cfg.rxdc_f[i + 1] - cfg.rxdc_f[i]);
+            return cfg.rxdc[i] + a * (cfg.rxdc[i + 1] - cfg.rxdc[i]);
+        }
+    return cfg.rxdc[n - 1];
+}
 
 static void *radio_rx(void *arg)
 {
@@ -287,6 +348,10 @@ static void *radio_rx(void *arg)
     const float *h = rx_comp[par.rate == 500000 ? 2 : par.rate == 250000 ? 1 : 0];
     float complex hist[2 * RX_COMP_N] = { 0 }; /* doubled: a window without wrapping */
     int hn = 0;
+    float complex dc = 0;
+    const float dc_a = 1.0f / (1.0f * (float)par.rate); /* 1 s */
+    uint64_t dc_f = 0;
+    float complex dc0 = 0;
 
     (void)arg;
     if (!p || !raw || !buf) {
@@ -323,15 +388,30 @@ static void *radio_rx(void *arg)
         }
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
             float re = raw[2 * i] / 2147483648.0f, im = raw[2 * i + 1] / 2147483648.0f;
+            if (par.dc) {
+                if (dc_f != par.rx_freq) { /* retuned: the table's value at once */
+                    dc_f = par.rx_freq;
+                    dc0 = rx_dc_at(dc_f);
+                    dc = 0;
+                }
+                float complex z = re + I * im - dc0;
+                dc += dc_a * (z - dc);
+                re = crealf(z - dc);
+                im = cimagf(z - dc);
+            }
             if (!cfg.flat_off) {
-                float complex acc = 0;
+                float ar = 0, ai = 0;
                 hist[hn] = hist[hn + RX_COMP_N] = re + I * im;
                 hn = (hn + 1) % RX_COMP_N;
                 const float complex *w = &hist[hn]; /* w[0] the oldest */
-                for (int k = 0; k < RX_COMP_N; k++)
-                    acc += h[k] * w[k];
-                re = crealf(acc);
-                im = cimagf(acc);
+                /* symmetric taps: the pairs first, then the middle one */
+                for (int k = 0; k < RX_COMP_N / 2; k++) {
+                    float complex v = w[k] + w[RX_COMP_N - 1 - k];
+                    ar += h[k] * crealf(v);
+                    ai += h[k] * cimagf(v);
+                }
+                re = ar + h[RX_COMP_N / 2] * crealf(w[RX_COMP_N / 2]);
+                im = ai + h[RX_COMP_N / 2] * cimagf(w[RX_COMP_N / 2]);
             }
             if (fmt == F_CF32) {
                 memcpy(buf + 8 * i, &re, 4);
@@ -806,7 +886,7 @@ static int set_param(uint8_t id, const uint8_t *v)
     case 0x09:
         if (v[0] > 1)
             return ST_RANGE;
-        par.dc = v[0]; /* used at the next transmission */
+        par.dc = v[0]; /* receive at once, transmit at the next transmission */
         return ST_OK;
     case 0x0A:
         if (v[0] != F_CF32 && v[0] != F_CS16 && v[0] != F_CS8)
@@ -1044,13 +1124,31 @@ static sd_bus *bus;
 
 static double charger(const char *name)
 {
+    static int last_err;
     double v = NAN;
+    int r;
 
-    if (bus && sd_bus_get_property_trivial(bus, "org.m17project.linht.Charger1",
-                                           "/org/m17project/linht/Charger1",
-                                           "org.m17project.linht.Charger1", name, NULL,
-                                           'd', &v) < 0)
-        v = NAN;
+    if (!bus && (r = sd_bus_open_system(&bus)) < 0) {
+        bus = NULL;
+        if (r != last_err)
+            fprintf(stderr, "linht-cari: system D-Bus: %s\n", strerror(-r));
+        last_err = r;
+        return NAN;
+    }
+    r = sd_bus_get_property_trivial(bus, "org.m17project.linht.Charger1",
+                                    "/org/m17project/linht/Charger1",
+                                    "org.m17project.linht.Charger1", name, NULL, 'd', &v);
+    if (r < 0) {
+        if (r != last_err)
+            fprintf(stderr, "linht-cari: %s from linht-chargerd: %s\n", name, strerror(-r));
+        last_err = r;
+        if (r == -ENOTCONN || r == -ECONNRESET) { /* reconnect at the next call */
+            sd_bus_flush_close_unref(bus);
+            bus = NULL;
+        }
+        return NAN;
+    }
+    last_err = 0;
     return v;
 }
 
@@ -1124,6 +1222,76 @@ static void status(bool force)
         }
 }
 
+/* ---- receive DC calibration (-K) -------------------------------------------- */
+
+#define RXDC_POINTS 10 /* 360 to 510 MHz, 16.7 MHz apart */
+#define RXDC_MAX 16
+
+static int cal_rx_dc(void)
+{
+    static int32_t raw[2 * 1024];
+    snd_pcm_t *p;
+
+    linht_ctrl_atten_set(1, 31.5); /* no signal from outside */
+    linht_ctrl_atten_set(2, 31.5);
+    par.lna = 0;
+    par.rate = 125000;
+    pthread_mutex_lock(&sx_lock);
+    sx_rx_config();
+    pthread_mutex_unlock(&sx_lock);
+    p = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
+    if (!p) {
+        out("ERR capture");
+        return 1;
+    }
+    for (int k = 0; k < RXDC_POINTS && !quit; k++) {
+        double si = 0, sq = 0;
+        long n = 0;
+        float mhz = 360.0f + 150.0f * (float)k / (RXDC_POINTS - 1);
+
+        sx1255_set_rx_freq(corr((uint64_t)(mhz * 1e6)));
+        snd_pcm_drop(p);
+        snd_pcm_prepare(p);
+        snd_pcm_start(p);
+        for (long got = 0; got < 125000 * 135 / 100 && !quit;) { /* 0.15 s settle, 1.2 s */
+            snd_pcm_sframes_t r = snd_pcm_readi(p, raw, 1024);
+            if (r < 0) {
+                snd_pcm_recover(p, (int)r, 1);
+                snd_pcm_start(p);
+                continue;
+            }
+            for (snd_pcm_sframes_t i = 0; i < r; i++, got++)
+                if (got >= 125000 * 15 / 100) {
+                    si += raw[2 * i] / 2147483648.0;
+                    sq += raw[2 * i + 1] / 2147483648.0;
+                    n++;
+                }
+        }
+        if (n)
+            out("CAL rxdc %.1f %+.7f %+.7f", mhz, si / n, sq / n);
+    }
+    snd_pcm_drop(p);
+    snd_pcm_close(p);
+    out("CAL rxdc done");
+    return 0;
+}
+
+/* -R "MHZ:I:Q,MHZ:I:Q,...", ascending */
+static void parse_rx_dc(const char *s)
+{
+    cfg.rxdc_n = 0;
+    while (s && *s && cfg.rxdc_n < RXDC_MAX) {
+        float f, i, q;
+        if (sscanf(s, "%f:%f:%f", &f, &i, &q) != 3)
+            break;
+        cfg.rxdc_f[cfg.rxdc_n] = f;
+        cfg.rxdc[cfg.rxdc_n++] = i + I * q;
+        s = strchr(s, ',');
+        if (s)
+            s++;
+    }
+}
+
 /* ---- main ------------------------------------------------------------------- */
 
 static void on_signal(int s)
@@ -1136,7 +1304,7 @@ static void usage(const char *p)
 {
     fprintf(stderr,
             "usage: %s [-c PORT] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
-            "          [-o DC] [-C TX_CAL] [-T] [-D] [-F]\n"
+            "          [-o DC] [-C TX_CAL] [-R RX_DC] [-K] [-T] [-D] [-F]\n"
             "  -c  CTRL REP port (%d)\n"
             "  -x  frequency correction, ppm (the default of parameter 0x06)\n"
             "  -l  LNA gain, dB (20, parameter 0x02), -p PGA gain, dB (24), -A attenuators\n"
@@ -1146,6 +1314,8 @@ static void usage(const char *p)
             "      (RX = TX + 20 kHz), nothing to the antenna\n"
             "  -D  do not read stdin (by hand, or from a unit): SIGTERM ends it\n"
             "  -F  DL without the correction of the receive response (sinc droop)\n"
+            "  -R  receive DC table MHZ:I:Q,... (from -K), subtracted when 0x09 is on\n"
+            "  -K  measure that table (attenuators at maximum, LNA 0), print it, exit\n"
             "stdin: quit, or its end. stdout: L0..L6 status lines, TX 1|0, STAT\n",
             p, CTRL_PORT);
 }
@@ -1153,8 +1323,9 @@ static void usage(const char *p)
 int main(int argc, char **argv)
 {
     int c;
+    bool cal = false;
 
-    while ((c = getopt(argc, argv, "c:x:l:p:A:M:d:o:C:TDFh")) != -1) {
+    while ((c = getopt(argc, argv, "c:x:l:p:A:M:d:o:C:R:KTDFh")) != -1) {
         switch (c) {
         case 'c': cfg.port = atoi(optarg); break;
         case 'x': cfg.ppm = (float)atof(optarg); break;
@@ -1173,6 +1344,8 @@ int main(int argc, char **argv)
         case 'T': cfg.loop = true; break;
         case 'D': cfg.daemon = true; break;
         case 'F': cfg.flat_off = true; break;
+        case 'R': parse_rx_dc(optarg); break;
+        case 'K': cal = true; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }
     }
@@ -1192,6 +1365,13 @@ int main(int argc, char **argv)
         linht_ctrl_atten_set(1, cfg.att0);
         linht_ctrl_atten_set(2, cfg.att1);
     }
+    if (cal) {
+        int r = cal_rx_dc();
+        sx1255_enable_rx(false);
+        sx1255_cleanup();
+        linht_ctrl_atten_cleanup();
+        return r;
+    }
     pthread_mutex_lock(&sx_lock);
     sx_rx_config();
     pthread_mutex_unlock(&sx_lock);
@@ -1202,8 +1382,6 @@ int main(int argc, char **argv)
         out("L0 ERR port %d", cfg.port);
         return 1;
     }
-    if (sd_bus_open_system(&bus) < 0)
-        bus = NULL;
     atomic_store(&beat_main, now_s());
     pthread_create(&wd_t, NULL, watchdog, NULL);
     status(true);
