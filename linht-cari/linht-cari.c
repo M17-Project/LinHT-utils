@@ -20,6 +20,19 @@
  *   rate, I from -0.3e-4 to +2.4e-4 of full scale over 360-510 MHz, Q about
  *   +1.5e-4, steady to +-0.1e-4. Without a table: the tracker alone, its DC
  *   bin about 45 dB down after the first seconds.
+ * IQ imbalance (tables -I for RX, -X for TX, from -Q, interpolated for the
+ *   frequency): DL z - w conj(z) after the DC correction, UL x - v conj(x)
+ *   before the TX correction.
+ * -Q measures w and v through the chip's own loopback (board PA off, nothing
+ *   goes out, the user allowed it outside 420-450 MHz for this): a 10 kHz
+ *   tone, the receiver 20 kHz above the transmitter. w at 10 frequencies
+ *   360-510 MHz from the tone and its exact mirror in the receiver, v at 4
+ *   frequencies 420-450 MHz by moving it until the transmitter's image (2 LO -
+ *   tone, near -30 kHz) is at its smallest (the image power is a paraboloid
+ *   in v, a few points find its bottom). "CAL iq rx MHZ RE IM DB0 DB1" and
+ *   "CAL iq tx MHZ RE IM DB0 DB1" (image rejection before and after), then
+ *   exits. 2026-12-06 at 433.5 MHz: RX 42.6 dB, TX 55.0 dB before, both
+ *   beyond 85 dB after (the limit of the measurement).
  * -K measures the table: attenuators at their maximum, LNA 0 dB, the mean
  *   I/Q over 1.2 s at 10 frequencies (about 14 s), "CAL rxdc MHZ I Q" lines,
  *   then exits. Neither the attenuators nor the LNA move the offset (checked:
@@ -112,6 +125,13 @@ enum { TX_IDLE = 0, TX_ON = 1, TX_TRIPPED = 2 };
 
 /* ---- settings and state ------------------------------------------------- */
 
+/* a correction per frequency, MHZ:RE:IM,... ascending, linear in between */
+struct ftab {
+    int n;
+    float f[16];
+    float complex v[16];
+};
+
 static struct {
     float ppm, mix;
     int lna, pga, dac;
@@ -122,9 +142,7 @@ static struct {
     bool loop;   /* test: the board PA off, the chip's driver into its receiver */
     bool daemon; /* stdin not read (started by hand or by a unit) */
     bool flat_off; /* DL without the receive response correction */
-    int rxdc_n;    /* the receive DC table, -R */
-    float rxdc_f[16];
-    float complex rxdc[16];
+    struct ftab rxdc, rxiq, txiq; /* -R, -I, -X */
 } cfg = { .mix = -13.5f, .lna = 20, .pga = 24, .cal = TX_CAL, .port = CTRL_PORT };
 
 /* the subdevice's parameters, written by the main thread only */
@@ -319,22 +337,22 @@ static const float rx_comp[3][RX_COMP_N] = {
       0.40344415f, -0.39128343f, 0.37382016f, -0.35257018f, 0.32868546f, -0.30309614f, 0.27654437f,
       -0.24965920f, 0.22295023f, -0.19685795f, 0.17173225f, -0.14787355f, 0.12550566f, -0.10481354f,
       0.08591441f, -0.06889464f, 0.05378060f, -0.04057564f, 0.02923126f, -0.01968443f, 0.01182908f },
-};/* the receive DC offset of the table for f, linear between its points */
-static float complex rx_dc_at(uint64_t f)
+};/* the value of a table for f, linear between its points, the end values
+ * beyond them, 0 for an empty table */
+static float complex tab_at(const struct ftab *t, uint64_t f)
 {
     float m = (float)(f / 1e6);
-    int n = cfg.rxdc_n;
 
-    if (n == 0)
+    if (t->n == 0)
         return 0;
-    if (n == 1 || m <= cfg.rxdc_f[0])
-        return cfg.rxdc[0];
-    for (int i = 0; i < n - 1; i++)
-        if (m <= cfg.rxdc_f[i + 1]) {
-            float a = (m - cfg.rxdc_f[i]) / (cfg.rxdc_f[i + 1] - cfg.rxdc_f[i]);
-            return cfg.rxdc[i] + a * (cfg.rxdc[i + 1] - cfg.rxdc[i]);
+    if (t->n == 1 || m <= t->f[0])
+        return t->v[0];
+    for (int i = 0; i < t->n - 1; i++)
+        if (m <= t->f[i + 1]) {
+            float a = (m - t->f[i]) / (t->f[i + 1] - t->f[i]);
+            return t->v[i] + a * (t->v[i + 1] - t->v[i]);
         }
-    return cfg.rxdc[n - 1];
+    return t->v[t->n - 1];
 }
 
 static void *radio_rx(void *arg)
@@ -351,7 +369,8 @@ static void *radio_rx(void *arg)
     float complex dc = 0;
     const float dc_a = 1.0f / (1.0f * (float)par.rate); /* 1 s */
     uint64_t dc_f = 0;
-    float complex dc0 = 0;
+    float complex dc0 = 0, iqw = 0;
+    uint64_t iq_f = 0;
 
     (void)arg;
     if (!p || !raw || !buf) {
@@ -391,13 +410,23 @@ static void *radio_rx(void *arg)
             if (par.dc) {
                 if (dc_f != par.rx_freq) { /* retuned: the table's value at once */
                     dc_f = par.rx_freq;
-                    dc0 = rx_dc_at(dc_f);
+                    dc0 = tab_at(&cfg.rxdc, dc_f);
                     dc = 0;
                 }
                 float complex z = re + I * im - dc0;
                 dc += dc_a * (z - dc);
                 re = crealf(z - dc);
                 im = cimagf(z - dc);
+            }
+            if (cfg.rxiq.n) {
+                if (iq_f != par.rx_freq) {
+                    iq_f = par.rx_freq;
+                    iqw = tab_at(&cfg.rxiq, iq_f);
+                }
+                float complex z = re + I * im;
+                z -= iqw * conjf(z);
+                re = crealf(z);
+                im = cimagf(z);
             }
             if (!cfg.flat_off) {
                 float ar = 0, ai = 0;
@@ -462,23 +491,32 @@ static void *watchdog(void *arg)
     return NULL;
 }
 
-/* UL samples of any format to unit-scale complex, n samples */
+/* one UL sample of any format to unit scale */
+static float complex ul_one(const uint8_t *b, int i, uint8_t fmt)
+{
+    if (fmt == F_CF32) {
+        float re, im;
+        memcpy(&re, b + 8 * i, 4);
+        memcpy(&im, b + 8 * i + 4, 4);
+        return (isfinite(re) ? re : 0) + I * (isfinite(im) ? im : 0);
+    }
+    if (fmt == F_CS16) {
+        int16_t re, im;
+        memcpy(&re, b + 4 * i, 2);
+        memcpy(&im, b + 4 * i + 2, 2);
+        return re / 32768.0f + I * (im / 32768.0f);
+    }
+    return (int8_t)b[2 * i] / 128.0f + I * ((int8_t)b[2 * i + 1] / 128.0f);
+}
+
+static float complex tx_iqv; /* the transmitter's IQ correction, per transmission */
+
+/* n UL samples to unit-scale complex, with the transmitter's IQ correction */
 static void ul_convert(const uint8_t *b, int n, uint8_t fmt, float complex *o)
 {
     for (int i = 0; i < n; i++) {
-        if (fmt == F_CF32) {
-            float re, im;
-            memcpy(&re, b + 8 * i, 4);
-            memcpy(&im, b + 8 * i + 4, 4);
-            o[i] = (isfinite(re) ? re : 0) + I * (isfinite(im) ? im : 0);
-        } else if (fmt == F_CS16) {
-            int16_t re, im;
-            memcpy(&re, b + 4 * i, 2);
-            memcpy(&im, b + 4 * i + 2, 2);
-            o[i] = re / 32768.0f + I * (im / 32768.0f);
-        } else {
-            o[i] = (int8_t)b[2 * i] / 128.0f + I * ((int8_t)b[2 * i + 1] / 128.0f);
-        }
+        o[i] = ul_one(b, i, fmt);
+        o[i] -= tx_iqv * conjf(o[i]);
     }
 }
 
@@ -493,6 +531,8 @@ static void *radio_tx(void *arg)
     size_t pm_off = 0;
     uint8_t fmt = par.fmt;
     uint64_t f = par.tx_freq;
+
+    tx_iqv = tab_at(&cfg.txiq, f);
     int head = 0, n = 0, end_state = TX_IDLE;
     struct tx_cal cal;
     struct txcor cor;
@@ -1225,7 +1265,6 @@ static void status(bool force)
 /* ---- receive DC calibration (-K) -------------------------------------------- */
 
 #define RXDC_POINTS 10 /* 360 to 510 MHz, 16.7 MHz apart */
-#define RXDC_MAX 16
 
 static int cal_rx_dc(void)
 {
@@ -1276,16 +1315,284 @@ static int cal_rx_dc(void)
     return 0;
 }
 
-/* -R "MHZ:I:Q,MHZ:I:Q,...", ascending */
-static void parse_rx_dc(const char *s)
+/* ---- IQ calibration (-Q) ------------------------------------------------- */
+
+#define IQ_TONE 10000.0 /* Hz above the transmitter */
+#define IQ_OFS 20000    /* the receiver above the transmitter */
+#define IQ_N 16384      /* 131 ms at 125 kS/s, 7.6 Hz a bin */
+#define IQ_RX_POINTS 10 /* 360 to 510 MHz, as the DC table */
+#define IQ_TX_POINTS 4  /* 420 to 450 MHz, where it transmits */
+
+static pthread_mutex_t iq_lock = PTHREAD_MUTEX_INITIALIZER;
+static float complex iq_v; /* the transmitter's correction being tried */
+static atomic_bool iq_run;
+
+static void fft(float complex *x, int n)
 {
-    cfg.rxdc_n = 0;
-    while (s && *s && cfg.rxdc_n < RXDC_MAX) {
-        float f, i, q;
-        if (sscanf(s, "%f:%f:%f", &f, &i, &q) != 3)
+    for (int i = 1, j = 0; i < n; i++) {
+        int b = n >> 1;
+        for (; j & b; b >>= 1)
+            j ^= b;
+        j ^= b;
+        if (i < j) {
+            float complex t = x[i];
+            x[i] = x[j];
+            x[j] = t;
+        }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        float complex w = cexpf(-2 * I * (float)M_PI / len);
+        for (int i = 0; i < n; i += len) {
+            float complex u = 1;
+            for (int k = 0; k < len / 2; k++) {
+                float complex a = x[i + k], b = x[i + k + len / 2] * u;
+                x[i + k] = a + b;
+                x[i + k + len / 2] = a - b;
+                u *= w;
+            }
+        }
+    }
+}
+
+/* the tone, with the correction of the moment, as long as iq_run */
+static void *iq_tx(void *arg)
+{
+    snd_pcm_t *p = arg;
+    static int32_t b[2 * 1024];
+    double ph = 0, w = 2 * M_PI * IQ_TONE / TX_RATE;
+
+    while (atomic_load(&iq_run) && !quit) {
+        pthread_mutex_lock(&iq_lock);
+        float complex v = iq_v;
+        pthread_mutex_unlock(&iq_lock);
+        for (int i = 0; i < 1024; i++) {
+            float complex x = 0.5f * cexpf(I * (float)ph);
+            ph = remainder(ph + w, 2 * M_PI);
+            x = x - v * conjf(x) + cfg.dc;
+            b[2 * i] = (int32_t)lrintf(crealf(x) * 2147483520.0f);
+            b[2 * i + 1] = (int32_t)lrintf(cimagf(x) * 2147483520.0f);
+        }
+        snd_pcm_sframes_t r = snd_pcm_writei(p, b, 1024);
+        if (r < 0)
+            snd_pcm_recover(p, (int)r, 1);
+    }
+    return NULL;
+}
+
+/* IQ_N fresh samples, Hann windowed, transformed */
+static int iq_grab(snd_pcm_t *c, float complex *x)
+{
+    static int32_t raw[2 * 1024];
+    int got = -4096; /* the first 33 ms are dropped */
+
+    snd_pcm_drop(c);
+    snd_pcm_prepare(c);
+    snd_pcm_start(c);
+    while (got < IQ_N && !quit) {
+        snd_pcm_sframes_t r = snd_pcm_readi(c, raw, 1024);
+        if (r < 0) {
+            snd_pcm_recover(c, (int)r, 1);
+            snd_pcm_start(c);
+            continue;
+        }
+        for (snd_pcm_sframes_t i = 0; i < r && got < IQ_N; i++, got++)
+            if (got >= 0) {
+                float h = 0.5f - 0.5f * cosf(2 * (float)M_PI * got / IQ_N);
+                x[got] = h * (raw[2 * i] / 2147483648.0f + I * (raw[2 * i + 1] / 2147483648.0f));
+            }
+    }
+    if (quit)
+        return -1;
+    fft(x, IQ_N);
+    return 0;
+}
+
+/* the bin of the largest value within +-w bins of k */
+static int iq_peak(const float complex *X, int k, int w)
+{
+    int best = k;
+    for (int i = k - w; i <= k + w; i++) {
+        int j = (i + IQ_N) % IQ_N;
+        if (cabsf(X[j]) > cabsf(X[(best + IQ_N) % IQ_N]))
+            best = j;
+    }
+    return (best + IQ_N) % IQ_N;
+}
+
+/* the power of +-2 bins around k */
+static double iq_pow(const float complex *X, int k)
+{
+    double s = 0;
+    for (int i = k - 2; i <= k + 2; i++) {
+        float complex v = X[(i + IQ_N) % IQ_N];
+        s += crealf(v) * crealf(v) + cimagf(v) * cimagf(v);
+    }
+    return s;
+}
+
+/* the transmitter's image against its tone with correction v */
+static double iq_tx_image(snd_pcm_t *c, float complex *X, float complex v, int kw)
+{
+    pthread_mutex_lock(&iq_lock);
+    iq_v = v;
+    pthread_mutex_unlock(&iq_lock);
+    usleep(120000); /* the new samples through the playback buffer */
+    if (iq_grab(c, X) != 0)
+        return NAN;
+    int ki = iq_peak(X, kw - (int)lround(2 * IQ_TONE * IQ_N / TX_RATE), 4);
+    return iq_pow(X, ki) / iq_pow(X, kw);
+}
+
+/* the bottom of the image power around v, from 5 points d apart */
+static float complex iq_step(snd_pcm_t *c, float complex *X, float complex v, float d, int kw,
+                             double *f0)
+{
+    double f[5];
+    const float complex at[5] = { 0, d, -d, I * d, -I * d };
+
+    for (int i = 0; i < 5; i++)
+        f[i] = iq_tx_image(c, X, v + at[i], kw);
+    *f0 = f[0];
+    double cx = f[1] + f[2] - 2 * f[0], cy = f[3] + f[4] - 2 * f[0];
+    float dx = cx > 0 ? (float)(-(f[1] - f[2]) * d / (2 * cx)) : 0;
+    float dy = cy > 0 ? (float)(-(f[3] - f[4]) * d / (2 * cy)) : 0;
+    /* no more than one step d at a time */
+    dx = fmaxf(-d, fminf(d, dx));
+    dy = fmaxf(-d, fminf(d, dy));
+    return v + dx + I * dy;
+}
+
+/* the transmitter at ftx, the receiver IQ_OFS above, both locked */
+static void iq_tune(uint64_t ftx)
+{
+    sx1255_set_tx_freq(corr(ftx));
+    sx1255_set_rx_freq(corr(ftx + IQ_OFS));
+    sx1255_wait_pll_lock(true, true, 200000);
+    usleep(100000);
+}
+
+/* the bin of the tone in the receiver */
+static int iq_tone_bin(const float complex *X)
+{
+    return iq_peak(X, IQ_N - (int)lround((IQ_OFS - IQ_TONE) * IQ_N / TX_RATE), 40);
+}
+
+static int cal_iq(void)
+{
+    static float complex X[IQ_N];
+    pthread_t t;
+    snd_pcm_t *pb, *c;
+    int r = 1;
+
+    linht_ctrl_pa_enable_set(false); /* nothing to the antenna */
+    linht_ctrl_tx_rx_switch_set(false);
+    sx1255_reset();
+    sx1255_set_rate(SX1255_RATE_125K);
+    sx1255_set_tx_freq(corr(433500000));
+    sx1255_set_rx_freq(corr(433500000 + IQ_OFS));
+    sx1255_set_lna_gain((uint8_t)(cfg.lna / 6 * 6));
+    sx1255_set_pga_gain((uint8_t)cfg.pga);
+    sx1255_set_dac_gain((int8_t)cfg.dac);
+    sx1255_set_mixer_gain(cfg.mix);
+    sx1255_enable_tx(true);
+    if (sx1255_wait_pll_lock(true, false, 200000) != 0) {
+        out("ERR TX PLL");
+        sx1255_enable_tx(false);
+        return 1;
+    }
+    sx1255_enable_tx_pa(true); /* the chip's driver, into its receiver */
+    sx1255_enable_rx(true);
+    sx1255_enable_rf_loopback(true);
+    pb = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 2048);
+    c = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
+    if (!pb || !c) {
+        out("ERR sound");
+        goto end;
+    }
+    atomic_store(&iq_run, true);
+    if (pthread_create(&t, NULL, iq_tx, pb) != 0)
+        goto end;
+    usleep(300000);
+
+    /* the receiver over its range: the tone and its exact mirror */
+    for (int p = 0; p < IQ_RX_POINTS && !quit; p++) {
+        float mhz = 360.0f + 150.0f * (float)p / (IQ_RX_POINTS - 1);
+        float complex w = 0;
+        double irr0 = 0, irr1 = 0;
+        int kw = 0;
+
+        iq_tune((uint64_t)(mhz * 1e6) - IQ_OFS);
+        for (int n = 0; n < 3 && !quit; n++) {
+            if (iq_grab(c, X) != 0)
+                break;
+            kw = iq_tone_bin(X);
+            float complex A = X[kw], B = X[(IQ_N - kw) % IQ_N];
+            w += B / conjf(A) / 3;
+            irr0 += 20 * log10(cabsf(A) / cabsf(B)) / 3;
+        }
+        if (quit || iq_grab(c, X) != 0)
             break;
-        cfg.rxdc_f[cfg.rxdc_n] = f;
-        cfg.rxdc[cfg.rxdc_n++] = i + I * q;
+        /* a check on a fresh capture: the correction is linear, in the
+         * spectrum B' = B - w conj(A) */
+        float complex A = X[kw], B = X[(IQ_N - kw) % IQ_N];
+        irr1 = 20 * log10(cabsf(A - w * conjf(B)) / cabsf(B - w * conjf(A)));
+        out("CAL iq rx %.1f %+.6f %+.6f %.1f %.1f", mhz, crealf(w), cimagf(w), irr0, irr1);
+    }
+
+    /* the transmitter over 420-450 MHz: its image near -30 kHz to the smallest */
+    for (int p = 0; p < IQ_TX_POINTS && !quit; p++) {
+        float mhz = 420.0f + 30.0f * (float)p / (IQ_TX_POINTS - 1);
+        const float d[3] = { 0.02f, 0.006f, 0.002f };
+        float complex v = 0;
+        double f0 = 0, first = 0;
+
+        pthread_mutex_lock(&iq_lock);
+        iq_v = 0;
+        pthread_mutex_unlock(&iq_lock);
+        iq_tune((uint64_t)(mhz * 1e6));
+        if (iq_grab(c, X) != 0)
+            break;
+        int kw = iq_tone_bin(X);
+        for (int i = 0; i < 3 && !quit; i++) {
+            v = iq_step(c, X, v, d[i], kw, &f0);
+            if (i == 0)
+                first = f0;
+        }
+        if (quit)
+            break;
+        double last = iq_tx_image(c, X, v, kw);
+        out("CAL iq tx %.1f %+.6f %+.6f %.1f %.1f", mhz, crealf(v), cimagf(v),
+            -10 * log10(first), -10 * log10(last));
+    }
+    r = quit ? 1 : 0;
+    atomic_store(&iq_run, false);
+    pthread_join(t, NULL);
+end:
+    if (pb) {
+        snd_pcm_drop(pb);
+        snd_pcm_close(pb);
+    }
+    if (c) {
+        snd_pcm_drop(c);
+        snd_pcm_close(c);
+    }
+    sx1255_enable_rf_loopback(false);
+    rf_off();
+    sx1255_enable_rx(false);
+    out("CAL iq done");
+    return r;
+}
+
+/* "MHZ:RE:IM,MHZ:RE:IM,...", ascending */
+static void parse_tab(const char *s, struct ftab *t)
+{
+    t->n = 0;
+    while (s && *s && t->n < 16) {
+        float f, re, im;
+        if (sscanf(s, "%f:%f:%f", &f, &re, &im) != 3)
+            break;
+        t->f[t->n] = f;
+        t->v[t->n++] = re + I * im;
         s = strchr(s, ',');
         if (s)
             s++;
@@ -1304,7 +1611,8 @@ static void usage(const char *p)
 {
     fprintf(stderr,
             "usage: %s [-c PORT] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
-            "          [-o DC] [-C TX_CAL] [-R RX_DC] [-K] [-T] [-D] [-F]\n"
+            "          [-o DC] [-C TX_CAL] [-R RX_DC] [-I RX_IQ] [-X TX_IQ] [-K] [-Q] [-T]\n"
+            "          [-D] [-F]\n"
             "  -c  CTRL REP port (%d)\n"
             "  -x  frequency correction, ppm (the default of parameter 0x06)\n"
             "  -l  LNA gain, dB (20, parameter 0x02), -p PGA gain, dB (24), -A attenuators\n"
@@ -1316,6 +1624,8 @@ static void usage(const char *p)
             "  -F  DL without the correction of the receive response (sinc droop)\n"
             "  -R  receive DC table MHZ:I:Q,... (from -K), subtracted when 0x09 is on\n"
             "  -K  measure that table (attenuators at maximum, LNA 0), print it, exit\n"
+            "  -I  RX IQ correction table, -X the TX one, MHZ:RE:IM,... (from -Q)\n"
+            "  -Q  measure both through the chip's loopback, print them, exit\n"
             "stdin: quit, or its end. stdout: L0..L6 status lines, TX 1|0, STAT\n",
             p, CTRL_PORT);
 }
@@ -1323,9 +1633,9 @@ static void usage(const char *p)
 int main(int argc, char **argv)
 {
     int c;
-    bool cal = false;
+    bool cal = false, cal_q = false;
 
-    while ((c = getopt(argc, argv, "c:x:l:p:A:M:d:o:C:R:KTDFh")) != -1) {
+    while ((c = getopt(argc, argv, "c:x:l:p:A:M:d:o:C:R:I:X:KQTDFh")) != -1) {
         switch (c) {
         case 'c': cfg.port = atoi(optarg); break;
         case 'x': cfg.ppm = (float)atof(optarg); break;
@@ -1344,8 +1654,11 @@ int main(int argc, char **argv)
         case 'T': cfg.loop = true; break;
         case 'D': cfg.daemon = true; break;
         case 'F': cfg.flat_off = true; break;
-        case 'R': parse_rx_dc(optarg); break;
+        case 'R': parse_tab(optarg, &cfg.rxdc); break;
         case 'K': cal = true; break;
+        case 'Q': cal_q = true; break;
+        case 'I': parse_tab(optarg, &cfg.rxiq); break;
+        case 'X': parse_tab(optarg, &cfg.txiq); break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }
     }
@@ -1365,8 +1678,8 @@ int main(int argc, char **argv)
         linht_ctrl_atten_set(1, cfg.att0);
         linht_ctrl_atten_set(2, cfg.att1);
     }
-    if (cal) {
-        int r = cal_rx_dc();
+    if (cal || cal_q) {
+        int r = cal ? cal_rx_dc() : cal_iq();
         sx1255_enable_rx(false);
         sx1255_cleanup();
         linht_ctrl_atten_cleanup();

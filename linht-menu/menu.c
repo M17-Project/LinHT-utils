@@ -366,6 +366,7 @@ static struct {
     double freq_corr, i_dc, q_dc, iq_bal, iq_theta;
     double atten0, atten1, lna, pga, mix, dac;
     char rx_dc[400]; /* receive DC offset table MHZ:I:Q,... from CAL, "" none */
+    char iq_rx[400], iq_tx[400]; /* IQ correction tables MHZ:RE:IM,... from CAL */
     long m17_freq;
     int disp_timeout;
     int ssb_lo, ssb_hi; /* USB/LSB audio filter, Hz */
@@ -442,6 +443,10 @@ static void load_settings(void)
     cfg.dac = yaml_num(t, "dac_gain", 0);
     if (!t || !yaml_first(t, "rx_dc", cfg.rx_dc, sizeof(cfg.rx_dc)))
         cfg.rx_dc[0] = '\0';
+    if (!t || !yaml_first(t, "iq_rx", cfg.iq_rx, sizeof(cfg.iq_rx)))
+        cfg.iq_rx[0] = '\0';
+    if (!t || !yaml_first(t, "iq_tx", cfg.iq_tx, sizeof(cfg.iq_tx)))
+        cfg.iq_tx[0] = '\0';
     {
         /* the gains above are the most sensitive step, AGC on by default */
         char *ag = t ? yaml_block(t, "rx_agc") : NULL, av[8];
@@ -1285,8 +1290,27 @@ static void tetra_start(int mode)
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        execl(CARI_BIN, "linht-cari", "-x", ppm, "-l", lna, "-p", pga, "-A", att, "-M", mix,
-              "-d", dac, "-o", dc, cfg.rx_dc[0] ? "-R" : (char *)NULL, cfg.rx_dc, (char *)NULL);
+        /* the calibration tables, those that are set */
+        char *av[32];
+        int n = 0;
+        const char *fixed[] = { CARI_BIN, "-x", ppm, "-l", lna, "-p", pga, "-A", att, "-M", mix,
+                                "-d", dac, "-o", dc };
+        for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
+            av[n++] = (char *)fixed[i];
+        if (cfg.rx_dc[0]) {
+            av[n++] = "-R";
+            av[n++] = cfg.rx_dc;
+        }
+        if (cfg.iq_rx[0]) {
+            av[n++] = "-I";
+            av[n++] = cfg.iq_rx;
+        }
+        if (cfg.iq_tx[0]) {
+            av[n++] = "-X";
+            av[n++] = cfg.iq_tx;
+        }
+        av[n] = NULL;
+        execv(CARI_BIN, av);
         _exit(127);
     }
     if (tt.pid == 0 && is_analog(mode)) {
@@ -2325,6 +2349,14 @@ static void draw_setup(void)
  *   2  RX DC offset: linht-cari -K, attenuators at their maximum, the mean
  *      I/Q over 1.2 s at 10 frequencies 360-510 MHz (about 14 s), saved as
  *      rx_dc (MHZ:I:Q,...), used by linht-cari (CARI) for its DL stream.
+ *   5  IQ imbalance: linht-cari -Q through the chip's loopback (board PA off,
+ *      nothing goes out, also outside 420-450 MHz: allowed by the user for
+ *      this), RX at 10 frequencies 360-510 MHz, TX at 4 frequencies 420-450
+ *      MHz, about 30 s, saved as iq_rx and iq_tx (MHZ:RE:IM,...), used by
+ *      linht-cari. (iq_bal and iq_theta are those of the old SSB flowgraph.)
+ *   4  DPD (placeholder): a self-calibration of the PA's DPD, through the
+ *      T/R switch's leakage after the PA with the SX1255 in full duplex, if
+ *      it proves out against the B210. Until then factory/tx_cal.yaml.
  *   3  Frequency (placeholder): the reference frequency correction from a
  *      reference found on air, in this order: GNSS (PPS), digital TV, LTE450,
  *      a TETRA or P25 base station, NTP, else a failure saying what was tried.
@@ -2334,9 +2366,11 @@ static void draw_setup(void)
  * with a B210), shown here, not measured here (yet).
  */
 #define CAL_RXDC_N 10 /* as RXDC_POINTS of linht-cari */
+#define CAL_IQ_RX_N 10 /* as IQ_RX_POINTS */
+#define CAL_IQ_TX_N 4  /* as IQ_TX_POINTS */
 #define TX_CAL_FILE "/var/lib/linht/factory/tx_cal.yaml"
 
-enum { CAL_NONE, CAL_LO, CAL_RXDC, CAL_FREQ };
+enum { CAL_NONE, CAL_LO, CAL_RXDC, CAL_FREQ, CAL_DPD, CAL_IQ };
 
 static struct {
     int what;           /* CAL_* */
@@ -2349,6 +2383,9 @@ static struct {
     float i, q, db;     /* LO result */
     int rn;             /* RX DC: points measured */
     float rf[16], ri[16], rq[16];
+    int qr, qt;         /* IQ: RX and TX points measured */
+    float qrf[16], qrre[16], qrim[16], qr0[16], qr1[16];
+    float qtf[8], qtre[8], qtim[8], qt0[8], qt1[8];
     char note[32];
 } cal;
 
@@ -2408,11 +2445,26 @@ static void cal_rxdc_start(void)
     cal_spawn(CAL_RXDC, 40, argv);
 }
 
-/* placeholder for the frequency calibration (see above) */
-static void cal_freq_start(void)
+static void cal_iq_start(void)
+{
+    char ppm[16], lna[8], pga[8], mix[16], dac[8], dc[40];
+
+    snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
+    snprintf(lna, sizeof(lna), "%d", (int)cfg.lna);
+    snprintf(pga, sizeof(pga), "%d", (int)cfg.pga);
+    snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
+    snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
+    snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
+    char *const argv[] = { CARI_BIN, "-Q", "-D", "-x", ppm, "-l", lna, "-p", pga, "-M", mix,
+                           "-d", dac, "-o", dc, NULL };
+    cal_spawn(CAL_IQ, 60, argv);
+}
+
+/* placeholders: the frequency and the DPD (see above) */
+static void cal_placeholder(int what)
 {
     memset(&cal, 0, sizeof(cal));
-    cal.what = CAL_FREQ;
+    cal.what = what;
     cal.done = true;
     snprintf(cal.note, sizeof(cal.note), "not available yet");
 }
@@ -2443,7 +2495,7 @@ static void cal_stop(void)
 /* one line of the measuring program */
 static void cal_line(char *l)
 {
-    float f, i, q;
+    float f, i, q, d0, d1;
 
     if (cal.what == CAL_LO && sscanf(l, "CAL lo %f %f %f", &f, &i, &q) == 3) {
         cal.i = f;
@@ -2455,6 +2507,20 @@ static void cal_line(char *l)
         cal.rf[cal.rn] = f;
         cal.ri[cal.rn] = i;
         cal.rq[cal.rn++] = q;
+    } else if (cal.what == CAL_IQ && cal.qr < 16 &&
+               sscanf(l, "CAL iq rx %f %f %f %f %f", &f, &i, &q, &d0, &d1) == 5) {
+        cal.qrf[cal.qr] = f;
+        cal.qrre[cal.qr] = i;
+        cal.qrim[cal.qr] = q;
+        cal.qr0[cal.qr] = d0;
+        cal.qr1[cal.qr++] = d1;
+    } else if (cal.what == CAL_IQ && cal.qt < 8 &&
+               sscanf(l, "CAL iq tx %f %f %f %f %f", &f, &i, &q, &d0, &d1) == 5) {
+        cal.qtf[cal.qt] = f;
+        cal.qtre[cal.qt] = i;
+        cal.qtim[cal.qt] = q;
+        cal.qt0[cal.qt] = d0;
+        cal.qt1[cal.qt++] = d1;
     } else if (!strncmp(l, "ERR", 3)) {
         snprintf(cal.note, sizeof(cal.note), "%.26s", l);
     }
@@ -2508,6 +2574,18 @@ static void cal_tick(void)
         for (int i = 0; i < cal.rn; i++)
             if (!(fabsf(cal.ri[i]) < 0.01f && fabsf(cal.rq[i]) < 0.01f)) /* 1 % of full scale */
                 cal.ok = false;
+    } else if (cal.what == CAL_IQ) {
+        /* all points, corrections of a few percent at most (an image 30 dB
+         * down needs 0.03), and each one an improvement */
+        cal.ok = cal.qr == CAL_IQ_RX_N && cal.qt == CAL_IQ_TX_N;
+        for (int i = 0; i < cal.qr; i++)
+            if (!(hypotf(cal.qrre[i], cal.qrim[i]) < 0.05f && cal.qr1[i] > cal.qr0[i]))
+                cal.ok = false;
+        for (int i = 0; i < cal.qt; i++)
+            if (!(hypotf(cal.qtre[i], cal.qtim[i]) < 0.05f && cal.qt1[i] > cal.qt0[i]))
+                cal.ok = false;
+        if (!cal.ok && cal.qr + cal.qt > 0 && !cal.note[0])
+            snprintf(cal.note, sizeof(cal.note), "implausible, not saved");
     }
     if (!cal.ok && !cal.note[0])
         snprintf(cal.note, sizeof(cal.note), "failed");
@@ -2528,6 +2606,26 @@ static void cal_save(void)
                           "#receiver DC offset, MHZ:I:Q per point, from CAL (CARI)") == 0;
         if (ok)
             snprintf(cfg.rx_dc, sizeof(cfg.rx_dc), "%s", v);
+    } else if (cal.what == CAL_IQ) {
+        char v[400], q[404];
+        int n = 0;
+        for (int i = 0; i < cal.qr; i++)
+            n += snprintf(v + n, sizeof(v) - (size_t)n, "%s%.1f:%+.6f:%+.6f", i ? "," : "",
+                          cal.qrf[i], cal.qrre[i], cal.qrim[i]);
+        snprintf(q, sizeof(q), "\"%s\"", v);
+        ok &= yaml_set_sub("rf", "iq_rx", q,
+                           "#receiver IQ correction, MHZ:RE:IM per point, from CAL (CARI)") == 0;
+        if (ok)
+            snprintf(cfg.iq_rx, sizeof(cfg.iq_rx), "%s", v);
+        n = 0;
+        for (int i = 0; i < cal.qt; i++)
+            n += snprintf(v + n, sizeof(v) - (size_t)n, "%s%.1f:%+.6f:%+.6f", i ? "," : "",
+                          cal.qtf[i], cal.qtre[i], cal.qtim[i]);
+        snprintf(q, sizeof(q), "\"%s\"", v);
+        ok &= yaml_set_sub("rf", "iq_tx", q,
+                           "#transmitter IQ correction, MHZ:RE:IM per point, from CAL (CARI)") == 0;
+        if (ok)
+            snprintf(cfg.iq_tx, sizeof(cfg.iq_tx), "%s", v);
     } else if (cal.what == CAL_LO) {
         char v[16];
         snprintf(v, sizeof(v), "%.4f", cal.i);
@@ -2555,7 +2653,7 @@ static void keys_cal(enum key k)
             return;
         }
         scr = S_SETUP;
-    } else if (k >= K_1 && k <= K_3) {
+    } else if (k >= K_1 && k <= K_5) {
         if (busy) {
             say("measuring, ESC cancels");
         } else if (!idle) {
@@ -2564,8 +2662,12 @@ static void keys_cal(enum key k)
             cal_lo_start();
         } else if (k == K_2) {
             cal_rxdc_start();
+        } else if (k == K_3) {
+            cal_placeholder(CAL_FREQ);
+        } else if (k == K_4) {
+            cal_placeholder(CAL_DPD);
         } else {
-            cal_freq_start();
+            cal_iq_start();
         }
     } else if (k == K_ENT && cal.done && cal.ok) {
         cal_save();
@@ -2602,15 +2704,19 @@ static void draw_cal(void)
        cfg.rx_dc[0] ? "table" : "not set");
     kv(2, false, "3 Freq. corr.", C_VAL, "%+.2f ppm", yaml_num(r, "freq_corr", 0));
     tx_cal_count(&ne, &nd);
-    kv(3, false, "DPD tx_cal", ne ? C_VAL : C_WARN, ne ? "%d (%d DPD)" : "none", ne, nd);
-    kv(4, false, "IQ bal/angle", C_DIM, "%+.4f %+.2f", yaml_num(r, "iq_bal", 0), yaml_num(r, "iq_theta", 0));
+    kv(3, false, "4 DPD", nd ? C_VAL : C_WARN, nd ? "%d power levels" : "none", nd);
+    kv(4, false, "5 IQ", cfg.iq_rx[0] && cfg.iq_tx[0] ? C_VAL : C_DIM, "%s",
+       cfg.iq_rx[0] && cfg.iq_tx[0] ? "RX, TX tables" : "not set");
     free(r);
     free(t);
 
-    static const char *const name[] = { "", "TX LO", "RX DC", "Freq" };
+    static const char *const name[] = { "", "TX LO", "RX DC", "Freq", "DPD", "IQ" };
     if (cal.what && !cal.done) {
         if (cal.what == CAL_RXDC)
             snprintf(b, sizeof(b), "%s: measuring %d/%d", name[cal.what], cal.rn, CAL_RXDC_N);
+        else if (cal.what == CAL_IQ)
+            snprintf(b, sizeof(b), "%s: measuring %d/%d", name[cal.what], cal.qr + cal.qt,
+                     CAL_IQ_RX_N + CAL_IQ_TX_N);
         else
             snprintf(b, sizeof(b), "%s: measuring %lds", name[cal.what], (long)(now_s() - cal.t0));
         text(2, 14 + 12 * 6, C_WARN, b);
@@ -2621,12 +2727,29 @@ static void draw_cal(void)
         }
     } else if (cal.what && !cal.ok) {
         snprintf(b, sizeof(b), "%s: %s", name[cal.what], cal.note);
-        text(2, 14 + 12 * 6, cal.what == CAL_FREQ ? C_WARN : C_BAD, b);
+        text(2, 14 + 12 * 6, cal.what == CAL_FREQ || cal.what == CAL_DPD ? C_WARN : C_BAD, b);
         if (cal.what == CAL_FREQ)
             text(2, 14 + 12 * 7, C_DIM, "set it by hand in Setup");
+        else if (cal.what == CAL_DPD)
+            text(2, 14 + 12 * 7, C_DIM, "factory tx_cal.yaml used");
     } else if (cal.what == CAL_LO) {
         snprintf(b, sizeof(b), "%+.4f %+.4f %.0fdB", cal.i, cal.q, cal.db);
         text(2, 14 + 12 * 6, C_OK, b);
+    } else if (cal.what == CAL_IQ) {
+        /* the worst point before and after */
+        float r0 = 999, r1 = 999, t0 = 999, t1 = 999;
+        for (int i = 0; i < cal.qr; i++) {
+            r0 = fminf(r0, cal.qr0[i]);
+            r1 = fminf(r1, cal.qr1[i]);
+        }
+        for (int i = 0; i < cal.qt; i++) {
+            t0 = fminf(t0, cal.qt0[i]);
+            t1 = fminf(t1, cal.qt1[i]);
+        }
+        snprintf(b, sizeof(b), "RX image %.0f -> %.0f dB", r0, r1);
+        text(2, 14 + 12 * 6, C_OK, b);
+        snprintf(b, sizeof(b), "TX image %.0f -> %.0f dB", t0, t1);
+        text(2, 14 + 12 * 7, C_OK, b);
     } else if (cal.what == CAL_RXDC) {
         float i0 = cal.ri[0], i1 = cal.ri[0], q0 = cal.rq[0], q1 = cal.rq[0];
         for (int i = 1; i < cal.rn; i++) {
@@ -2642,7 +2765,7 @@ static void draw_cal(void)
     }
     footer(cal.what && !cal.done ? "ESC cancel" :
            cal.what && cal.ok ? "ENT save  ESC drop" :
-           cal.what ? "1-3 measure  ESC" : "1-3 measure  ESC back", NULL);
+           cal.what ? "1-5 measure  ESC" : "1-5 measure  ESC back", NULL);
 }
 
 /* ---- SATS: passes, the live position and Doppler-tuned reception ----- */
