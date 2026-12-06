@@ -120,6 +120,20 @@ power sensing on PC0 during shutdown.
 
 ## Programming power and wiring
 
+### Programming hookup
+
+⚠️ **Never power the board through TP16.** TP16 is the shared +3.3VP rail, driven by the output of U5 (MCP1703A - see below)
+
+
+| Board point | Signal | Connect to | Notes |
+| --- | --- | --- | --- |
+| TP11 | GND | Adapter GND | Common ground |
+| TP7 | UPDI (PA0, pin 19) | Adapter **RX** | With a dedicated UPDI probe, connect its UPDI line here |
+| TP10 | UPDI via R14 (1 kΩ) | Adapter **TX** | The series resistor is already on the board |
+| TP16 | +3.3VP | Nothing (measure only) | Should read about 3.3 V vs TP11. Leave the adapter's 3.3 V/5 V pin disconnected |
+| Battery connector | +BATT (2S) | 2S battery or current-limited bench supply | The only allowed supply while flashing |
+
+
 **TP16 is the shared +3.3VP rail, not an isolated programmer supply input.**
 It connects to U14 VCC, SoM RTC backup, GNSS backup and **U5 MCP1703A output**.
 U5 input is connected to +BATT. Do not apply standalone 3.3 V to TP16 with U5
