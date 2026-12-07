@@ -781,13 +781,22 @@ static pid_t rx_pid;
 static int rx_in = -1; /* stdin of som_rx_ctl: "lo HZ", "hi HZ" */
 static int rx_status = -1;  /* exit status once it ended, -1 while running */
 
+/* the spectrum's CAL corrections at f, with the PGA gain the AGC set */
+static long cal_f;
+static void spec_cal_at(long f)
+{
+    cal_f = f;
+    spec_cal(cal_tab_at(&ctab.rxdc, (double)f),
+             cal_rx_iq(&ctab, (double)f, rx_agc_pga(&agc, (int)cfg.pga)));
+}
+
 static void sx_tune(long f)
 {
     uint32_t hz = (uint32_t)llround(f * (1.0 + cfg.freq_corr * 1e-6));
 
     sx1255_set_rx_freq(hz);
     sx1255_set_tx_freq(hz);
-    spec_cal(cal_tab_at(&ctab.rxdc, (double)f), cal_tab_at(&ctab.rxiq, (double)f));
+    spec_cal_at(f);
 }
 
 /* the receiver from a reset: a rate change alone leaves the decimation
@@ -2369,8 +2378,10 @@ static void draw_setup(void)
  * measurements. Each runs as a child program while no radio mode, CARI or
  * spectrum has the SX1255, has a time limit, its result is checked and
  * saved only on ENT:
- *   1  TX LO leakage: linht-m17 -L, through the chip's loopback, nothing
- *      goes out. The DC correction i_dc q_dc of the transmitters.
+ *   1  TX LO leakage: linht-cal lo, through the chip's loopback, nothing
+ *      goes out, for each mixer gain -37.5..-7.5 dB (about 20 s): saved as
+ *      tx_dc_mix (MIX:I:Q,...), and its value at the mixer gain of the
+ *      settings as i_dc q_dc (for the programs without caltab.h).
  *   2  RX DC offset: linht-cal rxdc, attenuators at their maximum, the mean
  *      I/Q over 1.2 s at 10 frequencies 360-510 MHz (about 14 s), saved as
  *      rx_dc (MHZ:I:Q,...). All the programs on the SX1255 read the tables (rx_dc,
@@ -2378,11 +2389,16 @@ static void draw_setup(void)
  *   5  IQ imbalance: linht-cal iq through the chip's loopback (board PA off,
  *      nothing goes out, also outside 420-450 MHz: allowed by the user for
  *      this), RX at 10 frequencies 360-510 MHz, TX at 4 frequencies 420-450
- *      MHz, about 30 s, saved as iq_rx and iq_tx (MHZ:RE:IM,...). (iq_bal and
- *      iq_theta are those of the old SSB flowgraph.)
- *   4  DPD (placeholder): a self-calibration of the PA's DPD, through the
- *      T/R switch's leakage after the PA with the SX1255 in full duplex, if
- *      it proves out against the B210. Until then factory/tx_cal.yaml.
+ *      MHz, saved as iq_rx and iq_tx (MHZ:RE:IM,...), then over the gain
+ *      that changes it (the PGA on RX, the mixer on TX), saved as the
+ *      difference iq_rx_pga and iq_tx_mix (DB:RE:IM,...), about 90 s.
+ *      (iq_bal and iq_theta are those of the old SSB flowgraph.)
+ *   4  DPD: linht-cal dpd, after a confirmation (it transmits at full
+ *      power: a dummy load on the antenna), a closed loop through the copy
+ *      of the PA's output the SX1255's receiver sees, for each DPD entry of
+ *      factory/tx_cal.yaml (about 12 s each). ENT writes their dpd_re and
+ *      dpd_im there, the file as it was kept once as tx_cal.yaml.factory.
+ *      An entry whose PA saturates is shown: there no DPD can help.
  *   6  Clear: after a confirmation, i_dc q_dc 0 (calibrated false), rx_dc,
  *      iq_rx and iq_tx empty, freq_corr 0. factory/tx_cal.yaml stays: it
  *      cannot be measured again here.
@@ -2392,8 +2408,8 @@ static void draw_setup(void)
  *      (LTE450, a TETRA or P25 base station, NTP). A result with an
  *      uncertainty below 0.1 ppm lands in the editor, ENT saves it (the only
  *      place to set it).
- * The DPD of the transmitters is per unit in factory/tx_cal.yaml (measured
- * with a B210), shown here, not measured here (yet).
+ * The DPD of the transmitters is per unit in factory/tx_cal.yaml (first
+ * measured with a B210, now by CAL 4).
  */
 #define CAL_RXDC_N 10 /* as RXDC_POINTS of linht-cari */
 #define CAL_IQ_RX_N 10 /* as IQ_RX_POINTS */
@@ -2410,7 +2426,9 @@ static struct {
     char buf[256];
     size_t len;
     long t0, limit;     /* start, seconds allowed */
-    float i, q, db;     /* LO result */
+    float i, q, db;     /* LO result at the mixer gain of the settings */
+    int ln;             /* LO: mixer gains measured */
+    float lmix[16], li[16], lq[16];
     int rn;             /* RX DC: points measured */
     float rf[16], ri[16], rq[16];
     int fc;             /* Freq: the correction being set, 0.01 ppm */
@@ -2421,6 +2439,13 @@ static struct {
     int qr, qt;         /* IQ: RX and TX points measured */
     float qrf[16], qrre[16], qrim[16], qr0[16], qr1[16];
     float qtf[8], qtre[8], qtim[8], qt0[8], qt1[8];
+    bool ask;           /* DPD: waiting for ENT (the dummy load) */
+    int dn;             /* DPD: entries done */
+    float dmix[8], damp[8], dc6[8][6];
+    bool dsat[8];
+    char dline[28];     /* DPD: the round in progress */
+    int qpn, qmn;       /* IQ over the PGA and over the mixer gain */
+    float qpg[16], qpre[16], qpim[16], qmx[16], qmre[16], qmim[16];
     char note[32];
 } cal;
 
@@ -2459,15 +2484,17 @@ static void cal_spawn(int what, long limit, char *const argv[])
 
 static void cal_lo_start(void)
 {
-    char f[16], ppm[16], mix[16], dac[8], dc[40];
+    char ppm[16], lna[8], pga[8], mix[16], dac[8], dc[40];
 
-    snprintf(f, sizeof(f), "%ld", st.freq[M_M17]);
     snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
+    snprintf(lna, sizeof(lna), "%d", (int)cfg.lna);
+    snprintf(pga, sizeof(pga), "%d", (int)cfg.pga);
     snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
     snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
     snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
-    char *const argv[] = { M17_BIN, "-L", "-f", f, "-x", ppm, "-M", mix, "-d", dac, "-o", dc, NULL };
-    cal_spawn(CAL_LO, 30, argv);
+    char *const argv[] = { CAL_BIN, "lo", "-x", ppm, "-l", lna, "-p", pga, "-M", mix,
+                           "-d", dac, "-o", dc, NULL };
+    cal_spawn(CAL_LO, 40, argv);
 }
 
 static void cal_rxdc_start(void)
@@ -2492,7 +2519,22 @@ static void cal_iq_start(void)
     snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
     char *const argv[] = { CAL_BIN, "iq", "-x", ppm, "-l", lna, "-p", pga, "-M", mix,
                            "-d", dac, "-o", dc, NULL };
-    cal_spawn(CAL_IQ, 60, argv);
+    cal_spawn(CAL_IQ, 150, argv);
+}
+
+/* CAL 4, after the confirmation: in 420-450 MHz (it transmits), the M17
+ * frequency if it is there */
+static void cal_dpd_start(void)
+{
+    char ppm[16], dac[8], f[16];
+    long hz = st.freq[M_M17] >= 420000000 && st.freq[M_M17] <= 450000000 ? st.freq[M_M17]
+                                                                        : 433500000;
+
+    snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
+    snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
+    snprintf(f, sizeof(f), "%ld", hz);
+    char *const argv[] = { CAL_BIN, "dpd", "-x", ppm, "-d", dac, "-f", f, NULL };
+    cal_spawn(CAL_DPD, 120, argv);
 }
 
 /* 3: the frequency correction measured on air, into the editor */
@@ -2507,15 +2549,6 @@ static void cal_freq_measure(void)
     cal_spawn(CAL_FREQ, 60, argv);
     cal.fc = fc; /* kept if nothing is found */
     cal.ftemp = NAN;
-}
-
-/* placeholders: the frequency and the DPD (see above) */
-static void cal_placeholder(int what)
-{
-    memset(&cal, 0, sizeof(cal));
-    cal.what = what;
-    cal.done = true;
-    snprintf(cal.note, sizeof(cal.note), "not available yet");
 }
 
 /* the measuring program ended or is ended: back to the idle state */
@@ -2577,11 +2610,41 @@ static void cal_line(char *l)
 {
     float f, i, q, d0, d1;
 
-    if (cal.what == CAL_LO && sscanf(l, "CAL lo %f %f %f", &f, &i, &q) == 3) {
-        cal.i = f;
-        cal.q = i;
-        cal.db = q;
-        cal.ok = true;
+    if (cal.what == CAL_LO && cal.ln < 16 &&
+        sscanf(l, "CAL lo %f %f %f %f", &f, &i, &q, &d0) == 4) {
+        cal.lmix[cal.ln] = f;
+        cal.li[cal.ln] = i;
+        cal.lq[cal.ln++] = q;
+        if (fabsf(f - (float)cfg.mix) < 0.05f) {
+            cal.i = i;
+            cal.q = q;
+            cal.db = d0;
+            cal.ok = true;
+        }
+    } else if (cal.what == CAL_DPD && !strncmp(l, "CAL dpd ", 8)) {
+        float m, a, c[6], rg, rp;
+        int rd;
+        char sat[16] = "";
+        if (cal.dn < 8 && sscanf(l, "CAL dpd %f %f result %f %f %f %f %f %f %15s", &m, &a, c,
+                                 c + 1, c + 2, c + 3, c + 4, c + 5, sat) >= 8) {
+            cal.dmix[cal.dn] = m;
+            cal.damp[cal.dn] = a;
+            memcpy(cal.dc6[cal.dn], c, sizeof(c));
+            cal.dsat[cal.dn++] = !strcmp(sat, "saturated");
+        } else if (sscanf(l, "CAL dpd %f %f round %d %*f dBFS fit %*f dB rest %f dB %f", &m, &a,
+                          &rd, &rg, &rp) == 5) {
+            snprintf(cal.dline, sizeof(cal.dline), "%.1f/%.2f #%d %.2fdB", m, a, rd, rg);
+        }
+    } else if (cal.what == CAL_IQ && cal.qpn < 16 &&
+               sscanf(l, "CAL iq rxpga %f %f %f", &f, &i, &q) == 3) {
+        cal.qpg[cal.qpn] = f;
+        cal.qpre[cal.qpn] = i;
+        cal.qpim[cal.qpn++] = q;
+    } else if (cal.what == CAL_IQ && cal.qmn < 16 &&
+               sscanf(l, "CAL iq txmix %f %f %f", &f, &i, &q) == 3) {
+        cal.qmx[cal.qmn] = f;
+        cal.qmre[cal.qmn] = i;
+        cal.qmim[cal.qmn++] = q;
     } else if (cal.what == CAL_RXDC && cal.rn < 16 &&
                sscanf(l, "CAL rxdc %f %f %f", &f, &i, &q) == 3) {
         cal.rf[cal.rn] = f;
@@ -2669,7 +2732,12 @@ static void cal_tick(void)
         cal.ok = false;
         snprintf(cal.note, sizeof(cal.note), "timeout (%ld s)", cal.limit);
     } else if (cal.what == CAL_LO) {
-        cal.ok = cal.ok && fabsf(cal.i) < 0.5f && fabsf(cal.q) < 0.5f;
+        /* all 16 mixer gains, the one of the settings among them (the
+         * lowest gains need up to about 0.6) */
+        cal.ok = cal.ok && cal.ln == 16 && fabsf(cal.i) < 0.5f && fabsf(cal.q) < 0.5f;
+        for (int i = 0; i < cal.ln; i++)
+            if (!(fabsf(cal.li[i]) < 0.8f && fabsf(cal.lq[i]) < 0.8f))
+                cal.ok = false;
     } else if (cal.what == CAL_RXDC) {
         cal.ok = cal.rn == CAL_RXDC_N;
         for (int i = 0; i < cal.rn; i++)
@@ -2684,10 +2752,25 @@ static void cal_tick(void)
             snprintf(cal.fline[1], sizeof(cal.fline[1]), "%s", late ? "timeout" : "failed");
         }
         cal.ok = true; /* ENT saves the editor's value either way */
+    } else if (cal.what == CAL_DPD) {
+        /* every entry with finite coefficients of a sane size */
+        cal.ok = cal.dn > 0;
+        for (int i = 0; i < cal.dn; i++)
+            for (int k = 0; k < 6; k++)
+                if (!(fabsf(cal.dc6[i][k]) < 20))
+                    cal.ok = false;
     } else if (cal.what == CAL_IQ) {
         /* all points, corrections of a few percent at most (an image 30 dB
          * down needs 0.03), and each one an improvement */
-        cal.ok = cal.qr == CAL_IQ_RX_N && cal.qt == CAL_IQ_TX_N;
+        cal.ok = cal.qr == CAL_IQ_RX_N && cal.qt == CAL_IQ_TX_N && cal.qpn == 16 &&
+                 cal.qmn == 16;
+        /* the differences over the gain: a few 0.001 measured */
+        for (int i = 0; i < cal.qpn; i++)
+            if (!(hypotf(cal.qpre[i], cal.qpim[i]) < 0.02f))
+                cal.ok = false;
+        for (int i = 0; i < cal.qmn; i++)
+            if (!(hypotf(cal.qmre[i], cal.qmim[i]) < 0.02f))
+                cal.ok = false;
         for (int i = 0; i < cal.qr; i++)
             if (!(hypotf(cal.qrre[i], cal.qrim[i]) < 0.05f && cal.qr1[i] > cal.qr0[i]))
                 cal.ok = false;
@@ -2699,6 +2782,121 @@ static void cal_tick(void)
     }
     if (!cal.ok && !cal.note[0])
         snprintf(cal.note, sizeof(cal.note), "failed");
+}
+
+#define CAL_RXPGA_NOTE "#receiver IQ correction against the PGA gain, DB:RE:IM, added to iq_rx, from CAL 5"
+#define CAL_TXMIX_NOTE "#transmitter IQ correction against the mixer gain, DB:RE:IM, added to iq_tx, from CAL 5"
+#define CAL_TXDC_NOTE "#transmitter LO leakage correction against the mixer gain, DB:I:Q, from CAL 1"
+
+/* "X:RE:IM,..." of n points, ascending in x as caltab.h needs it */
+static void cal_tab_str(char *v, size_t size, int n, const float *x, const float *re,
+                        const float *im, const char *fmt)
+{
+    int idx[16], k = 0;
+    size_t len = 0;
+
+    for (int i = 0; i < n && i < 16; i++) {
+        int j = i;
+        while (j > 0 && x[idx[j - 1]] > x[i]) {
+            idx[j] = idx[j - 1];
+            j--;
+        }
+        idx[j] = i;
+        k++;
+    }
+    v[0] = '\0';
+    for (int i = 0; i < k && len < size; i++) {
+        if (i)
+            len += (size_t)snprintf(v + len, size - len, ",");
+        if (len < size)
+            len += (size_t)snprintf(v + len, size - len, fmt, x[idx[i]], re[idx[i]], im[idx[i]]);
+    }
+}
+
+/* the dpd lines of entry i */
+static void tx_cal_dpd_lines(FILE *o, int i)
+{
+    fprintf(o, "    dpd_re: [%.4f, %.4f, %.4f]  # CAL 4\n    dpd_im: [%.4f, %.4f, %.4f]\n",
+            cal.dc6[i][0], cal.dc6[i][2], cal.dc6[i][4], cal.dc6[i][1], cal.dc6[i][3],
+            cal.dc6[i][5]);
+}
+
+/* CAL 4 into factory/tx_cal.yaml: the dpd_re/dpd_im lines of each entry
+ * measured replaced (or added at the end of an entry without them),
+ * entries not there appended with the LO correction of CAL 1, the file as
+ * it was kept once */
+static bool tx_cal_write_dpd(void)
+{
+    FILE *in = fopen(TX_CAL_FILE, "r"), *o;
+    char l[256], tmp[] = TX_CAL_FILE ".tmp";
+    bool done[8] = { false }, ok;
+    int cur = -1;
+
+    if (in && access(TX_CAL_FILE ".factory", F_OK) != 0) {
+        FILE *b = fopen(TX_CAL_FILE ".factory", "w");
+        while (b && fgets(l, sizeof(l), in))
+            fputs(l, b);
+        if (b) {
+            fflush(b);
+            fsync(fileno(b));
+            fclose(b);
+        }
+        rewind(in);
+    }
+    o = fopen(tmp, "w");
+    if (!o) {
+        if (in)
+            fclose(in);
+        return false;
+    }
+    if (!in)
+        fputs("# TX calibration of this LinHT. dpd_re, dpd_im: the measured gain of the\n"
+              "# transmitter G(a) = 1 + c2*a^2 + c4*a^4 + c6*a^6, a = |baseband| / amplitude,\n"
+              "# the predistorter is its inverse (CAL 4). i_dc, q_dc: LO correction (CAL 1).\n"
+              "tx_cal:\n", o);
+    float m = 0, a = 0;
+    while (in && fgets(l, sizeof(l), in)) {
+        float v;
+        if (sscanf(l, " - mix_gain: %f", &v) == 1) {
+            if (cur >= 0 && !done[cur]) { /* the entry before had none */
+                tx_cal_dpd_lines(o, cur);
+                done[cur] = true;
+            }
+            m = v;
+            cur = -1;
+        } else if (sscanf(l, " amplitude: %f", &v) == 1) {
+            a = v;
+            cur = -1;
+            for (int i = 0; i < cal.dn; i++)
+                if (fabsf(cal.dmix[i] - m) < 0.05f && fabsf(cal.damp[i] - a) < 0.005f)
+                    cur = i;
+        }
+        if (cur >= 0 && strstr(l, "dpd_re:")) {
+            if (!done[cur])
+                tx_cal_dpd_lines(o, cur);
+            done[cur] = true;
+            continue;
+        }
+        if (cur >= 0 && strstr(l, "dpd_im:"))
+            continue; /* written with dpd_re */
+        fputs(l, o);
+    }
+    if (cur >= 0 && !done[cur]) { /* the last entry had none */
+        tx_cal_dpd_lines(o, cur);
+        done[cur] = true;
+    }
+    for (int i = 0; i < cal.dn; i++)
+        if (!done[i]) {
+            float complex dc = cal_tx_dc(&ctab, cal.dmix[i], 0);
+            fprintf(o, "  - mix_gain: %.1f\n    amplitude: %.2f\n    i_dc: %.4f\n    q_dc: %.4f\n",
+                    cal.dmix[i], cal.damp[i], crealf(dc), cimagf(dc));
+            tx_cal_dpd_lines(o, i);
+        }
+    if (in)
+        fclose(in);
+    ok = fflush(o) == 0 && fsync(fileno(o)) == 0;
+    ok &= fclose(o) == 0;
+    return ok && rename(tmp, TX_CAL_FILE) == 0;
 }
 
 static void cal_save(void)
@@ -2732,6 +2930,9 @@ static void cal_save(void)
         ok &= yaml_set_sub("rf", "rx_dc", "\"\"", "#receiver DC offset, MHZ:I:Q per point, from CAL (CARI)") == 0;
         ok &= yaml_set_sub("rf", "iq_rx", "\"\"", "#receiver IQ correction, MHZ:RE:IM per point, from CAL (CARI)") == 0;
         ok &= yaml_set_sub("rf", "iq_tx", "\"\"", "#transmitter IQ correction, MHZ:RE:IM per point, from CAL (CARI)") == 0;
+        ok &= yaml_set_sub("rf", "iq_rx_pga", "\"\"", CAL_RXPGA_NOTE) == 0;
+        ok &= yaml_set_sub("rf", "iq_tx_mix", "\"\"", CAL_TXMIX_NOTE) == 0;
+        ok &= yaml_set_sub("rf", "tx_dc_mix", "\"\"", CAL_TXDC_NOTE) == 0;
         ok &= yaml_set_sub("rf", "freq_corr", "0.0", "#reference frequency correction, ppm") == 0;
         cfg.i_dc = cfg.q_dc = 0;
         cfg.tx_cal_ok = false;
@@ -2743,6 +2944,12 @@ static void cal_save(void)
         say(ok ? "calibration cleared" : "clearing failed");
         cal.what = CAL_NONE;
         cal_tables_load(&ctab, SETTINGS_FILE);
+        return;
+    }
+    if (cal.what == CAL_DPD) {
+        ok = tx_cal_write_dpd();
+        say(ok ? "saved" : "saving failed");
+        cal.what = CAL_NONE;
         return;
     }
     if (cal.what == CAL_RXDC) {
@@ -2776,6 +2983,12 @@ static void cal_save(void)
                            "#transmitter IQ correction, MHZ:RE:IM per point, from CAL (CARI)") == 0;
         if (ok)
             snprintf(cfg.iq_tx, sizeof(cfg.iq_tx), "%s", v);
+        cal_tab_str(v, sizeof(v), cal.qpn, cal.qpg, cal.qpre, cal.qpim, "%.0f:%+.6f:%+.6f");
+        snprintf(q, sizeof(q), "\"%s\"", v);
+        ok &= yaml_set_sub("rf", "iq_rx_pga", q, CAL_RXPGA_NOTE) == 0;
+        cal_tab_str(v, sizeof(v), cal.qmn, cal.qmx, cal.qmre, cal.qmim, "%.1f:%+.6f:%+.6f");
+        snprintf(q, sizeof(q), "\"%s\"", v);
+        ok &= yaml_set_sub("rf", "iq_tx_mix", q, CAL_TXMIX_NOTE) == 0;
     } else if (cal.what == CAL_LO) {
         char v[16];
         snprintf(v, sizeof(v), "%.4f", cal.i);
@@ -2783,6 +2996,12 @@ static void cal_save(void)
         snprintf(v, sizeof(v), "%.4f", cal.q);
         ok &= yaml_set_sub("rf", "q_dc", v, "#baseband DC compensation - imaginary component (-1.0..+1.0)") == 0;
         ok &= yaml_set_sub("rf", "calibrated", "true", "#set to true if the baseband compensation parameters are valid") == 0;
+        {
+            char t[400], tq[404];
+            cal_tab_str(t, sizeof(t), cal.ln, cal.lmix, cal.li, cal.lq, "%.1f:%+.4f:%+.4f");
+            snprintf(tq, sizeof(tq), "\"%s\"", t);
+            ok &= yaml_set_sub("rf", "tx_dc_mix", tq, CAL_TXDC_NOTE) == 0;
+        }
         cfg.tx_cal_ok = ok;
         if (ok) {
             cfg.i_dc = cal.i;
@@ -2831,8 +3050,11 @@ static void keys_cal(enum key k)
             cal.done = cal.ok = true; /* nothing to measure: set by hand */
             cal.fc = (int)lround(cfg.freq_corr * 100);
             cal.ftemp = NAN;
-        } else if (k == K_4) {
-            cal_placeholder(CAL_DPD);
+        } else if (k == K_4) { /* asks first, ENT starts */
+            memset(&cal, 0, sizeof(cal));
+            cal.what = CAL_DPD;
+            cal.ask = true;
+            cal.done = true;
         } else if (k == K_5) {
             cal_iq_start();
         } else { /* 6: asks first, ENT clears */
@@ -2840,6 +3062,11 @@ static void keys_cal(enum key k)
             cal.what = CAL_CLEAR;
             cal.done = cal.ok = true;
         }
+    } else if (k == K_ENT && cal.what == CAL_DPD && cal.ask) {
+        if (!idle)
+            say("stop the radio mode first");
+        else
+            cal_dpd_start();
     } else if (k == K_ENT && cal.done && cal.ok) {
         cal_save();
     }
@@ -2898,10 +3125,33 @@ static void draw_cal(void)
             text(2, 14 + 12 * 5, C_DIM, "antenna connected?");
             text(2, 14 + 12 * 7, C_VAL, cal.fline[1]);
         }
+        if (cal.what == CAL_DPD) {
+            text(2, 14 + 12 * 5, C_WARN, "TX full power: dummy load");
+            text(2, 14 + 12 * 7, C_VAL, cal.dline);
+        }
         if (cal.what == CAL_RXDC && cal.rn > 0) {
             int k = cal.rn - 1;
             snprintf(b, sizeof(b), "%.1f %+.1f %+.1f e-4", cal.rf[k], cal.ri[k] * 1e4, cal.rq[k] * 1e4);
             text(2, 14 + 12 * 7, C_VAL, b);
+        }
+    } else if (cal.what == CAL_DPD && cal.ask) {
+        text(2, 14 + 12 * 5, C_WARN, "Dummy load on the antenna?");
+        text(2, 14 + 12 * 6, C_WARN, "TX full power, about 40 s");
+        text(2, 14 + 12 * 7, C_DIM, "into tx_cal.yaml on ENT");
+    } else if (cal.what == CAL_DPD && cal.ok) {
+        int ns = 0, first = -1;
+        for (int i = 0; i < cal.dn; i++)
+            if (cal.dsat[i]) {
+                ns++;
+                if (first < 0)
+                    first = i;
+            }
+        snprintf(b, sizeof(b), "DPD: %d power level%s", cal.dn, cal.dn == 1 ? "" : "s");
+        text(2, 14 + 12 * 6, C_OK, b);
+        if (ns) {
+            snprintf(b, sizeof(b), "%.1f/%.2f saturates%s", cal.dmix[first], cal.damp[first],
+                     ns > 1 ? " +" : "");
+            text(2, 14 + 12 * 7, C_WARN, b);
         }
     } else if (cal.what && !cal.ok) {
         snprintf(b, sizeof(b), "%s: %s", name[cal.what], cal.note);
@@ -2951,6 +3201,7 @@ static void draw_cal(void)
     }
     footer(cal.what && !cal.done ? "ESC cancel" :
            cal.what == CAL_CLEAR ? "ENT clear  ESC keep" :
+           cal.what == CAL_DPD && cal.ask ? "ENT start  ESC back" :
            cal.what == CAL_FREQ ? "# auto ^v<> ENT ESC" :
            cal.what && cal.ok ? "ENT save  ESC drop" :
            cal.what ? "1-6  ESC" : "1-5 measure 6 clear ESC", NULL);
@@ -4972,8 +5223,8 @@ int main(void)
         sats_tick();
         if (scr == S_CAL)
             cal_tick();
-        if (rf_open)
-            rx_agc_poll(&agc);
+        if (rf_open && rx_agc_poll(&agc))
+            spec_cal_at(cal_f); /* a new PGA gain, a new IQ correction */
         if (scr == S_TWRITE)
             sms_tick(&tsms, mono_ms());
         if (scr == S_MEDIT)

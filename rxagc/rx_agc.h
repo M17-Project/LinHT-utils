@@ -125,6 +125,13 @@ static inline void rx_agc_hold(struct rx_agc *a, bool hold)
     a->hold = hold;
 }
 
+/* the PGA gain now, dB, dflt without the AGC: the receiver's IQ correction
+ * follows it (caltab.h cal_rx_iq) */
+static inline int rx_agc_pga(const struct rx_agc *a, int dflt)
+{
+    return a->enabled && a->n > 0 ? a->step[a->i].pga : dflt;
+}
+
 /* reduction now, dB: the screens add it back to show the input level */
 static inline float rx_agc_reduction(const struct rx_agc *a)
 {

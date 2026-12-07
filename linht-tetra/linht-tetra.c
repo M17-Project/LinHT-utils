@@ -447,9 +447,10 @@ static void *rx_thread(void *arg)
         }
         rx_level_feed("linht-tetra", raw, (unsigned)n);
         rx_agc_poll(&agc); /* this thread alone touches the gains while receiving */
-        /* the CAL corrections for where it listens: its DC, its IQ imbalance */
+        /* the CAL corrections for where it listens: its DC, its IQ imbalance
+         * (with the PGA gain the AGC set) */
         const float complex cdc = cal_tab_at(&ctab.rxdc, cfg.s.freq),
-                            ciq = cal_tab_at(&ctab.rxiq, cfg.s.freq);
+                            ciq = cal_rx_iq(&ctab, cfg.s.freq, rx_agc_pga(&agc, cfg.pga));
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
             float complex v = (raw[2 * i] + I * (float)raw[2 * i + 1]) / 2147483648.f;
 
@@ -1006,7 +1007,12 @@ static void *tx_thread(void *arg)
         say("ERR no TX calibration for mixer %.1f amplitude %.1f", cfg.mix,
             cfg.amplitude);
     mod_init(&m, have_cal ? &cal : NULL, have_cal ? cfg.amplitude : 0.5f);
-    m.iq = cal_tab_at(&ctab.txiq, cfg.s.freq); /* CAL 5 */
+    m.iq = cal_tx_iq(&ctab, cfg.s.freq, cfg.mix); /* CAL 5 at this mixer gain */
+    /* CAL 1 at this mixer gain: the start of the LO calibration below */
+    if (ctab.txdc_mix.n) {
+        m.dc = cal_tx_dc(&ctab, cfg.mix, m.dc);
+        have_cal = true; /* close: no coarse round */
+    }
     memset(silence, 0, sizeof(silence));
     {
         static oa_enc_t e;

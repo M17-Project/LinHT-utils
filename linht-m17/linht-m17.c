@@ -842,8 +842,9 @@ static struct cal_tables ctab;
 static void cal_for(uint32_t f)
 {
     rx.cal_dc = cal_tab_at(&ctab.rxdc, f);
-    rx.cal_iq = cal_tab_at(&ctab.rxiq, f);
-    tx.iq = cal_tab_at(&ctab.txiq, f);
+    rx.cal_iq = cal_rx_iq(&ctab, f, rx_agc_pga(&agc, rad.pga));
+    tx.iq = cal_tx_iq(&ctab, f, rad.mix);
+    tx.dc = cal_tx_dc(&ctab, rad.mix, cfg.dc);
 }
 
 static void rf_tune(uint32_t f)
@@ -976,7 +977,10 @@ static void *radio_rx(void *arg)
             continue;
         }
         rx_level_feed("linht-m17", raw, (unsigned)n);
-        rx_agc_poll(&agc); /* this thread alone touches the gains while receiving */
+        /* this thread alone touches the gains while receiving: a new PGA
+         * gain, a new IQ correction */
+        if (rx_agc_poll(&agc))
+            rx.cal_iq = cal_rx_iq(&ctab, rad.freq, rx_agc_pga(&agc, rad.pga));
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
             double a = raw[2 * i] / 2147483648.0, b = raw[2 * i + 1] / 2147483648.0;
             pw += a * a + b * b;

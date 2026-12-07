@@ -651,8 +651,10 @@ static void *radio_rx(void *arg)
         uint32_t rt = set.retune, lf = set.freq;
         set.retune = 0;
         pthread_mutex_unlock(&setl);
-        /* the CAL corrections for where it listens: DC, IQ imbalance */
-        const float complex cdc = cal_tab_at(&ctab.rxdc, lf), ciq = cal_tab_at(&ctab.rxiq, lf);
+        /* the CAL corrections for where it listens: DC, IQ imbalance (with
+         * the PGA gain the AGC set) */
+        const float complex cdc = cal_tab_at(&ctab.rxdc, lf),
+                            ciq = cal_rx_iq(&ctab, lf, rx_agc_pga(&agc, rad.pga));
         if (rt) { /* here: this thread alone touches the chip while receiving */
             sx1255_set_rx_freq((uint32_t)llround(rt * (1.0 + rad.ppm * 1e-6)));
             ev("RX %s %u", mode_name[d.mode], rt);
@@ -1029,7 +1031,7 @@ static void *radio_tx(void *arg)
     bool ssb, have_cal = false;
     float mix = rad.mix;
     int lo, hi;
-    const float complex txiq = cal_tab_at(&ctab.txiq, tx_freq); /* CAL 5 for FM */
+    float complex txiq, txdc; /* CAL 5 and CAL 1 for FM, at the mixer gain used */
 
     (void)arg;
     atomic_store(&beat_tx, now_s());
@@ -1059,8 +1061,12 @@ static void *radio_tx(void *arg)
             ev("ERR no TX calibration for SSB: %.0f %% of full scale, no DPD",
                SSB_AMP_NOCAL * 100);
         ssbtx_init(&sx, set.mode == A_LSB, lo, hi, have_cal ? &cal : NULL);
-        sx.cor.iq = cal_tab_at(&ctab.txiq, tx_freq); /* CAL 5, in txcor_apply */
+        /* CAL 5 and CAL 1 at the mixer gain used, in txcor_apply */
+        sx.cor.iq = cal_tx_iq(&ctab, tx_freq, mix);
+        sx.cor.dc = cal_tx_dc(&ctab, mix, sx.cor.dc);
     }
+    txiq = cal_tx_iq(&ctab, tx_freq, mix);
+    txdc = cal_tx_dc(&ctab, mix, rad.dc);
 
     mic.n = mic.head = 0;
     atomic_store(&mic_run, true);
@@ -1158,7 +1164,7 @@ static void *radio_tx(void *arg)
                     ph += 2 * M_PI;
                 /* the IQ correction (CAL 5), then the LO leakage */
                 float complex c = 0.5f * cexpf(I * (float)ph);
-                c = cal_iq(c, txiq) + rad.dc;
+                c = cal_iq(c, txiq) + txdc;
                 iq[2 * k] = full(crealf(c));
                 iq[2 * k + 1] = full(cimagf(c));
                 k++;

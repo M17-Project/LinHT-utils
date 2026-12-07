@@ -384,7 +384,7 @@ static const float rx_comp[3][RX_COMP_N] = {
             if (cfg.tab.rxiq.n) {
                 if (iq_f != par.rx_freq) {
                     iq_f = par.rx_freq;
-                    iqw = cal_tab_at(&cfg.tab.rxiq, (double)iq_f);
+                    iqw = cal_rx_iq(&cfg.tab, (double)iq_f, cfg.pga); /* the PGA is fixed here */
                 }
                 float complex z = re + I * im;
                 z -= iqw * conjf(z);
@@ -506,9 +506,10 @@ static void *radio_tx(void *arg)
         mix = TX_MIX;
     else
         cor.dc = cfg.dc;
+    cor.dc = cal_tx_dc(&cfg.tab, mix, cor.dc); /* CAL 1 at this mixer gain */
     if (!par.dc)
         cor.dc = 0;
-    cor.iq = cal_tab_at(&cfg.tab.txiq, (double)f); /* CAL 5, applied in txcor_apply */
+    cor.iq = cal_tx_iq(&cfg.tab, (double)f, mix); /* CAL 5, applied in txcor_apply */
 
     while (!atomic_load(&tx_abort) && !quit) {
         atomic_store(&beat_tx, now_s());
