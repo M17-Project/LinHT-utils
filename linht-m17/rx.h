@@ -31,6 +31,7 @@ struct m17_rx {
     struct dsp_cdec dec;
     struct dsp_rs rs;
     float complex dc_x, dc_y, prev;
+    float complex cal_dc, cal_iq; /* CAL 2 and 5 for the frequency, 0 none */
 
     /* symbol sync, 10 samples per symbol */
     float x[RX_RING];

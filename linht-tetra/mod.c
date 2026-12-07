@@ -141,7 +141,10 @@ float complex txcor_apply(const struct txcor *t, float complex x)
     }
     if (t->cal)
         x *= t->lut[(int)(a * MOD_LUT + 0.5f)];
-    return x * t->amplitude + t->dc;
+    x *= t->amplitude;
+    /* the modulator's IQ imbalance comes before the PA: corrected after
+     * the DPD, the LO leakage last */
+    return x - t->iq * conjf(x) + t->dc;
 }
 
 void mod_init(struct mod *m, const struct tx_cal *cal, float amplitude)
@@ -176,7 +179,8 @@ static float complex shape(const struct mod *m, float complex x)
     }
     if (m->cal)
         x *= m->lut[(int)(a * MOD_LUT + 0.5f)];
-    return x * m->amplitude + m->dc;
+    x *= m->amplitude;
+    return x - m->iq * conjf(x) + m->dc; /* as txcor_apply */
 }
 
 unsigned mod_slot(struct mod *m, const uint8_t *bits, bool active, bool dmo,

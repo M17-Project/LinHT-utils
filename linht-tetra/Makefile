@@ -4,7 +4,7 @@ CFLAGS ?= -O2 -g -Wall -Wextra
 PREFIX ?= /usr
 SRC = linht-tetra.c slots.c mod.c dem.c
 
-linht-tetra: $(SRC) slots.h mod.h dem.h ../rxagc/rx_agc.h ../rxagc/rx_level.h
+linht-tetra: $(SRC) slots.h mod.h dem.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../linht-cal/caltab.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -std=gnu11 -o $@ $(SRC) -ltetra -lopenacelp -lasound -lsx1255 -llinht-ctrl -lpthread -lm
 
 install: linht-tetra

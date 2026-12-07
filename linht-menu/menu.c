@@ -54,6 +54,7 @@
 #include "keypad.h"
 #include "sms_edit.h"
 #include "lcd_backlight.h"
+#include "../linht-cal/caltab.h"
 #include "spectrum.h"
 #include "sats.h"
 #include "../rxagc/rx_agc.h"
@@ -71,6 +72,7 @@
 #define M17_BIN "/usr/bin/linht-m17"
 #define ANALOG_BIN "/usr/bin/linht-analog"
 #define CARI_BIN "/usr/bin/linht-cari"
+#define CAL_BIN "/usr/bin/linht-cal"
 #define TLE_FETCH "/usr/bin/linht-tle-fetch"
 #define M17_META_FILE "/var/lib/linht/m17-meta-text"
 #define TX_OFF "/usr/bin/linht-tx-off"
@@ -361,6 +363,10 @@ static double yaml_num(const char *txt, const char *key, double def)
 
 /* ---- settings and state ---------------------------------------------- */
 
+/* the CAL tables of settings.yaml (../linht-cal/caltab.h), loaded with the
+ * settings and again when CAL saves: the other programs read them themselves */
+static struct cal_tables ctab;
+
 static struct {
     char call[32];
     double freq_corr, i_dc, q_dc, iq_bal, iq_theta;
@@ -452,6 +458,7 @@ static void load_settings(void)
         cfg.iq_rx[0] = '\0';
     if (!t || !yaml_first(t, "iq_tx", cfg.iq_tx, sizeof(cfg.iq_tx)))
         cfg.iq_tx[0] = '\0';
+    cal_tables_load(&ctab, SETTINGS_FILE);
     {
         /* the gains above are the most sensitive step, AGC on by default */
         char *ag = t ? yaml_block(t, "rx_agc") : NULL, av[8];
@@ -778,6 +785,7 @@ static void sx_tune(long f)
 
     sx1255_set_rx_freq(hz);
     sx1255_set_tx_freq(hz);
+    spec_cal(cal_tab_at(&ctab.rxdc, (double)f), cal_tab_at(&ctab.rxiq, (double)f));
 }
 
 /* the receiver from a reset: a rate change alone leaves the decimation
@@ -1304,25 +1312,13 @@ static void tetra_start(int mode)
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        /* the calibration tables, those that are set */
+        /* it reads the calibration tables from settings.yaml itself */
         char *av[32];
         int n = 0;
         const char *fixed[] = { CARI_BIN, "-x", ppm, "-l", lna, "-p", pga, "-A", att, "-M", mix,
                                 "-d", dac, "-o", dc };
         for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
             av[n++] = (char *)fixed[i];
-        if (cfg.rx_dc[0]) {
-            av[n++] = "-R";
-            av[n++] = cfg.rx_dc;
-        }
-        if (cfg.iq_rx[0]) {
-            av[n++] = "-I";
-            av[n++] = cfg.iq_rx;
-        }
-        if (cfg.iq_tx[0]) {
-            av[n++] = "-X";
-            av[n++] = cfg.iq_tx;
-        }
         av[n] = NULL;
         execv(CARI_BIN, av);
         _exit(127);
@@ -2373,26 +2369,27 @@ static void draw_setup(void)
  * saved only on ENT:
  *   1  TX LO leakage: linht-m17 -L, through the chip's loopback, nothing
  *      goes out. The DC correction i_dc q_dc of the transmitters.
- *   2  RX DC offset: linht-cari -K, attenuators at their maximum, the mean
+ *   2  RX DC offset: linht-cal rxdc, attenuators at their maximum, the mean
  *      I/Q over 1.2 s at 10 frequencies 360-510 MHz (about 14 s), saved as
- *      rx_dc (MHZ:I:Q,...), used by linht-cari (CARI) for its DL stream.
- *   5  IQ imbalance: linht-cari -Q through the chip's loopback (board PA off,
+ *      rx_dc (MHZ:I:Q,...). All the programs on the SX1255 read the tables (rx_dc,
+ *      iq_rx, iq_tx) from settings.yaml themselves (../linht-cal/caltab.h).
+ *   5  IQ imbalance: linht-cal iq through the chip's loopback (board PA off,
  *      nothing goes out, also outside 420-450 MHz: allowed by the user for
  *      this), RX at 10 frequencies 360-510 MHz, TX at 4 frequencies 420-450
- *      MHz, about 30 s, saved as iq_rx and iq_tx (MHZ:RE:IM,...), used by
- *      linht-cari. (iq_bal and iq_theta are those of the old SSB flowgraph.)
+ *      MHz, about 30 s, saved as iq_rx and iq_tx (MHZ:RE:IM,...). (iq_bal and
+ *      iq_theta are those of the old SSB flowgraph.)
  *   4  DPD (placeholder): a self-calibration of the PA's DPD, through the
  *      T/R switch's leakage after the PA with the SX1255 in full duplex, if
  *      it proves out against the B210. Until then factory/tx_cal.yaml.
  *   6  Clear: after a confirmation, i_dc q_dc 0 (calibrated false), rx_dc,
  *      iq_rx and iq_tx empty, freq_corr 0. factory/tx_cal.yaml stays: it
  *      cannot be measured again here.
- *   3  Frequency correction freq_corr, by hand for now: up/down 0.1 ppm,
- *      left/right 0.01 ppm, ENT saves (the only place to set it). To come:
- *      measured against a reference found on air, in this order: GNSS (PPS),
- *      digital TV, LTE450, a TETRA or P25 base station, NTP, else a failure
- *      saying what was tried. Each method reports its uncertainty, freq_corr
- *      is saved only below about 0.1 ppm.
+ *   3  Frequency correction freq_corr: by hand, up/down 0.1 ppm, left/right
+ *      0.01 ppm, or # measures it (linht-cal freq, the antenna on): GNSS (PPS,
+ *      not measured yet), DVB-T/T2 on channels 21-25, then the others to come
+ *      (LTE450, a TETRA or P25 base station, NTP). A result with an
+ *      uncertainty below 0.1 ppm lands in the editor, ENT saves it (the only
+ *      place to set it).
  * The DPD of the transmitters is per unit in factory/tx_cal.yaml (measured
  * with a B210), shown here, not measured here (yet).
  */
@@ -2415,6 +2412,10 @@ static struct {
     int rn;             /* RX DC: points measured */
     float rf[16], ri[16], rq[16];
     int fc;             /* Freq: the correction being set, 0.01 ppm */
+    char fline[2][28];  /* Freq: what the measurement said, the last two */
+    float fppm, func;   /* Freq: its result and uncertainty */
+    float ftemp;        /* Freq: the charger's die temperature then, NAN unknown */
+    bool fmeas;         /* Freq: measured (not only by hand) */
     int qr, qt;         /* IQ: RX and TX points measured */
     float qrf[16], qrre[16], qrim[16], qr0[16], qr1[16];
     float qtf[8], qtre[8], qtim[8], qt0[8], qt1[8];
@@ -2473,7 +2474,7 @@ static void cal_rxdc_start(void)
 
     snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
     snprintf(pga, sizeof(pga), "%d", (int)cfg.pga);
-    char *const argv[] = { CARI_BIN, "-K", "-D", "-x", ppm, "-p", pga, NULL };
+    char *const argv[] = { CAL_BIN, "rxdc", "-x", ppm, "-p", pga, NULL };
     cal_spawn(CAL_RXDC, 40, argv);
 }
 
@@ -2487,9 +2488,23 @@ static void cal_iq_start(void)
     snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
     snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
     snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
-    char *const argv[] = { CARI_BIN, "-Q", "-D", "-x", ppm, "-l", lna, "-p", pga, "-M", mix,
+    char *const argv[] = { CAL_BIN, "iq", "-x", ppm, "-l", lna, "-p", pga, "-M", mix,
                            "-d", dac, "-o", dc, NULL };
     cal_spawn(CAL_IQ, 60, argv);
+}
+
+/* 3: the frequency correction measured on air, into the editor */
+static void cal_freq_measure(void)
+{
+    char lna[8], pga[8];
+    int fc = cal.fc;
+
+    snprintf(lna, sizeof(lna), "%d", (int)cfg.lna);
+    snprintf(pga, sizeof(pga), "%d", (int)cfg.pga);
+    char *const argv[] = { CAL_BIN, "freq", "-x", "0", "-l", lna, "-p", pga, NULL };
+    cal_spawn(CAL_FREQ, 60, argv);
+    cal.fc = fc; /* kept if nothing is found */
+    cal.ftemp = NAN;
 }
 
 /* placeholders: the frequency and the DPD (see above) */
@@ -2524,6 +2539,30 @@ static void cal_stop(void)
     cal.what = CAL_NONE;
 }
 
+/* a line of linht-cal freq for the screen: Trying, GNSS, DVB-T */
+static void cal_pretty(const char *in, char *out, size_t n)
+{
+    static const char *const from[] = { "try ", "gnss", "dvbt", "none" };
+    static const char *const to[] = { "Trying ", "GNSS", "DVB-T", "nothing found" };
+    size_t o = 0;
+
+    while (*in && o + 1 < n) {
+        int k = -1;
+        for (int i = 0; i < 4; i++)
+            if (!strncmp(in, from[i], strlen(from[i])))
+                k = i;
+        if (k >= 0) {
+            o += (size_t)snprintf(out + o, n - o, "%s", to[k]);
+            in += strlen(from[k]);
+        } else {
+            out[o++] = *in++;
+        }
+        if (o >= n)
+            o = n - 1;
+    }
+    out[o] = '\0';
+}
+
 /* one line of the measuring program */
 static void cal_line(char *l)
 {
@@ -2553,6 +2592,28 @@ static void cal_line(char *l)
         cal.qtim[cal.qt] = q;
         cal.qt0[cal.qt] = d0;
         cal.qt1[cal.qt++] = d1;
+    } else if (cal.what == CAL_FREQ && !strncmp(l, "CAL freq ", 9)) {
+        char m[16], b[64];
+        float p, u, t;
+        if (sscanf(l, "CAL freq temp %f", &t) == 1) {
+            cal.ftemp = t;
+        } else if (sscanf(l, "CAL freq result %f %f %15s", &p, &u, m) == 3) {
+            cal.fppm = p;
+            cal.func = u;
+            cal.ok = u < 0.1f && fabsf(p) < 100;
+            cal_pretty(m, b, sizeof(b));
+            snprintf(cal.fline[0], sizeof(cal.fline[0]), "%.12s %+.3f ppm", b, p);
+            if (isnan(cal.ftemp))
+                snprintf(cal.fline[1], sizeof(cal.fline[1]), "+-%.3f ppm%s", u, cal.ok ? "" : " too much");
+            else
+                snprintf(cal.fline[1], sizeof(cal.fline[1]), "+-%.3f ppm %.1f\u00b0C%s", u, cal.ftemp,
+                         cal.ok ? "" : " !");
+        } else if (!strncmp(l + 9, "try ", 4) || !strncmp(l + 9, "fail ", 5) ||
+                   !strncmp(l + 9, "found ", 6) || !strncmp(l + 9, "none", 4)) {
+            memcpy(cal.fline[0], cal.fline[1], sizeof(cal.fline[0]));
+            cal_pretty(l + 9, b, sizeof(b));
+            utf8_cut(cal.fline[1], sizeof(cal.fline[1]), b, 26);
+        }
     } else if (!strncmp(l, "ERR", 3)) {
         snprintf(cal.note, sizeof(cal.note), "%.26s", l);
     }
@@ -2606,6 +2667,15 @@ static void cal_tick(void)
         for (int i = 0; i < cal.rn; i++)
             if (!(fabsf(cal.ri[i]) < 0.01f && fabsf(cal.rq[i]) < 0.01f)) /* 1 % of full scale */
                 cal.ok = false;
+    } else if (cal.what == CAL_FREQ) {
+        /* the editor stays: a result goes into it, else the value as it was */
+        if (cal.ok) {
+            cal.fc = (int)lround(cal.fppm * 100);
+            cal.fmeas = true;
+        } else if (!cal.fline[1][0]) {
+            snprintf(cal.fline[1], sizeof(cal.fline[1]), "%s", late ? "timeout" : "failed");
+        }
+        cal.ok = true; /* ENT saves the editor's value either way */
     } else if (cal.what == CAL_IQ) {
         /* all points, corrections of a few percent at most (an image 30 dB
          * down needs 0.03), and each one an improvement */
@@ -2631,6 +2701,14 @@ static void cal_save(void)
         char v[16];
         snprintf(v, sizeof(v), "%.2f", cal.fc / 100.0);
         ok = yaml_set_sub("rf", "freq_corr", v, "#reference frequency correction, ppm") == 0;
+        /* measured: the temperature then (the charger's die, near the TCXO),
+         * set by hand: none */
+        if (cal.fmeas && !isnan(cal.ftemp))
+            snprintf(v, sizeof(v), "%.1f", cal.ftemp);
+        else
+            snprintf(v, sizeof(v), "null");
+        ok &= yaml_set_sub("rf", "freq_corr_temp", v,
+                           "#degrees C at the calibration (charger die), null by hand") == 0;
         /* from the next tuning on: the menu, the radio programs, gui_test */
         if (ok)
             cfg.freq_corr = cal.fc / 100.0;
@@ -2652,6 +2730,7 @@ static void cal_save(void)
         cfg.freq_corr = 0;
         say(ok ? "calibration cleared" : "clearing failed");
         cal.what = CAL_NONE;
+        cal_tables_load(&ctab, SETTINGS_FILE);
         return;
     }
     if (cal.what == CAL_RXDC) {
@@ -2700,6 +2779,7 @@ static void cal_save(void)
     }
     say(ok ? "saved" : "saving failed");
     cal.what = CAL_NONE;
+    cal_tables_load(&ctab, SETTINGS_FILE); /* the spectrum view from now on */
 }
 
 static void keys_cal(enum key k)
@@ -2707,7 +2787,11 @@ static void keys_cal(enum key k)
     bool idle = tt.pid <= 0 && !rf_open && rx_pid <= 0;
     bool busy = cal.what && !cal.done;
 
-    if (cal.what == CAL_FREQ) { /* by hand: +-100 ppm */
+    if (cal.what == CAL_FREQ && cal.done && k == K_HASH && idle) {
+        cal_freq_measure();
+        return;
+    }
+    if (cal.what == CAL_FREQ && cal.done) { /* by hand: +-100 ppm */
         int d = k == K_UP ? 10 : k == K_DOWN ? -10 : k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
         if (d) {
             cal.fc = cal.fc + d > 10000 ? 10000 : cal.fc + d < -10000 ? -10000 : cal.fc + d;
@@ -2734,6 +2818,7 @@ static void keys_cal(enum key k)
             cal.what = CAL_FREQ;
             cal.done = cal.ok = true; /* nothing to measure: set by hand */
             cal.fc = (int)lround(cfg.freq_corr * 100);
+            cal.ftemp = NAN;
         } else if (k == K_4) {
             cal_placeholder(CAL_DPD);
         } else if (k == K_5) {
@@ -2794,6 +2879,10 @@ static void draw_cal(void)
         else
             snprintf(b, sizeof(b), "%s: measuring %lds", name[cal.what], (long)(now_s() - cal.t0));
         text(2, 14 + 12 * 6, C_WARN, b);
+        if (cal.what == CAL_FREQ) {
+            text(2, 14 + 12 * 5, C_DIM, "antenna connected?");
+            text(2, 14 + 12 * 7, C_VAL, cal.fline[1]);
+        }
         if (cal.what == CAL_RXDC && cal.rn > 0) {
             int k = cal.rn - 1;
             snprintf(b, sizeof(b), "%.1f %+.1f %+.1f e-4", cal.rf[k], cal.ri[k] * 1e4, cal.rq[k] * 1e4);
@@ -2811,8 +2900,9 @@ static void draw_cal(void)
         text(2, 14 + 12 * 6, C_OK, b);
     } else if (cal.what == CAL_FREQ) {
         snprintf(b, sizeof(b), "Freq. corr. %+.2f ppm", cal.fc / 100.0);
-        text(2, 14 + 12 * 6, C_WARN, b);
-        text(2, 14 + 12 * 7, C_DIM, "by hand, auto to come");
+        text(2, 14 + 12 * 5, C_WARN, b);
+        text(2, 14 + 12 * 6, cal.fmeas ? C_OK : C_DIM, cal.fline[0][0] ? cal.fline[0] : "# - start calibration");
+        text(2, 14 + 12 * 7, cal.fmeas ? C_OK : C_DIM, cal.fline[1][0] ? cal.fline[1] : "(antenna connected)");
     } else if (cal.what == CAL_CLEAR) {
         text(2, 14 + 12 * 6, C_WARN, "Clear 1, 2, 3 and 5?");
         text(2, 14 + 12 * 7, C_DIM, "tx_cal.yaml (DPD) stays");
@@ -2846,7 +2936,7 @@ static void draw_cal(void)
     }
     footer(cal.what && !cal.done ? "ESC cancel" :
            cal.what == CAL_CLEAR ? "ENT clear  ESC keep" :
-           cal.what == CAL_FREQ ? "^v .1 <> .01 ENT ESC" :
+           cal.what == CAL_FREQ ? "# auto ^v<> ENT ESC" :
            cal.what && cal.ok ? "ENT save  ESC drop" :
            cal.what ? "1-6  ESC" : "1-5 measure 6 clear ESC", NULL);
 }

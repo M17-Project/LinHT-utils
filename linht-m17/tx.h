@@ -19,6 +19,7 @@ struct m17_tx {
     struct dsp_rs rs; /* 4800 -> 125000 Hz, the RRC pulse shaping */
     double ph;
     float complex dc;
+    float complex iq; /* the IQ correction of Setup > Calibration, 0 none */
 
     lsf_t lsf;  /* as sent now, the LICH comes from it */
     uint8_t meta[META_BLOCKS][14];

@@ -33,6 +33,7 @@ bool tx_cal_load(const char *path, float mix_gain, float amplitude,
 struct txcor {
     float complex lut[MOD_LUT + 1];
     float complex dc;
+    float complex iq; /* the IQ correction (CAL 5), after the DPD, before the DC */
     float amplitude;
     bool cal;
 };
@@ -48,6 +49,7 @@ struct mod {
     float complex lut[MOD_LUT + 1];
     float scale;
     float complex dc;
+    float complex iq; /* the IQ correction (CAL 5), after the DPD, before the DC */
     double phase;
     unsigned ph; /* position between symbols, 0..124 */
     bool cal;

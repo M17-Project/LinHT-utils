@@ -70,6 +70,14 @@ static void fft(float complex *x)
     }
 }
 
+static float complex cal_dc, cal_iq; /* spec_cal */
+
+void spec_cal(float complex dc, float complex iq)
+{
+    cal_dc = dc;
+    cal_iq = iq;
+}
+
 static void *reader(void *arg)
 {
     static int32_t raw[2 * N];
@@ -108,8 +116,11 @@ static void *reader(void *arg)
             dc /= N;
             first = false;
         }
+        const float complex cdc = cal_dc, ciq = cal_iq;
         for (unsigned i = 0; i < N; i++) {
             double complex v = (raw[2 * i] + I * (double)raw[2 * i + 1]) / 2147483648.0;
+            v -= cdc; /* Setup > Calibration: the DC, then the IQ correction */
+            v -= ciq * conj(v);
             dc += a * (v - dc);
             x[i] = (float complex)(v - dc) * win[i];
         }

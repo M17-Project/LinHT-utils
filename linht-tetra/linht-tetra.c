@@ -43,8 +43,12 @@
 #include <sx1255.h>
 #include <tetra/tetra.h>
 
+#include "../linht-cal/caltab.h"
 #include "dem.h"
 #include "mod.h"
+
+/* the CAL tables of settings.yaml: RX DC and IQ, TX IQ (caltab.h) */
+static struct cal_tables ctab;
 #include "slots.h"
 #include "../rxagc/rx_agc.h"
 
@@ -443,10 +447,14 @@ static void *rx_thread(void *arg)
         }
         rx_level_feed("linht-tetra", raw, (unsigned)n);
         rx_agc_poll(&agc); /* this thread alone touches the gains while receiving */
+        /* the CAL corrections for where it listens: its DC, its IQ imbalance */
+        const float complex cdc = cal_tab_at(&ctab.rxdc, cfg.s.freq),
+                            ciq = cal_tab_at(&ctab.rxiq, cfg.s.freq);
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
             float complex v = (raw[2 * i] + I * (float)raw[2 * i + 1]) / 2147483648.f;
 
-            dc += 2e-5f * (v - dc); /* the DC offset of the SX1255 */
+            v = cal_iq(v - cdc, ciq);
+            dc += 2e-5f * (v - dc); /* what is left of the SX1255's DC offset */
             x[i] = v - dc;
             pw += crealf(x[i]) * crealf(x[i]) + cimagf(x[i]) * cimagf(x[i]);
         }
@@ -998,6 +1006,7 @@ static void *tx_thread(void *arg)
         say("ERR no TX calibration for mixer %.1f amplitude %.1f", cfg.mix,
             cfg.amplitude);
     mod_init(&m, have_cal ? &cal : NULL, have_cal ? cfg.amplitude : 0.5f);
+    m.iq = cal_tab_at(&ctab.txiq, cfg.s.freq); /* CAL 5 */
     memset(silence, 0, sizeof(silence));
     {
         static oa_enc_t e;
@@ -1268,6 +1277,7 @@ int main(int argc, char **argv)
 
     struct sigaction sa = { .sa_handler = on_signal };
     sigaction(SIGTERM, &sa, NULL);
+    cal_tables_load(&ctab, NULL); /* none: no correction */
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);

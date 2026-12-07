@@ -56,6 +56,7 @@
 #include <unistd.h>
 
 #include "../linht-m17/dsp.h"
+#include "../linht-cal/caltab.h"
 #include "../linht-tetra/mod.h"
 #include "../rxagc/rx_agc.h"
 
@@ -128,6 +129,7 @@ static struct {
 } rad = { .mix = -13.5f, .lna = 20, .pga = 24, .audio = "plughw:AUDIO", .cal = TX_CAL };
 
 static volatile sig_atomic_t quit;
+static struct cal_tables ctab; /* Setup > Calibration (caltab.h) */
 static struct rx_agc agc;
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool rx_run, tx_run, tx_stop, tx_on;
@@ -646,9 +648,11 @@ static void *radio_rx(void *arg)
             if (d.mode != A_FM)
                 bp_build(d.bp, set.lo, set.hi);
         }
-        uint32_t rt = set.retune;
+        uint32_t rt = set.retune, lf = set.freq;
         set.retune = 0;
         pthread_mutex_unlock(&setl);
+        /* the CAL corrections for where it listens: DC, IQ imbalance */
+        const float complex cdc = cal_tab_at(&ctab.rxdc, lf), ciq = cal_tab_at(&ctab.rxiq, lf);
         if (rt) { /* here: this thread alone touches the chip while receiving */
             sx1255_set_rx_freq((uint32_t)llround(rt * (1.0 + rad.ppm * 1e-6)));
             ev("RX %s %u", mode_name[d.mode], rt);
@@ -668,7 +672,8 @@ static void *radio_rx(void *arg)
             float complex z = raw[2 * i] / 2147483648.0f + I * (raw[2 * i + 1] / 2147483648.0f), y;
 
             pw += crealf(z) * crealf(z) + cimagf(z) * cimagf(z);
-            d.dc += 2e-4f * (z - d.dc); /* about 4 Hz */
+            z = cal_iq(z - cdc, ciq);
+            d.dc += 2e-4f * (z - d.dc); /* about 4 Hz, what is left of the DC */
             if (!dsp_cdec_push(&d.chan, z - d.dc, &y))
                 continue;
             if (d.mode != A_FM) {
@@ -1024,6 +1029,7 @@ static void *radio_tx(void *arg)
     bool ssb, have_cal = false;
     float mix = rad.mix;
     int lo, hi;
+    const float complex txiq = cal_tab_at(&ctab.txiq, tx_freq); /* CAL 5 for FM */
 
     (void)arg;
     atomic_store(&beat_tx, now_s());
@@ -1053,6 +1059,7 @@ static void *radio_tx(void *arg)
             ev("ERR no TX calibration for SSB: %.0f %% of full scale, no DPD",
                SSB_AMP_NOCAL * 100);
         ssbtx_init(&sx, set.mode == A_LSB, lo, hi, have_cal ? &cal : NULL);
+        sx.cor.iq = cal_tab_at(&ctab.txiq, tx_freq); /* CAL 5, in txcor_apply */
     }
 
     mic.n = mic.head = 0;
@@ -1149,8 +1156,11 @@ static void *radio_tx(void *arg)
                     ph -= 2 * M_PI;
                 else if (ph < -M_PI)
                     ph += 2 * M_PI;
-                iq[2 * k] = full(0.5f * (float)cos(ph) + crealf(rad.dc));
-                iq[2 * k + 1] = full(0.5f * (float)sin(ph) + cimagf(rad.dc));
+                /* the IQ correction (CAL 5), then the LO leakage */
+                float complex c = 0.5f * cexpf(I * (float)ph);
+                c = cal_iq(c, txiq) + rad.dc;
+                iq[2 * k] = full(crealf(c));
+                iq[2 * k + 1] = full(cimagf(c));
                 k++;
             }
         }
@@ -1596,6 +1606,7 @@ int main(int argc, char **argv)
     }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    cal_tables_load(&ctab, NULL); /* none: no correction */
     signal(SIGHUP, on_signal);
     signal(SIGPIPE, SIG_IGN);
     if (loop_path)

@@ -439,6 +439,9 @@ void m17_rx_iq(struct m17_rx *rx, const int32_t *iq, unsigned frames)
 
     for (unsigned j = 0; j < frames; j++) {
         float complex x = iq[2 * j] * k + iq[2 * j + 1] * k * I, y;
+        /* the SX1255's DC offset and IQ imbalance (Setup > Calibration) */
+        x -= rx->cal_dc;
+        x -= rx->cal_iq * conjf(x);
         float out[8];
         int n;
 

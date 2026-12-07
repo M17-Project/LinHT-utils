@@ -8,6 +8,7 @@
 #ifndef LINHT_SPECTRUM_H
 #define LINHT_SPECTRUM_H
 
+#include <complex.h>
 #include <stdbool.h>
 
 #define SPEC_W 160 /* pixel columns, the lowest frequency on the left */
@@ -16,6 +17,9 @@
  * SX1255 rate, 0 for 500 kHz, 1 for 250 kHz, 2 for 125 kHz (the equalizer) */
 int spec_start(int span);
 void spec_stop(void);
+/* the CAL corrections of the receiver for the frequency it is on: its DC
+ * offset and its IQ correction (Setup > Calibration), before the DC tracker */
+void spec_cal(float complex dc, float complex iq);
 /*
  * The mean power per column since the last call, dB relative to a full
  * scale tone: each column is the strongest of its FFT bins. The droop of

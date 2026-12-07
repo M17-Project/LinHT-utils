@@ -41,6 +41,7 @@
 
 #include "codec2_mod.h" /* Codec2-mod, split-no-doubles: 3200 only, no malloc */
 #include "dsp.h"
+#include "../linht-cal/caltab.h"
 #include "rx.h"
 #include "tx.h"
 #include "../rxagc/rx_agc.h"
@@ -834,10 +835,22 @@ static uint32_t rf_hz(uint32_t f)
     return (uint32_t)llround(f * (1.0 + rad.ppm * 1e-6));
 }
 
+/* the CAL tables of settings.yaml (caltab.h): the corrections of RX and TX
+ * for f, into the receiver and the transmitter */
+static struct cal_tables ctab;
+
+static void cal_for(uint32_t f)
+{
+    rx.cal_dc = cal_tab_at(&ctab.rxdc, f);
+    rx.cal_iq = cal_tab_at(&ctab.rxiq, f);
+    tx.iq = cal_tab_at(&ctab.txiq, f);
+}
+
 static void rf_tune(uint32_t f)
 {
     sx1255_set_rx_freq(rf_hz(f));
     sx1255_set_tx_freq(rf_hz(f));
+    cal_for(f);
 }
 
 static void sx_setup(void)
@@ -1550,6 +1563,8 @@ int main(int argc, char **argv)
         say("M17", "out of memory");
         return 1;
     }
+    cal_tables_load(&ctab, NULL); /* none: no correction */
+    cal_for(rad.freq);
     if (rec)
         return offline(rec, wav);
     if (cal) {

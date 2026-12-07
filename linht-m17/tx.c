@@ -123,6 +123,15 @@ int m17_tx_sms(struct m17_tx *tx, const lsf_t *lsf, const char *text, float *sym
     return (int)(cnt + e);
 }
 
+/* the carrier at the phase of the moment: its IQ correction (Setup >
+ * Calibration, the modulator's imbalance), then the LO leakage */
+static float complex tx_out(const struct m17_tx *tx)
+{
+    float complex x = 0.5f * cexpf(I * (float)tx->ph);
+
+    return x - tx->iq * conjf(x) + tx->dc;
+}
+
 static int32_t full(float v)
 {
     double x = (double)v * 2147483648.0;
@@ -145,8 +154,9 @@ int m17_tx_iq(struct m17_tx *tx, const float *sym, int n, int32_t *iq)
                 tx->ph -= 2 * M_PI;
             else if (tx->ph < -M_PI)
                 tx->ph += 2 * M_PI;
-            iq[2 * out] = full(0.5f * (float)cos(tx->ph) + crealf(tx->dc));
-            iq[2 * out + 1] = full(0.5f * (float)sin(tx->ph) + cimagf(tx->dc));
+            float complex x = tx_out(tx);
+            iq[2 * out] = full(crealf(x));
+            iq[2 * out + 1] = full(cimagf(x));
             out++;
         }
     }
@@ -155,6 +165,7 @@ int m17_tx_iq(struct m17_tx *tx, const float *sym, int n, int32_t *iq)
 
 void m17_tx_rest(const struct m17_tx *tx, int32_t iq[2])
 {
-    iq[0] = full(0.5f * (float)cos(tx->ph) + crealf(tx->dc));
-    iq[1] = full(0.5f * (float)sin(tx->ph) + cimagf(tx->dc));
+    float complex x = tx_out(tx);
+    iq[0] = full(crealf(x));
+    iq[1] = full(cimagf(x));
 }
