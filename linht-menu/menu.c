@@ -373,6 +373,7 @@ static struct {
     double atten0, atten1, lna, pga, mix, dac;
     char rx_dc[400]; /* receive DC offset table MHZ:I:Q,... from CAL, "" none */
     char iq_rx[400], iq_tx[400]; /* IQ correction tables MHZ:RE:IM,... from CAL */
+    double freq_corr_temp;       /* degrees C at the last CAL 3, NAN none */
     bool tx_cal_ok; /* rf: calibrated: true, the TX DC of CAL 1 */
     long m17_freq;
     int disp_timeout;
@@ -438,6 +439,7 @@ static void load_settings(void)
             snprintf(cfg.call, sizeof(cfg.call), "%s", v);
     }
     cfg.freq_corr = yaml_num(t, "freq_corr", 0);
+    cfg.freq_corr_temp = yaml_num(t, "freq_corr_temp", NAN); /* null: NAN */
     cfg.i_dc = yaml_num(t, "i_dc", 0);
     cfg.q_dc = yaml_num(t, "q_dc", 0);
     cfg.iq_bal = yaml_num(t, "iq_bal", 0);
@@ -2539,28 +2541,35 @@ static void cal_stop(void)
     cal.what = CAL_NONE;
 }
 
-/* a line of linht-cal freq for the screen: Trying, GNSS, DVB-T */
-static void cal_pretty(const char *in, char *out, size_t n)
+/* the method's name for the screen */
+static const char *cal_method(const char *m)
 {
-    static const char *const from[] = { "try ", "gnss", "dvbt", "none" };
-    static const char *const to[] = { "Trying ", "GNSS", "DVB-T", "nothing found" };
-    size_t o = 0;
+    return !strncmp(m, "gnss", 4) ? "GNSS" : !strncmp(m, "dvbt", 4) ? "DVB-T" : m;
+}
 
-    while (*in && o + 1 < n) {
-        int k = -1;
-        for (int i = 0; i < 4; i++)
-            if (!strncmp(in, from[i], strlen(from[i])))
-                k = i;
-        if (k >= 0) {
-            o += (size_t)snprintf(out + o, n - o, "%s", to[k]);
-            in += strlen(from[k]);
-        } else {
-            out[o++] = *in++;
-        }
-        if (o >= n)
-            o = n - 1;
-    }
-    out[o] = '\0';
+/* a line of linht-cal freq (after "CAL freq ") shortened for the screen,
+ * at most 26 characters: built from its parts, not cut */
+static void cal_pretty(const char *l, char *out, size_t n)
+{
+    char m[16] = "", f[8] = "", g[8] = "";
+    int ch = 0;
+    double mhz;
+
+    if (sscanf(l, "try %15s", m) == 1)
+        snprintf(out, n, "Trying %s", cal_method(m));
+    else if (sscanf(l, "found %15s ch%d %lf MHz %7s %7s", m, &ch, &mhz, f, g) == 5)
+        snprintf(out, n, "%s CH%d %s %s", cal_method(m), ch, f, g);
+    else if (sscanf(l, "fail %15s", m) == 1)
+        snprintf(out, n, "%s: %s", cal_method(m),
+                 strstr(l, "no PPS") ? "no PPS" :
+                 strstr(l, "PPS present") ? "PPS, not used yet" :
+                 strstr(l, "no multiplex") ? "no MUX" :
+                 strstr(l, "lost") ? "lost it" :
+                 strstr(l, "ambiguous") ? "ambiguous" : "failed");
+    else if (!strncmp(l, "none", 4))
+        snprintf(out, n, "No signal found");
+    else
+        snprintf(out, n, "%.26s", l);
 }
 
 /* one line of the measuring program */
@@ -2601,8 +2610,7 @@ static void cal_line(char *l)
             cal.fppm = p;
             cal.func = u;
             cal.ok = u < 0.1f && fabsf(p) < 100;
-            cal_pretty(m, b, sizeof(b));
-            snprintf(cal.fline[0], sizeof(cal.fline[0]), "%.12s %+.3f ppm", b, p);
+            snprintf(cal.fline[0], sizeof(cal.fline[0]), "%s %+.3f ppm", cal_method(m), p);
             if (isnan(cal.ftemp))
                 snprintf(cal.fline[1], sizeof(cal.fline[1]), "+-%.3f ppm%s", u, cal.ok ? "" : " too much");
             else
@@ -2612,7 +2620,7 @@ static void cal_line(char *l)
                    !strncmp(l + 9, "found ", 6) || !strncmp(l + 9, "none", 4)) {
             memcpy(cal.fline[0], cal.fline[1], sizeof(cal.fline[0]));
             cal_pretty(l + 9, b, sizeof(b));
-            utf8_cut(cal.fline[1], sizeof(cal.fline[1]), b, 26);
+            utf8_cut(cal.fline[1], sizeof(cal.fline[1]), b, 26); /* fits already */
         }
     } else if (!strncmp(l, "ERR", 3)) {
         snprintf(cal.note, sizeof(cal.note), "%.26s", l);
@@ -2707,6 +2715,7 @@ static void cal_save(void)
             snprintf(v, sizeof(v), "%.1f", cal.ftemp);
         else
             snprintf(v, sizeof(v), "null");
+        cfg.freq_corr_temp = cal.fmeas ? cal.ftemp : NAN;
         ok &= yaml_set_sub("rf", "freq_corr_temp", v,
                            "#degrees C at the calibration (charger die), null by hand") == 0;
         /* from the next tuning on: the menu, the radio programs, gui_test */
@@ -2728,6 +2737,9 @@ static void cal_save(void)
         cfg.tx_cal_ok = false;
         cfg.rx_dc[0] = cfg.iq_rx[0] = cfg.iq_tx[0] = '\0';
         cfg.freq_corr = 0;
+        cfg.freq_corr_temp = NAN;
+        ok &= yaml_set_sub("rf", "freq_corr_temp", "null",
+                           "#degrees C at the calibration (charger die), null by hand") == 0;
         say(ok ? "calibration cleared" : "clearing failed");
         cal.what = CAL_NONE;
         cal_tables_load(&ctab, SETTINGS_FILE);
@@ -2861,7 +2873,10 @@ static void draw_cal(void)
        yaml_num(r, "q_dc", 0));
     kv(1, false, "2 RX DC", cfg.rx_dc[0] ? C_VAL : C_DIM, "%s",
        cfg.rx_dc[0] ? "table" : "not set");
-    kv(2, false, "3 Freq. corr.", C_VAL, "%+.2f ppm", cfg.freq_corr);
+    if (isnan(cfg.freq_corr_temp))
+        kv(2, false, "3 F corr.", C_VAL, "%+.2f ppm", cfg.freq_corr);
+    else
+        kv(2, false, "3 F corr.", C_VAL, "%+.2f ppm (%.0f\u00b0C)", cfg.freq_corr, cfg.freq_corr_temp);
     tx_cal_count(&ne, &nd);
     kv(3, false, "4 DPD", nd ? C_VAL : C_WARN, nd ? "%d power levels" : "none", nd);
     kv(4, false, "5 IQ", cfg.iq_rx[0] && cfg.iq_tx[0] ? C_VAL : C_DIM, "%s",
