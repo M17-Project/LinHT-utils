@@ -131,7 +131,7 @@ void txcor_init(struct txcor *t, const struct tx_cal *cal, float amplitude)
     }
 }
 
-float complex txcor_apply(const struct txcor *t, float complex x)
+float complex txcor_pre(const struct txcor *t, float complex x)
 {
     float a = cabsf(x);
 
@@ -141,10 +141,19 @@ float complex txcor_apply(const struct txcor *t, float complex x)
     }
     if (t->cal)
         x *= t->lut[(int)(a * MOD_LUT + 0.5f)];
-    x *= t->amplitude;
+    return x * t->amplitude;
+}
+
+float complex txcor_post(const struct txcor *t, float complex x)
+{
     /* the modulator's IQ imbalance comes before the PA: corrected after
      * the DPD, the LO leakage last */
     return x - t->iq * conjf(x) + t->dc;
+}
+
+float complex txcor_apply(const struct txcor *t, float complex x)
+{
+    return txcor_post(t, txcor_pre(t, x));
 }
 
 void mod_init(struct mod *m, const struct tx_cal *cal, float amplitude)

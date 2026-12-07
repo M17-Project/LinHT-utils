@@ -37,6 +37,12 @@
  *   stream), -3.6 dB at 0.48 fs, -13.6 dB at 0.49 fs, a null at fs/2. It boosts
  *   the edge by 22 to 24 dB, the aliases near +-0.5 fs with it, and a strong
  *   signal there can clip in CS16 and CS8. -F streams the response as it is.
+ * Transmit response: the chip's interpolation droops too, differently (-2.3
+ *   dB at 25 kHz, -9.7 dB at 50 kHz, ../linht-cal/txcomp.h). UL is
+ *   corrected with its inverse, flat to +-45 kHz, after the DPD and before
+ *   the IQ and LO corrections (txcor_pre, txcomp_step, txcor_post), so what
+ *   the master sends is what goes out. Up to 7.9 dB more near 45 kHz: a
+ *   strong signal there can reach full scale. -F sends it as it is.
  * Transmit: the UL samples (|x| <= 1 the set output power, limited to 1)
  *   through the LO and gain (DPD) correction of tx_cal.yaml, the entry TETRA
  *   and SSB use (mixer -19.5 dB, amplitude 0.8). Without it: the mixer and DC
@@ -76,6 +82,7 @@
 #include <zmq.h>
 
 #include "../linht-cal/caltab.h"
+#include "../linht-cal/txcomp.h"
 #include "../linht-tetra/mod.h"
 
 #define SPI_DEV "/dev/spidev0.0"
@@ -122,7 +129,7 @@ static struct {
     int port;
     bool loop;   /* test: the board PA off, the chip's driver into its receiver */
     bool daemon; /* stdin not read (started by hand or by a unit) */
-    bool flat_off; /* DL without the receive response correction */
+    bool flat_off; /* -F: DL and UL without the corrections of the chip's responses */
     struct cal_tables tab; /* the CAL tables of settings.yaml (caltab.h) */
 } cfg = { .mix = -13.5f, .lna = 20, .pga = 24, .cal = TX_CAL, .port = CTRL_PORT };
 
@@ -479,6 +486,17 @@ static void ul_convert(const uint8_t *b, int n, uint8_t fmt, float complex *o)
         o[i] = ul_one(b, i, fmt);
 }
 
+/* one UL sample to the DAC: the DPD, the compensation of the chip's
+ * interpolation (txcomp.h, unless -F), the IQ and LO corrections */
+static float complex ul_out(const struct txcor *cor, struct txcomp *tc, float complex x)
+{
+    float complex y = txcor_pre(cor, x);
+
+    if (!cfg.flat_off)
+        y = txcomp_step(tc, y);
+    return txcor_post(cor, y);
+}
+
 static void *radio_tx(void *arg)
 {
     enum { FIFO = TX_RATE * TX_FIFO_MS / 1000, HOLD = TX_RATE * TX_HOLD_MS / 1000,
@@ -493,6 +511,7 @@ static void *radio_tx(void *arg)
     int head = 0, n = 0, end_state = TX_IDLE;
     struct tx_cal cal;
     struct txcor cor;
+    static struct txcomp tc; /* empty at each transmission */
     float mix = cfg.mix;
     float complex last = 0;
     snd_pcm_t *p = NULL;
@@ -502,6 +521,7 @@ static void *radio_tx(void *arg)
     atomic_store(&beat_tx, now_s());
     have_cal = !cfg.loop && tx_cal_load(cfg.cal, TX_MIX, TX_AMP, &cal);
     txcor_init(&cor, have_cal ? &cal : NULL, TX_AMP_NOCAL);
+    txcomp_init(&tc);
     if (have_cal)
         mix = TX_MIX;
     else
@@ -591,7 +611,7 @@ static void *radio_tx(void *arg)
             for (int i = 0; i < n; i++) {
                 float g = (float)(n - i) / (float)(n + 1);
                 last = fifo[(head + i) % FIFO] * g;
-                float complex y = txcor_apply(&cor, last);
+                float complex y = ul_out(&cor, &tc, last);
                 iq[2 * i] = (int32_t)lrintf(fmaxf(-1, fminf(1, crealf(y))) * 2147483520.0f);
                 iq[2 * i + 1] = (int32_t)lrintf(fmaxf(-1, fminf(1, cimagf(y))) * 2147483520.0f);
             }
@@ -610,7 +630,7 @@ static void *radio_tx(void *arg)
         }
         for (int i = 0; i < take; i++) {
             last = fifo[(head + i) % FIFO];
-            float complex y = txcor_apply(&cor, last);
+            float complex y = ul_out(&cor, &tc, last);
             iq[2 * i] = (int32_t)lrintf(fmaxf(-1, fminf(1, crealf(y))) * 2147483520.0f);
             iq[2 * i + 1] = (int32_t)lrintf(fmaxf(-1, fminf(1, cimagf(y))) * 2147483520.0f);
         }
@@ -627,9 +647,9 @@ static void *radio_tx(void *arg)
             /* stop at once: a short ramp from the last sample */
             int k = 64;
             for (int i = 0; i < k; i++) {
-                float complex y = txcor_apply(&cor, last * ((float)(k - i) / (float)k));
-                iq[2 * i] = (int32_t)lrintf(crealf(y) * 2147483520.0f);
-                iq[2 * i + 1] = (int32_t)lrintf(cimagf(y) * 2147483520.0f);
+                float complex y = ul_out(&cor, &tc, last * ((float)(k - i) / (float)k));
+                iq[2 * i] = (int32_t)lrintf(fmaxf(-1, fminf(1, crealf(y))) * 2147483520.0f);
+                iq[2 * i + 1] = (int32_t)lrintf(fmaxf(-1, fminf(1, cimagf(y))) * 2147483520.0f);
             }
             snd_pcm_drop(p);
             snd_pcm_prepare(p);
@@ -1243,7 +1263,8 @@ static void usage(const char *p)
             "  -T  test: the board PA off, the transmitter into the chip's receiver\n"
             "      (RX = TX + 20 kHz), nothing to the antenna\n"
             "  -D  do not read stdin (by hand, or from a unit): SIGTERM ends it\n"
-            "  -F  DL without the correction of the receive response (sinc droop)\n"
+            "  -F  without the corrections of the chip's responses: DL (the receive\n"
+            "      sinc droop) and UL (the transmit interpolation, txcomp.h)\n"
             "stdin: quit, or its end. stdout: L0..L6 status lines, TX 1|0, STAT\n",
             p, CTRL_PORT);
 }

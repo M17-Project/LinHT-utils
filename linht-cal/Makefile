@@ -4,7 +4,7 @@ CC ?= gcc
 CFLAGS ?= -O2 -g -Wall -Wextra
 PREFIX ?= /usr
 
-linht-cal: linht-cal.c caltab.h ../linht-tetra/mod.c ../linht-tetra/mod.h
+linht-cal: linht-cal.c caltab.h txcomp.h ../linht-tetra/mod.c ../linht-tetra/mod.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -std=gnu11 -o $@ linht-cal.c ../linht-tetra/mod.c \
 		-lasound -lsx1255 -llinht-ctrl -lsystemd -lpthread -lm
 

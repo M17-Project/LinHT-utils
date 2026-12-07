@@ -19,6 +19,10 @@
  *                              -M (about 90 s)
  *   linht-cal freq  [options]  CAL 3: the frequency correction against a
  *                              reference on air: "CAL freq ..." (about 20 s)
+ *   linht-cal txresp [options] the transmitter's response over its 125 kS/s
+ *                              band through the chip's loopback (nothing goes
+ *                              out): "CAL txresp HZ DB DBCOMP", DBCOMP with the
+ *                              compensation of txcomp.h (about 30 s)
  *   linht-cal dpd   [options]  CAL 4: the PA's predistortion for each DPD
  *                              entry of tx_cal.yaml, the board PA ON into a
  *                              dummy load: "CAL dpd MIX AMP result C2 C4 C6"
@@ -53,6 +57,7 @@
 
 #include "../linht-tetra/mod.h"
 #include "caltab.h"
+#include "txcomp.h"
 
 #define SPI_DEV "/dev/spidev0.0"
 #define GPIO_CHIP "/dev/gpiochip0"
@@ -1118,6 +1123,147 @@ end:
 }
 
 
+/* ---- txresp: the transmitter's response, through the loopback --------------- */
+
+/*
+ * A tone at each offset from -60 to +60 kHz in 2.5 kHz steps, the board PA
+ * off, the chip's loopback on. The receiver is retuned for each so that the
+ * tone always lands TR_AT above its centre: its own (larger) droop is then
+ * the same for every tone and drops out. The tone's power is the sum of the
+ * bins within +-80 Hz (the two synthesizers round to 30.5 Hz steps each
+ * their own way, so it is not exactly at TR_AT). Two passes, the first
+ * settles. Relative to the mean at +-5 kHz (0 Hz holds the LO leakage too).
+ * The source of the constant in txcomp.h, and its check on any unit.
+ */
+#define TR_AT 5000.0
+#define TR_N 16384
+
+static atomic_long tr_hz;
+static atomic_bool tr_run;
+
+static void *tr_tx(void *arg)
+{
+    snd_pcm_t *p = arg;
+    static int32_t b[2 * 1024];
+    double ph = 0;
+
+    while (atomic_load(&tr_run) && !quit) {
+        double w = 2 * M_PI * (double)atomic_load(&tr_hz) / TX_RATE;
+        for (int i = 0; i < 1024; i++) {
+            float complex x = 0.5f * cexpf(I * (float)ph) + cfg.dc;
+            ph = remainder(ph + w, 2 * M_PI);
+            b[2 * i] = (int32_t)lrintf(crealf(x) * 2147483520.0f);
+            b[2 * i + 1] = (int32_t)lrintf(cimagf(x) * 2147483520.0f);
+        }
+        snd_pcm_sframes_t r = snd_pcm_writei(p, b, 1024);
+        if (r < 0)
+            snd_pcm_recover(p, (int)r, 1);
+    }
+    return NULL;
+}
+
+static int cal_txresp(void)
+{
+    static int32_t raw[2 * 1024];
+    static float complex x[TR_N];
+    double db[64], ref = 0;
+    int n = 0, r = 1;
+    snd_pcm_t *pb, *c;
+    pthread_t t;
+    const uint64_t f = 433500000;
+
+    linht_ctrl_pa_enable_set(false); /* nothing to the antenna */
+    linht_ctrl_tx_rx_switch_set(false);
+    sx1255_reset();
+    sx1255_set_rate(SX1255_RATE_125K);
+    sx1255_set_tx_freq(corr(f));
+    sx1255_set_rx_freq(corr(f));
+    sx1255_set_dac_gain((int8_t)cfg.dac);
+    sx1255_set_mixer_gain(cfg.mix);
+    sx1255_set_lna_gain((uint8_t)(cfg.lna / 6 * 6));
+    sx1255_set_pga_gain((uint8_t)cfg.pga);
+    sx1255_enable_tx(true);
+    if (sx1255_wait_pll_lock(true, false, 200000) != 0) {
+        out("ERR TX PLL");
+        return 1;
+    }
+    sx1255_enable_tx_pa(true); /* the chip's driver, into its receiver */
+    sx1255_enable_rx(true);
+    sx1255_enable_rf_loopback(true);
+    pb = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 2048);
+    c = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
+    if (!pb || !c) {
+        out("ERR sound");
+        goto end;
+    }
+    atomic_store(&tr_hz, -60000);
+    atomic_store(&tr_run, true);
+    if (pthread_create(&t, NULL, tr_tx, pb) != 0)
+        goto end;
+    usleep(300000);
+    for (int pass = 0; pass < 2 && !quit; pass++) {
+        n = 0;
+        for (long off = -60000; off <= 60000 && !quit; off += 2500, n++) {
+            atomic_store(&tr_hz, off);
+            sx1255_set_rx_freq(corr((uint64_t)((long)f + off - (long)TR_AT)));
+            sx1255_wait_pll_lock(false, true, 200000);
+            usleep(80000); /* the new tone through the playback buffer */
+            snd_pcm_drop(c);
+            snd_pcm_prepare(c);
+            snd_pcm_start(c);
+            int got = -2048;
+            while (got < TR_N && !quit) {
+                snd_pcm_sframes_t k = snd_pcm_readi(c, raw, 1024);
+                if (k < 0) {
+                    snd_pcm_recover(c, (int)k, 1);
+                    snd_pcm_start(c);
+                    continue;
+                }
+                for (int i = 0; i < k && got < TR_N; i++, got++)
+                    if (got >= 0)
+                        x[got] = (raw[2 * i] + I * (float)raw[2 * i + 1]) / 2147483648.0f;
+            }
+            double pw = 0;
+            for (int b = -11; b <= 11; b++) {
+                double complex q = 0, w = cexp(-I * 2 * M_PI * (TR_AT + b * TX_RATE / (double)TR_N) / TX_RATE), ph = 1;
+                for (int i = 0; i < TR_N; i++, ph *= w)
+                    q += (0.5 - 0.5 * cos(2 * M_PI * i / TR_N)) * x[i] * ph;
+                pw += pow(cabs(q), 2);
+            }
+            db[n] = 10 * log10(pw + 1e-30);
+        }
+    }
+    atomic_store(&tr_run, false);
+    pthread_join(t, NULL);
+    if (quit)
+        goto end;
+    for (int i = 0; i < n; i++) {
+        long off = -60000 + 2500L * i;
+        if (labs(off) == 5000)
+            ref += db[i] / 2;
+    }
+    for (int i = 0; i < n; i++) {
+        long off = -60000 + 2500L * i;
+        out("CAL txresp %ld %+.2f %+.2f", off, db[i] - ref, db[i] - ref + txcomp_gain_db((double)off) -
+                                                                 txcomp_gain_db(5000));
+    }
+    r = 0;
+end:
+    if (pb) {
+        snd_pcm_drop(pb);
+        snd_pcm_close(pb);
+    }
+    if (c) {
+        snd_pcm_drop(c);
+        snd_pcm_close(c);
+    }
+    sx1255_enable_rf_loopback(false);
+    rf_off();
+    sx1255_enable_rx(false);
+    out("CAL txresp done");
+    return r;
+}
+
 /* ---- dpd: the PA's predistortion, a closed loop through its own receiver ------ */
 
 /*
@@ -1746,6 +1892,8 @@ static void usage(const char *p)
             "        (420-450 MHz, then over the mixer gain), through the chip's loopback,\n"
             "        the board PA off (about 90 s)\n"
             "  freq  the frequency correction on air: GNSS, DVB-T/T2 (about 20 s)\n"
+            "  txresp  the transmitter's response over the band through the loopback, and\n"
+            "        with the compensation of txcomp.h (linht-cari UL), about 30 s\n"
             "  dpd   the PA's predistortion, the board PA ON: a dummy load on the antenna!\n"
             "        each DPD entry of tx_cal.yaml, or -M MIX -a AMP alone, at -f HZ\n"
             "        (433500000, 420-450 MHz only), about 15 s an entry\n"
@@ -1762,7 +1910,8 @@ int main(int argc, char **argv)
     int c, r;
 
     if (argc < 2 || (strcmp(argv[1], "lo") && strcmp(argv[1], "rxdc") && strcmp(argv[1], "iq") &&
-                     strcmp(argv[1], "freq") && strcmp(argv[1], "dpd"))) {
+                     strcmp(argv[1], "freq") && strcmp(argv[1], "dpd") &&
+                     strcmp(argv[1], "txresp"))) {
         usage(argv[0]);
         return argc > 1 && !strcmp(argv[1], "-h") ? 0 : 1;
     }
@@ -1807,6 +1956,7 @@ int main(int argc, char **argv)
         : !strcmp(what, "rxdc") ? cal_rx_dc()
         : !strcmp(what, "iq")   ? cal_iqbal()
         : !strcmp(what, "dpd")  ? cal_dpd()
+        : !strcmp(what, "txresp") ? cal_txresp()
                                 : cal_freq();
     rf_off();
     sx1255_enable_rx(false);

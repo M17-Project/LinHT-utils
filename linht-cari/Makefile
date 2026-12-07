@@ -5,7 +5,7 @@ CFLAGS ?= -O2 -g -Wall -Wextra
 PREFIX ?= /usr
 SRC = linht-cari.c ../linht-tetra/mod.c
 
-linht-cari: $(SRC) ../linht-tetra/mod.h
+linht-cari: $(SRC) ../linht-tetra/mod.h ../linht-cal/caltab.h ../linht-cal/txcomp.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -std=gnu11 -o $@ $(SRC) \
 		-lzmq -lasound -lsx1255 -llinht-ctrl -lsystemd -lpthread -lm
 

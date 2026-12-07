@@ -42,6 +42,11 @@ struct txcor {
 void txcor_init(struct txcor *t, const struct tx_cal *cal, float amplitude);
 /* one sample of at most unit magnitude to the DAC value */
 float complex txcor_apply(const struct txcor *t, float complex x);
+/* the same in two parts, for a filter in between (linht-cari: the
+ * compensation of the chip's interpolation, ../linht-cal/txcomp.h): the DPD
+ * and the amplitude, then the IQ and the LO correction */
+float complex txcor_pre(const struct txcor *t, float complex x);
+float complex txcor_post(const struct txcor *t, float complex x);
 
 struct mod {
     float tab[MOD_PHASES][MOD_TAPS];
