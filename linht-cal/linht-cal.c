@@ -22,7 +22,7 @@
  *   linht-cal dpd   [options]  CAL 4: the PA's predistortion for each DPD
  *                              entry of tx_cal.yaml, the board PA ON into a
  *                              dummy load: "CAL dpd MIX AMP result C2 C4 C6"
- *                              (about 15 s an entry)
+ *                              (about 12 s an entry)
  *
  * Options: -x PPM (freq: 0 for the raw error, else a detuning to test the
  * range with), -l LNA, -p PGA, -M MIX, -d DAC, -o DC (the TX DC correction,
@@ -1035,13 +1035,23 @@ static bool lo_round(float complex *dc, float step, double *p0, double *after)
     return true;
 }
 
+/*
+ * The leakage drifts with the temperature: the same correction gave -47.5
+ * and an hour later -57 dBc at mixer -25.5 (B210, 2026-12-07). The lower
+ * the mixer gain the larger the baseband DC that cancels it, so the more
+ * a drift costs: below about -27.5 dB the DC (0.4 of full scale at -31.5)
+ * also drives the modulator nonlinear, carrier and image both near -35
+ * dBc whatever the correction. Measuring it through the PA instead of the
+ * loopback was tried and was no better. linht-tetra measures it again
+ * before each transmission.
+ */
 static int cal_lo(void)
 {
     static const float steps[3] = { 0.04f, 0.01f, 0.0025f };
     float complex dc;
     int r = 1;
 
-    linht_ctrl_pa_enable_set(false); /* nothing to the antenna */
+    linht_ctrl_pa_enable_set(false);
     linht_ctrl_tx_rx_switch_set(false);
     sx1255_reset();
     sx1255_set_rate(SX1255_RATE_125K);
@@ -1093,10 +1103,12 @@ end:
     if (lo_pl) {
         snd_pcm_drop(lo_pl);
         snd_pcm_close(lo_pl);
+        lo_pl = NULL;
     }
     if (lo_cp) {
         snd_pcm_drop(lo_cp);
         snd_pcm_close(lo_cp);
+        lo_cp = NULL;
     }
     sx1255_enable_rf_loopback(false);
     rf_off();
@@ -1104,6 +1116,7 @@ end:
     out("CAL lo done");
     return r;
 }
+
 
 /* ---- dpd: the PA's predistortion, a closed loop through its own receiver ------ */
 
@@ -1470,6 +1483,31 @@ static double dpd_fit(const float complex *z, float complex r[3])
     return 10 * log10(e / zz);
 }
 
+/* the adjacent channel power the receiver sees: 18 kHz at -25 kHz against
+ * 18 kHz at 0, dB, Hann-windowed 4096-point spectra averaged. Only below:
+ * above, the receiver's own IM2 (at its centre, +20 kHz) is in the way. */
+static double dpd_aclr(const float complex *z)
+{
+    enum { NF = 4096 };
+    static float complex x[NF];
+    double in = 0, adj = 0;
+
+    for (long s0 = DPD_EDGE; s0 + NF <= dpd_n - DPD_EDGE; s0 += NF / 2) {
+        for (int i = 0; i < NF; i++)
+            x[i] = z[s0 + i] * (0.5f - 0.5f * cosf(2 * (float)M_PI * i / NF));
+        fft(x, NF);
+        for (int k = 0; k < NF; k++) {
+            double f = (k < NF / 2 ? k : k - NF) * (double)TX_RATE / NF;
+            double p = crealf(x[k]) * crealf(x[k]) + cimagf(x[k]) * cimagf(x[k]);
+            if (fabs(f) <= 9000)
+                in += p;
+            else if (fabs(f + 25000) <= 9000)
+                adj += p;
+        }
+    }
+    return 10 * log10(adj / in);
+}
+
 static double complex dpd_poly(const float complex g[3], double a)
 {
     double a2 = a * a;
@@ -1592,11 +1630,10 @@ static int cal_dpd(void)
         struct txcor cor;
         float complex g[3] = { 0, 0, 0 }, rr[3];
         bool have = tx_cal_load(TX_CAL_FILE, mix[e], amp[e], &tc) && tc.has_dpd;
-        int lna = 18, pga = 12, rounds = have ? 4 : 5, k;
+        int lna = 18, pga = 12, rounds = have ? 5 : 6, k;
         double res = NAN, lvl = 0, best = INFINITY;
         bool sat = false;
         float complex gbest[3];
-        bool last_best = false;
 
         if (have)
             memcpy(g, tc.c, sizeof(g));
@@ -1658,24 +1695,23 @@ static int cal_dpd(void)
                 rp = fmax(rp, fabs(carg(v) * 180 / M_PI));
             }
             sat = top < 0.999;
-            out("CAL dpd %.1f %.2f round %d %.1f dBFS fit %.1f dB rest %.2f dB %.2f deg", mix[e],
-                amp[e], k + 1, lvl, res, rg, rp);
-            /* the rest as one number: 0.1 degree weighs as 0.01 dB */
-            double score = rg + rp / 10;
-            last_best = score < best;
-            if (last_best) {
-                best = score;
-                memcpy(gbest, g, sizeof(g)); /* what was sent this round */
+            double acl = dpd_aclr(z);
+            out("CAL dpd %.1f %.2f round %d %.1f dBFS fit %.1f dB rest %.2f dB %.2f deg aclr %.1f dB",
+                mix[e], amp[e], k + 1, lvl, res, rg, rp, acl);
+            /* the best is the one sent with the least adjacent power (the
+             * rest misleads where the PA saturates), never an update not
+             * sent */
+            if (acl < best) {
+                best = acl;
+                memcpy(gbest, g, sizeof(g));
             }
-            dpd_update(&cor, g, rr);
-            if (rg < 0.03 && rp < 0.1)
+            if ((rg < 0.03 && rp < 0.1) || k == rounds - 1)
                 break;
+            dpd_update(&cor, g, rr);
         }
         if (quit)
             break;
-        /* still getting better: the last update, else the best one sent */
-        if (!last_best)
-            memcpy(g, gbest, sizeof(g));
+        memcpy(g, gbest, sizeof(g));
         out("CAL dpd %.1f %.2f result %+.4f %+.4f %+.4f %+.4f %+.4f %+.4f%s", mix[e], amp[e],
             crealf(g[0]), cimagf(g[0]), crealf(g[1]), cimagf(g[1]), crealf(g[2]), cimagf(g[2]),
             sat ? " saturated" : "");

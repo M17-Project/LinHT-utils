@@ -371,8 +371,8 @@ static struct {
     char call[32];
     double freq_corr, i_dc, q_dc, iq_bal, iq_theta;
     double atten0, atten1, lna, pga, mix, dac;
-    char rx_dc[400]; /* receive DC offset table MHZ:I:Q,... from CAL, "" none */
-    char iq_rx[400], iq_tx[400]; /* IQ correction tables MHZ:RE:IM,... from CAL */
+    char rx_dc[640]; /* receive DC offset table MHZ:I:Q,... from CAL, "" none */
+    char iq_rx[640], iq_tx[640]; /* IQ correction tables MHZ:RE:IM,... from CAL */
     double freq_corr_temp;       /* degrees C at the last CAL 3, NAN none */
     bool tx_cal_ok; /* rf: calibrated: true, the TX DC of CAL 1 */
     long m17_freq;
@@ -1212,7 +1212,7 @@ static int yaml_set(const char *section, const char *key, const char *value,
 static int yaml_set_sub(const char *block, const char *key, const char *value,
                         const char *comment)
 {
-    char *t = read_file(SETTINGS_FILE), line[512]; /* rx_dc: about 300 */
+    char *t = read_file(SETTINGS_FILE), line[1024]; /* the CAL tables: up to about 420 */
     size_t len, bl = strlen(block), kl = strlen(key);
     const char *sec, *b = NULL, *at = NULL, *rest = NULL;
     FILE *o;
@@ -2953,7 +2953,7 @@ static void cal_save(void)
         return;
     }
     if (cal.what == CAL_RXDC) {
-        char v[400], q[404];
+        char v[640], q[644];
         int n = 0;
         for (int i = 0; i < cal.rn; i++)
             n += snprintf(v + n, sizeof(v) - (size_t)n, "%s%.1f:%+.7f:%+.7f", i ? "," : "",
@@ -2964,7 +2964,7 @@ static void cal_save(void)
         if (ok)
             snprintf(cfg.rx_dc, sizeof(cfg.rx_dc), "%s", v);
     } else if (cal.what == CAL_IQ) {
-        char v[400], q[404];
+        char v[640], q[644];
         int n = 0;
         for (int i = 0; i < cal.qr; i++)
             n += snprintf(v + n, sizeof(v) - (size_t)n, "%s%.1f:%+.6f:%+.6f", i ? "," : "",
@@ -2997,7 +2997,7 @@ static void cal_save(void)
         ok &= yaml_set_sub("rf", "q_dc", v, "#baseband DC compensation - imaginary component (-1.0..+1.0)") == 0;
         ok &= yaml_set_sub("rf", "calibrated", "true", "#set to true if the baseband compensation parameters are valid") == 0;
         {
-            char t[400], tq[404];
+            char t[640], tq[644];
             cal_tab_str(t, sizeof(t), cal.ln, cal.lmix, cal.li, cal.lq, "%.1f:%+.4f:%+.4f");
             snprintf(tq, sizeof(tq), "\"%s\"", t);
             ok &= yaml_set_sub("rf", "tx_dc_mix", tq, CAL_TXDC_NOTE) == 0;
