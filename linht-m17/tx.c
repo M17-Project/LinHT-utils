@@ -20,6 +20,7 @@ int m17_tx_init(struct m17_tx *tx, float complex dc)
 
     memset(tx, 0, sizeof(*tx));
     tx->dc = dc;
+    tx->scale = 1;
     dsp_rrc(rrc, 625 * 8 + 1, 625, 0.5f, 625);
     return dsp_rs_init(&tx->rs, 625, 24, rrc, 625 * 8 + 1);
 }
@@ -127,7 +128,7 @@ int m17_tx_sms(struct m17_tx *tx, const lsf_t *lsf, const char *text, float *sym
  * Calibration, the modulator's imbalance), then the LO leakage */
 static float complex tx_out(const struct m17_tx *tx)
 {
-    float complex x = 0.5f * cexpf(I * (float)tx->ph);
+    float complex x = 0.5f * tx->scale * cexpf(I * (float)tx->ph);
 
     return x - tx->iq * conjf(x) + tx->dc;
 }

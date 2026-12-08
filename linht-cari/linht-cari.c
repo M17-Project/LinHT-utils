@@ -130,6 +130,7 @@ static struct {
     bool loop;   /* test: the board PA off, the chip's driver into its receiver */
     bool daemon; /* stdin not read (started by hand or by a unit) */
     bool flat_off; /* -F: DL and UL without the corrections of the chip's responses */
+    float txw;     /* -P: the transmit power level, W (rf: tx_levels_lin), 0 = TETRA's */
     struct cal_tables tab; /* the CAL tables of settings.yaml (caltab.h) */
 } cfg = { .mix = -13.5f, .lna = 20, .pga = 24, .cal = TX_CAL, .port = CTRL_PORT };
 
@@ -519,11 +520,16 @@ static void *radio_tx(void *arg)
 
     (void)arg;
     atomic_store(&beat_tx, now_s());
-    have_cal = !cfg.loop && tx_cal_load(cfg.cal, TX_MIX, TX_AMP, &cal);
+    /* the power level's operating point (a tx_cal entry with its DPD), else
+     * TETRA's: UL at full scale is the peak there */
+    float tmix = TX_MIX, tamp = TX_AMP;
+    if (cfg.txw > 0)
+        cal_txlev_lin(&cfg.tab, cfg.txw, &tmix, &tamp);
+    have_cal = !cfg.loop && tx_cal_load(cfg.cal, tmix, tamp, &cal);
     txcor_init(&cor, have_cal ? &cal : NULL, TX_AMP_NOCAL);
     txcomp_init(&tc);
     if (have_cal)
-        mix = TX_MIX;
+        mix = tmix;
     else
         cor.dc = cfg.dc;
     cor.dc = cal_tx_dc(&cfg.tab, mix, cor.dc); /* CAL 1 at this mixer gain */
@@ -1253,13 +1259,15 @@ static void usage(const char *p)
 {
     fprintf(stderr,
             "usage: %s [-c PORT] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
-            "          [-o DC] [-C TX_CAL] [-T]\n"
+            "          [-o DC] [-C TX_CAL] [-P W] [-T]\n"
             "          [-D] [-F]\n"
             "  -c  CTRL REP port (%d)\n"
             "  -x  frequency correction, ppm (the default of parameter 0x06)\n"
             "  -l  LNA gain, dB (20, parameter 0x02), -p PGA gain, dB (24), -A attenuators\n"
             "  -M -d -o  mixer gain, DAC gain, DC correction without tx_cal.yaml\n"
             "  -C  TX calibration (" TX_CAL ")\n"
+            "  -P  transmit power level, W (0.1 0.2 0.5 1 2 5, at most 1.2 W average,\n"
+            "      rf: tx_levels_lin): the UL's full scale is the peak of that level\n"
             "  -T  test: the board PA off, the transmitter into the chip's receiver\n"
             "      (RX = TX + 20 kHz), nothing to the antenna\n"
             "  -D  do not read stdin (by hand, or from a unit): SIGTERM ends it\n"
@@ -1273,7 +1281,7 @@ int main(int argc, char **argv)
 {
     int c;
 
-    while ((c = getopt(argc, argv, "c:x:l:p:A:M:d:o:C:TDFh")) != -1) {
+    while ((c = getopt(argc, argv, "c:x:l:p:A:M:d:o:C:P:TDFh")) != -1) {
         switch (c) {
         case 'c': cfg.port = atoi(optarg); break;
         case 'x': cfg.ppm = (float)atof(optarg); break;
@@ -1291,6 +1299,7 @@ int main(int argc, char **argv)
         case 'C': cfg.cal = optarg; break;
         case 'T': cfg.loop = true; break;
         case 'D': cfg.daemon = true; break;
+        case 'P': cfg.txw = (float)atof(optarg); break;
         case 'F': cfg.flat_off = true; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }

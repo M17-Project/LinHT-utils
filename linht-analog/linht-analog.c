@@ -122,11 +122,12 @@ static pthread_mutex_t setl = PTHREAD_MUTEX_INITIALIZER;
 
 static struct {
     float ppm, mix, att0, att1;
+    float txw, scale; /* -P / "power": watts (0: -M as given), FM amplitude scale */
     int lna, pga, dac;
     bool noagc;
     float complex dc;
     const char *audio, *cal;
-} rad = { .mix = -13.5f, .lna = 20, .pga = 24, .audio = "plughw:AUDIO", .cal = TX_CAL };
+} rad = { .mix = -13.5f, .scale = 1, .lna = 20, .pga = 24, .audio = "plughw:AUDIO", .cal = TX_CAL };
 
 static volatile sig_atomic_t quit;
 static struct cal_tables ctab; /* Setup > Calibration (caltab.h) */
@@ -1054,9 +1055,14 @@ static void *radio_tx(void *arg)
     dsp_rs_init(&ip, 125, 48, up, 125 * 40);
     if (ssb) {
         /* the loopback test has no PA to correct: no DPD there */
-        have_cal = !loop_test && tx_cal_load(rad.cal, SSB_MIX, SSB_AMP, &cal);
+        /* the power level's operating point (rf: tx_levels_lin, a tx_cal
+         * entry with its DPD), else TETRA's */
+        float smix = SSB_MIX, samp = SSB_AMP;
+        if (rad.txw > 0)
+            cal_txlev_lin(&ctab, rad.txw, &smix, &samp);
+        have_cal = !loop_test && tx_cal_load(rad.cal, smix, samp, &cal);
         if (have_cal)
-            mix = SSB_MIX;
+            mix = smix;
         else if (!loop_test)
             ev("ERR no TX calibration for SSB: %.0f %% of full scale, no DPD",
                SSB_AMP_NOCAL * 100);
@@ -1117,8 +1123,18 @@ static void *radio_tx(void *arg)
         bool bursting = mono_ms() < burst;
         if (ssb) {
             int nq = 0;
-            for (int i = 0; i < TX_CHUNK; i++)
-                nq += ssbtx_push(&sx, bq_run(&hp[1], bq_run(&hp[0], a[i] * mic_g)), &cq[nq]);
+            for (int i = 0; i < TX_CHUNK; i++) {
+                /* burst: 1750 Hz instead of the microphone, a tune tone (the
+                 * leveler holds it at SSB_TX_LEVEL of the peak) */
+                float v = a[i] * mic_g;
+                if (bursting) {
+                    v = 0.3f * sinf(ph_b);
+                    ph_b += 2 * (float)M_PI * 1750 / AUDIO_RATE;
+                    if (ph_b > (float)M_PI)
+                        ph_b -= 2 * (float)M_PI;
+                }
+                nq += ssbtx_push(&sx, bq_run(&hp[1], bq_run(&hp[0], v)), &cq[nq]);
+            }
             for (k = 0; k < nq; k++) {
                 iq[2 * k] = full(crealf(cq[k]));
                 iq[2 * k + 1] = full(cimagf(cq[k]));
@@ -1163,7 +1179,7 @@ static void *radio_tx(void *arg)
                 else if (ph < -M_PI)
                     ph += 2 * M_PI;
                 /* the IQ correction (CAL 5), then the LO leakage */
-                float complex c = 0.5f * cexpf(I * (float)ph);
+                float complex c = 0.5f * rad.scale * cexpf(I * (float)ph); /* the power level */
                 c = cal_iq(c, txiq) + txdc;
                 iq[2 * k] = full(crealf(c));
                 iq[2 * k + 1] = full(cimagf(c));
@@ -1246,6 +1262,7 @@ static void say_settings(void)
 
 static bool radio_command(char *line)
 {
+    float fv;
     unsigned v;
     int i;
     char s[16];
@@ -1308,6 +1325,15 @@ static bool radio_command(char *line)
             set.hi = i;
         set.fgen++;
         pthread_mutex_unlock(&setl);
+    } else if (sscanf(line, "power %f", &fv) == 1) {
+        /* a transmit power level (caltab.h tx_levels), from the next PTT */
+        float m, sc;
+        if (cal_txlev(&ctab, fv, &m, &sc)) {
+            rad.txw = fv;
+            rad.mix = m;
+            rad.scale = sc;
+            ev("SET power %.1f W mixer %.1f scale %.3f", (double)fv, (double)m, (double)sc);
+        }
     } else if (sscanf(line, "shift %d", &i) == 1) {
         pthread_mutex_lock(&setl);
         set.shift = i;
@@ -1533,10 +1559,12 @@ static void usage(const char *p)
             "  -g  microphone gain, dB (12)\n"
             "  -x  frequency correction, ppm; -l -p -A receive gains and attenuators;\n"
             "      -M -d mixer and DAC gain; -o transmitter DC correction (0.04+0.03j);\n"
+            "      -P a power level in W (0.1 0.2 0.5 1 2 5, rf: tx_levels): mixer and FM\n"
+            "      amplitude from it, -M ignored (stdin: power W)\n"
             "      -G no receive AGC; -a microphone and speaker (plughw:AUDIO)\n"
             "stdin: ptt 1|0, freq HZ, mode MODE, lo HZ, hi HZ, shift HZ, bw 12.5|25, sq N,\n"
             "       pre 0|1, de 0|1, rxtone TONE, txtone TONE, mic DB, burst MS (1750 Hz while\n"
-            "       transmitting), quit\n"
+            "       transmitting, in SSB a tune tone at 0.6 of the peak), quit\n"
             "stdout: RX MODE HZ, SET ..., STAT level DB noise N sq open|closed tone ok|no|-\n"
             "        audio DB,\n"
             "        SQ open|closed, TONE ok|no, TX on HZ, STAT tx N s, TX off, ERR ...\n",
@@ -1551,7 +1579,7 @@ int main(int argc, char **argv)
     tone_parse("0", &set.tx_tone);
     const char *loop_path = NULL;
 
-    while ((c = getopt(argc, argv, "L:m:w:f:s:b:q:r:t:e:g:x:l:p:A:M:d:o:a:C:Gh")) != -1) {
+    while ((c = getopt(argc, argv, "L:m:w:f:s:b:q:r:t:e:g:x:l:p:A:M:P:d:o:a:C:Gh")) != -1) {
         switch (c) {
         case 'L': loop_path = optarg; break;
         case 'm':
@@ -1593,6 +1621,7 @@ int main(int argc, char **argv)
         case 'p': rad.pga = atoi(optarg); break;
         case 'A': sscanf(optarg, "%f:%f", &rad.att0, &rad.att1); break;
         case 'M': rad.mix = (float)atof(optarg); break;
+        case 'P': rad.txw = (float)atof(optarg); break;
         case 'd': rad.dac = atoi(optarg); break;
         case 'o': {
             float re = 0, im = 0;
@@ -1613,6 +1642,8 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     cal_tables_load(&ctab, NULL); /* none: no correction */
+    if (rad.txw > 0 && !cal_txlev(&ctab, rad.txw, &rad.mix, &rad.scale))
+        rad.txw = 0;
     signal(SIGHUP, on_signal);
     signal(SIGPIPE, SIG_IGN);
     if (loop_path)

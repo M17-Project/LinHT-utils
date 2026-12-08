@@ -20,6 +20,7 @@ struct m17_tx {
     double ph;
     float complex dc;
     float complex iq; /* the IQ correction of Setup > Calibration, 0 none */
+    float scale;      /* the carrier's amplitude against 0.5 (the power level) */
 
     lsf_t lsf;  /* as sent now, the LICH comes from it */
     uint8_t meta[META_BLOCKS][14];

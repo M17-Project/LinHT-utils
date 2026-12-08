@@ -67,6 +67,7 @@ static struct cal_tables ctab;
 static struct {
     struct slots_cfg s;
     float mix, amplitude, atten0, atten1, ppm;
+    float txw;          /* -w / "power": watts (caltab.h tx_levels_lin), 0 = -M -A as given */
     int lna, pga;
     const char *cal;
     bool tone;
@@ -1198,6 +1199,18 @@ static bool command(char *line)
                 rx_start();
             }
         }
+    } else if (!strncmp(line, "power ", 6)) {
+        /* a transmit power level: mixer gain and amplitude of a tx_cal entry
+         * with its DPD, from the next PTT */
+        float w = (float)atof(line + 6), m, a;
+        if (tx_active || !cal_txlev_lin(&ctab, w, &m, &a)) {
+            say("ERR power");
+        } else {
+            cfg.txw = w;
+            cfg.mix = m;
+            cfg.amplitude = a;
+            say("SET power %.1f W mixer %.1f amplitude %.2f", (double)w, (double)m, (double)a);
+        }
     } else if (sscanf(line, "freq %u", &v) == 1) {
         if (v < F_MIN || v > F_MAX || tx_active) {
             say("ERR freq");
@@ -1221,7 +1234,7 @@ static void usage(const char *p)
 {
     fprintf(stderr,
             "usage: %s [-m tmo|dmo] [-f hz] [-c mcc:mnc:cc] [-u ssi] [-g gssi] [-t 2..4]\n"
-            "          [-M mixer_db] [-A amplitude] [-C tx_cal.yaml]\n"
+            "          [-M mixer_db] [-A amplitude] [-w watts] [-C tx_cal.yaml]\n"
             "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T] [-W file] [-K] [-P] [-G]\n"
             "  -u  own ISSI, without it nothing is transmitted\n"
             "  -t  TMO speech timeslot, 2 to 4\n"
@@ -1229,7 +1242,9 @@ static void usage(const char *p)
             "  -K  no LO leakage calibration before each transmission\n"
             "  -P  DMO: keep the board PA on between bursts\n"
             "  -G  no receive AGC: the gains of -l, -p and -a stay\n"
-            "  -W  speech from a file (raw 16-bit 8 kHz mono, looped), for tests\n",
+            "  -W  speech from a file (raw 16-bit 8 kHz mono, looped), for tests\n"
+            "  -w  a power level in W (0.1 0.2 0.5 1 2 5, at most 1.2 W average): mixer and\n"
+            "      amplitude from rf: tx_levels_lin, -M -A ignored (stdin: power W)\n",
             p);
     exit(2);
 }
@@ -1242,7 +1257,7 @@ int main(int argc, char **argv)
     bool go = true;
     pthread_t wt, st, kt;
 
-    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:")) != -1) {
         unsigned a, b, c;
 
         switch (opt) {
@@ -1265,6 +1280,7 @@ int main(int argc, char **argv)
             break;
         case 'M': cfg.mix = (float)atof(optarg); break;
         case 'A': cfg.amplitude = (float)atof(optarg); break;
+        case 'w': cfg.txw = (float)atof(optarg); break;
         case 'C': cfg.cal = optarg; break;
         case 'l': cfg.lna = atoi(optarg); break;
         case 'p': cfg.pga = atoi(optarg); break;
@@ -1284,6 +1300,8 @@ int main(int argc, char **argv)
     struct sigaction sa = { .sa_handler = on_signal };
     sigaction(SIGTERM, &sa, NULL);
     cal_tables_load(&ctab, NULL); /* none: no correction */
+    if (cfg.txw > 0 && !cal_txlev_lin(&ctab, cfg.txw, &cfg.mix, &cfg.amplitude))
+        cfg.txw = 0;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);

@@ -769,6 +769,7 @@ static struct {
     int lna, pga, dac;
     bool noagc;
 } rad = { .freq = 433475000, .mix = -13.5f, .lna = 20, .pga = 24 };
+static float txw; /* -P / "power": watts, 0 = -M as given */
 
 static struct rx_agc agc;
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1167,6 +1168,18 @@ static bool radio_command(char *line)
             say("M17_ENC", "TX start: SMS to %s, %zu bytes", job.dst, strlen(job.text));
             radio_tx_start(false);
         }
+    } else if (!strncmp(line, "power ", 6)) {
+        /* a transmit power level (caltab.h tx_levels), from the next PTT */
+        float w = (float)atof(line + 6), m, sc;
+        if (tx_active || !cal_txlev(&ctab, w, &m, &sc)) {
+            ev("ERR power");
+        } else {
+            txw = w;
+            rad.mix = m;
+            tx.scale = sc;
+            cal_for(rad.freq); /* the IQ and LO corrections at this mixer gain */
+            ev("SET power %.1f W mixer %.1f scale %.3f", (double)w, (double)m, (double)sc);
+        }
     } else if (sscanf(line, "freq %u", &v) == 1) {
         if (v < F_MIN || v > F_MAX || tx_active) {
             ev("ERR freq");
@@ -1521,6 +1534,8 @@ static void usage(const char *p)
             "  -R  radio: the SX1255 and hw:SX1255 here, commands on stdin and\n"
             "      events on stdout (linht-menu), -f frequency, -x correction (ppm),\n"
             "      -l -p -A receive gains and attenuators, -M -d mixer and DAC gain\n"
+            "      -P a power level in W (0.1 0.2 0.5 1 2 5, rf: tx_levels), -M ignored\n"
+            "      (stdin: power W)\n"
             "      (dB), -G no receive AGC\n"
             "  -v  more in the log\n",
             p, p, p, p);
@@ -1535,7 +1550,7 @@ int main(int argc, char **argv)
 
     bool cal = false;
 
-    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRLf:x:l:p:A:M:d:G")) != -1) {
+    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRLf:x:l:p:A:M:P:d:G")) != -1) {
         switch (c) {
         case 'o': {
             float re = 0, im = 0;
@@ -1558,6 +1573,7 @@ int main(int argc, char **argv)
         case 'p': rad.pga = atoi(optarg); break;
         case 'A': sscanf(optarg, "%f:%f", &rad.att0, &rad.att1); break;
         case 'M': rad.mix = (float)atof(optarg); break;
+        case 'P': txw = (float)atof(optarg); break;
         case 'd': rad.dac = atoi(optarg); break;
         case 'G': rad.noagc = true; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
@@ -1568,6 +1584,8 @@ int main(int argc, char **argv)
         return 1;
     }
     cal_tables_load(&ctab, NULL); /* none: no correction */
+    if (txw > 0 && !cal_txlev(&ctab, txw, &rad.mix, &tx.scale))
+        txw = 0;
     cal_for(rad.freq);
     if (rec)
         return offline(rec, wav);

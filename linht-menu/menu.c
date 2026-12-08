@@ -374,6 +374,9 @@ static struct {
     char rx_dc[640]; /* receive DC offset table MHZ:I:Q,... from CAL, "" none */
     char iq_rx[640], iq_tx[640]; /* IQ correction tables MHZ:RE:IM,... from CAL */
     double freq_corr_temp;       /* degrees C at the last CAL 3, NAN none */
+    /* transmit power levels, W, one per mode (caltab.h): set in each mode's
+     * window, FM and M17 0.1..5, TETRA and SSB 0.1..2 (2: their top) */
+    float fm_w, m17_w, tetra_w, ssb_w;
     bool tx_cal_ok; /* rf: calibrated: true, the TX DC of CAL 1 */
     long m17_freq;
     int disp_timeout;
@@ -493,6 +496,14 @@ static void load_settings(void)
     cal_tables_load(&ctab, SETTINGS_FILE);
     tz_apply((int)lround(yaml_num(t, "timezone", 0)));
     {
+        char *mb = t ? yaml_block(t, "m17") : NULL;
+        char *tb = t ? yaml_block(t, "tetra") : NULL;
+        cfg.m17_w = (float)yaml_num(mb, "tx_power", 5);
+        cfg.tetra_w = (float)yaml_num(tb, "tx_power", 2);
+        free(mb);
+        free(tb);
+    }
+    {
         /* the gains above are the most sensitive step, AGC on by default */
         char *ag = t ? yaml_block(t, "rx_agc") : NULL, av[8];
         bool on = !(ag && yaml_first(ag, "enabled", av, sizeof(av)) && !strcmp(av, "false"));
@@ -502,6 +513,7 @@ static void load_settings(void)
     {
         char *sb = t ? yaml_block(t, "ssb") : NULL;
         cfg.ssb_lo = (int)yaml_num(sb, "low_cut", 300);
+        cfg.ssb_w = (float)yaml_num(sb, "tx_power", 2);
         cfg.ssb_hi = (int)yaml_num(sb, "high_cut", 3000);
         if (cfg.ssb_hi > SSB_HI_MAX)
             cfg.ssb_hi = SSB_HI_MAX;
@@ -515,6 +527,7 @@ static void load_settings(void)
         char *fb = t ? yaml_block(t, "fm") : NULL, fv[16];
         cfg.fm_wide = yaml_num(fb, "bw", 12.5) > 20;
         cfg.fm_sq = (int)yaml_num(fb, "squelch", 3);
+        cfg.fm_w = (float)yaml_num(fb, "tx_power", 5);
         if (cfg.fm_sq < 0 || cfg.fm_sq > 9)
             cfg.fm_sq = 3;
         cfg.fm_shift = (int)yaml_num(fb, "shift", 0);
@@ -1087,6 +1100,52 @@ static void tetra_cmd(const char *fmt, ...)
         tt.seen = 0; /* it is gone, or does not read: ended in tetra_poll */
 }
 
+/*
+ * The transmit power level of a mode (its window: FM SET, M17 SET, TETRA
+ * SET, SSB with *), a point of caltab.h. TETRA and SSB stop at 2, their
+ * top: TETRA 1.2 W average, SSB 2.5 W PEP (labelled so).
+ */
+static float *txp_of(int m)
+{
+    return m == M_M17 ? &cfg.m17_w : is_tetra(m) ? &cfg.tetra_w : is_ssb(m) ? &cfg.ssb_w : &cfg.fm_w;
+}
+
+static int txp_index(int m)
+{
+    int i = 0, top = is_tetra(m) || is_ssb(m) ? CAL_TXLEV_N - 2 : CAL_TXLEV_N - 1;
+    float w = *txp_of(m);
+
+    for (int j = 0; j <= top; j++)
+        if (fabsf(cal_txlev_w[j] - w) < fabsf(cal_txlev_w[i] - w))
+            i = j;
+    return i;
+}
+
+static void txp_label(int m, char *b, size_t n)
+{
+    static const float pep[] = { 0.2f, 0.4f, 1.0f, 2.0f, 2.5f }; /* SSB, measured */
+    int i = txp_index(m);
+
+    if (is_ssb(m))
+        snprintf(b, n, "%g W PEP", (double)pep[i]);
+    else if (is_tetra(m))
+        snprintf(b, n, "%g W", (double)(cal_txlev_w[i] > CAL_TXLEV_LIN_MAX_W ? CAL_TXLEV_LIN_MAX_W
+                                                                                : cal_txlev_w[i]));
+    else
+        snprintf(b, n, "%g W", (double)cal_txlev_w[i]);
+}
+
+/* one step up or down, to the running program at once (from its next PTT) */
+static void txp_step(int m, int d)
+{
+    int i = txp_index(m) + d, top = is_tetra(m) || is_ssb(m) ? CAL_TXLEV_N - 2 : CAL_TXLEV_N - 1;
+
+    i = i < 0 ? 0 : i > top ? top : i;
+    *txp_of(m) = cal_txlev_w[i];
+    if (tt.pid > 0 && m == st.mode)
+        tetra_cmd("power %g\n", (double)cal_txlev_w[i]);
+}
+
 /* the transmitter off, whatever happened to the program */
 static void tetra_gone(void)
 {
@@ -1358,6 +1417,7 @@ static void tetra_start(int mode)
         /* it reads the calibration tables from settings.yaml itself */
         char *av[32];
         int n = 0;
+        /* the power: the top linear level until CARI sets it (parameter 0x03) */
         const char *fixed[] = { CARI_BIN, "-x", ppm, "-l", lna, "-p", pga, "-A", att, "-M", mix,
                                 "-d", dac, "-o", dc };
         for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
@@ -1376,7 +1436,9 @@ static void tetra_start(int mode)
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        execl(ANALOG_BIN, "linht-analog", "-m", modes[mode].key, "-f", f, "-x", ppm, "-l", lna,
+        char pw[16];
+        snprintf(pw, sizeof(pw), "%g", (double)*txp_of(mode)); /* the mode's level */
+        execl(ANALOG_BIN, "linht-analog", "-P", pw, "-m", modes[mode].key, "-f", f, "-x", ppm, "-l", lna,
               "-p", pga, "-A", att, "-M", mix, "-d", dac, "-o", dc, "-w", band,
               "-b", cfg.fm_wide ? "25" : "12.5", "-q", sq, "-s", sh, "-e", em, "-g", mic,
               "-r", cfg.fm_rxtone, "-t", cfg.fm_txtone,
@@ -1387,7 +1449,9 @@ static void tetra_start(int mode)
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        execl(M17_BIN, "linht-m17", "-R", "-f", f, "-x", ppm, "-l", lna, "-p", pga,
+        char pw[16];
+        snprintf(pw, sizeof(pw), "%g", (double)cfg.m17_w); /* M17 SET */
+        execl(M17_BIN, "linht-m17", "-R", "-P", pw, "-f", f, "-x", ppm, "-l", lna, "-p", pga,
               "-A", att, "-M", mix, "-d", dac, "-o", dc, "-S", cfg.call,
               agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
@@ -1396,7 +1460,9 @@ static void tetra_start(int mode)
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        execl(TETRA_BIN, "linht-tetra", "-m", mode == M_DMO ? "dmo" : "tmo",
+        char pw[16];
+        snprintf(pw, sizeof(pw), "%g", (double)cfg.tetra_w); /* TETRA SET */
+        execl(TETRA_BIN, "linht-tetra", "-w", pw, "-m", mode == M_DMO ? "dmo" : "tmo",
               "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, "-c", cell,
               "-u", issi, "-g", gssi, "-t", tn, agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
@@ -4185,7 +4251,12 @@ static void draw_rx(void)
     if (st.mode == M_M17) {
         if (tt.tx) {
             rect(0, 14 + 12 * 4 - 1, W, 12, C_BAD);
-            text(2, 14 + 12 * 4, C_TXT, "TRANSMITTING");
+            {
+                char w[24], b[40];
+                txp_label(st.mode, w, sizeof(w));
+                snprintf(b, sizeof(b), "TRANSMITTING %s", w);
+                text(2, 14 + 12 * 4, C_TXT, b);
+            }
         } else if (tt.pid > 0) {
             kv(4, false, "Level", tt.call ? C_OK : C_DIM, "%.0f dBFS", tt.level);
         } else {
@@ -4220,7 +4291,12 @@ static void draw_rx(void)
     } else if (is_tetra(st.mode)) {
         if (tt.tx) {
             rect(0, 14 + 12 * 4 - 1, W, 12, C_BAD);
-            text(2, 14 + 12 * 4, C_TXT, "TRANSMITTING");
+            {
+                char w[24], b[40];
+                txp_label(st.mode, w, sizeof(w));
+                snprintf(b, sizeof(b), "TRANSMITTING %s", w);
+                text(2, 14 + 12 * 4, C_TXT, b);
+            }
         } else if (tt.pid > 0) {
             kv(4, false, "Level", tt.locked ? C_OK : C_DIM, "%.0f dBFS", tt.level);
         } else {
@@ -4244,7 +4320,12 @@ static void draw_rx(void)
         /* FM, AM, USB, LSB: linht-analog, laid out as M17 */
         if (tt.tx) {
             rect(0, 14 + 12 * 4 - 1, W, 12, C_BAD);
-            text(2, 14 + 12 * 4, C_TXT, "TRANSMITTING");
+            {
+                char w[24], b[40];
+                txp_label(st.mode, w, sizeof(w));
+                snprintf(b, sizeof(b), "TRANSMITTING %s", w);
+                text(2, 14 + 12 * 4, C_TXT, b);
+            }
         } else if (tt.pid > 0) {
             kv(4, false, "Level", tt.locked ? C_OK : C_DIM, "%.0f dBFS", tt.level);
         } else {
@@ -4265,8 +4346,13 @@ static void draw_rx(void)
             kv(5, ssbf_sel == 0, "Low cut", C_VAL, "%d Hz", cfg.ssb_lo);
             kv(6, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);
         }
-        if (tt.info[3][0])
+        if (tt.info[3][0] && ssbf_sel != 2) {
             text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
+        } else if (st.mode == M_FM || is_ssb(st.mode)) {
+            char w[24];
+            txp_label(st.mode, w, sizeof(w));
+            kv(7, ssbf_sel == 2, "TX power", C_VAL, "%s", w); /* FM SET, SSB: * */
+        }
         if (tt.tx) {
             rect(0, 116, W, 12, C_BAD);
             text(2, 116, C_TXT, "TX");
@@ -4275,8 +4361,9 @@ static void draw_rx(void)
     }
     footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? "PTT  # sms  * set  0-9 freq" :
            is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" :
+           is_ssb(st.mode) && ssbf_sel == 2 ? "</> level  * done  ESC undo" :
            is_ssb(st.mode) && ssbf_sel >= 0 ? "</> 20 Hz  * next  ESC undo" :
-           is_ssb(st.mode) ? "PTT  0-9 freq  * filt" :
+           is_ssb(st.mode) ? "PTT  0-9 freq  * filt/pwr" :
            st.mode == M_FM ? "PTT  * set  0-9 freq" : "0-9 freq  </> step", NULL);
 }
 
@@ -4534,8 +4621,9 @@ static void draw_tsend(void)
 /* TETRA settings: the identity and the TMO timeslot, saved on ESC */
 static struct {
     char v[TI_N][10];
-    int sel;
+    int sel;    /* TI_N: the TX power */
     bool typed;
+    float w0;   /* the power when opened */
 } tset;
 
 static void tset_open(void)
@@ -4545,17 +4633,22 @@ static void tset_open(void)
         snprintf(tset.v[i], sizeof(tset.v[i]), "%ld", tid.v[i]);
     tset.sel = tid.v[TI_ISSI] ? 0 : TI_ISSI;
     tset.typed = false;
+    tset.w0 = cfg.tetra_w;
     scr = S_TSET;
 }
 
 static void keys_tset(enum key k)
 {
-    char *v = tset.v[tset.sel];
-    size_t n = strlen(v), max = (size_t)snprintf(NULL, 0, "%ld", ti[tset.sel].max);
+    char *v = tset.v[tset.sel < TI_N ? tset.sel : 0];
+    size_t n = strlen(v), max = (size_t)snprintf(NULL, 0, "%ld", ti[tset.sel < TI_N ? tset.sel : 0].max);
 
     if (k == K_UP || k == K_DOWN) {
-        tset.sel = (tset.sel + (k == K_UP ? TI_N - 1 : 1)) % TI_N;
+        tset.sel = (tset.sel + (k == K_UP ? TI_N : 1)) % (TI_N + 1);
         tset.typed = false;
+    } else if (tset.sel == TI_N && (k == K_LEFT || k == K_RIGHT)) {
+        txp_step(st.mode, k == K_RIGHT ? 1 : -1);
+    } else if (tset.sel == TI_N && k != K_ESC) {
+        return;
     } else if (k >= K_0 && k <= K_9) {
         if (!tset.typed)
             v[0] = '\0', n = 0;
@@ -4585,6 +4678,12 @@ static void keys_tset(enum key k)
             }
         }
         tetra_ident_load();
+        if (cfg.tetra_w != tset.w0) {
+            char w[24];
+            snprintf(w, sizeof(w), "%g", (double)cfg.tetra_w);
+            changed = true;
+            ok = yaml_set("tetra", "tx_power", w, "#TX power level: 0.1 0.2 0.5 1 2 (2: 1.2 W)") == 0;
+        }
         for (int i = 0; ok && i < TI_N; i++) {
             if (atol(tset.v[i]) == tid.v[i])
                 continue;
@@ -4596,7 +4695,10 @@ static void keys_tset(enum key k)
             say("saving failed");
         } else if (changed) {
             say("saved");
-            if (tt.pid > 0 && !tt.tx) { /* takes the new identity */
+            bool ident = false;
+            for (int i = 0; i < TI_N; i++)
+                ident |= atol(tset.v[i]) != tid.v[i];
+            if (ident && tt.pid > 0 && !tt.tx) { /* takes the new identity */
                 tetra_stop();
                 tetra_start(st.mode);
             }
@@ -4613,8 +4715,13 @@ static void draw_tset(void)
         kv(i, sel, ti[i].label, unset ? C_BAD : C_VAL, "%s%s", unset ? "not set" : tset.v[i],
            sel && tset.typed ? "_" : "");
     }
+    {
+        char w[24];
+        txp_label(st.mode, w, sizeof(w));
+        kv(TI_N, tset.sel == TI_N, "TX power", C_VAL, "< %s >", w);
+    }
     text(2, 14 + 12 * 7, C_DIM, "ISSI: by convention DMR ID");
-    footer("0-9 set  P1 del  ESC save", NULL);
+    footer(tset.sel == TI_N ? "</> change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
 }
 
 static void mset_open(void)
@@ -4632,6 +4739,8 @@ static void mset_save(void)
 
     snprintf(v, sizeof(v), "%d", mset.can);
     ok = yaml_set_vfo0("can", v) == 0;
+    snprintf(v, sizeof(v), "%g", (double)cfg.m17_w);
+    ok &= yaml_set_sub("m17", "tx_power", v, "#TX power level, W: 0.1 0.2 0.5 1 2 5 (5: about 4.5)") == 0;
     snprintf(v, sizeof(v), "\"%s\"", mset.dst);
     ok &= yaml_set_vfo0("dst", v) == 0;
     snprintf(v, sizeof(v), "\"%s\"", meta_kind[mset.meta]);
@@ -4648,7 +4757,9 @@ static void mset_save(void)
 static void keys_mset(enum key k)
 {
     if (k == K_UP || k == K_DOWN) {
-        mset.sel = (mset.sel + (k == K_UP ? 3 : 1)) % 4;
+        mset.sel = (mset.sel + (k == K_UP ? 4 : 1)) % 5;
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 4) {
+        txp_step(M_M17, k == K_RIGHT ? 1 : -1);
     } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 0) {
         mset.can = (mset.can + (k == K_RIGHT ? 1 : 15)) % 16;
     } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 2) {
@@ -4675,7 +4786,12 @@ static void draw_mset(void)
     kv(2, mset.sel == 2, "META", C_VAL, "< %s >", meta_kind[mset.meta]);
     kv(3, mset.sel == 3, "META text", C_VAL, "%.13s%s", mset.text[0] ? mset.text : "--",
        strlen(mset.text) > 13 ? ".." : "");
-    text(2, 14 + 12 * 5, C_DIM, mset.meta == 2 ? "GNSS: position, live" : "TEXT: up to 52 characters");
+    {
+        char w[24];
+        txp_label(M_M17, w, sizeof(w));
+        kv(4, mset.sel == 4, "TX power", C_VAL, "< %s >", w);
+    }
+    text(2, 14 + 12 * 6, C_DIM, mset.meta == 2 ? "GNSS: position, live" : "TEXT: up to 52 characters");
     footer(mset.sel == 1 || mset.sel == 3 ? "ENT edit  ESC save" : "</> change  ESC save", NULL);
 }
 
@@ -4748,11 +4864,21 @@ static void draw_medit(void)
  * </> move the picked edge, heard at once, ESC puts the old ones back.
  */
 static int ssbf_lo0, ssbf_hi0;
+static float ssbf_w0;
 
 static void ssbf_save(void)
 {
     char a[8], b[8];
 
+    if (cfg.ssb_w != ssbf_w0) {
+        char pw[24];
+        snprintf(pw, sizeof(pw), "%g", (double)cfg.ssb_w);
+        bool ok = yaml_set_sub("ssb", "tx_power", pw, "#TX power level: 0.1 0.2 0.5 1 2 (2: 2.5 W PEP)") == 0;
+        if (cfg.ssb_lo == ssbf_lo0 && cfg.ssb_hi == ssbf_hi0) {
+            say(ok ? "power saved" : "save failed");
+            return;
+        }
+    }
     if (cfg.ssb_lo == ssbf_lo0 && cfg.ssb_hi == ssbf_hi0)
         return;
     snprintf(a, sizeof(a), "%d", cfg.ssb_lo);
@@ -4769,8 +4895,9 @@ static bool keys_ssbf(enum key k)
         if (ssbf_sel < 0) {
             ssbf_lo0 = cfg.ssb_lo;
             ssbf_hi0 = cfg.ssb_hi;
+            ssbf_w0 = cfg.ssb_w;
         }
-        if (++ssbf_sel > 1) {
+        if (++ssbf_sel > 2) {
             ssbf_sel = -1;
             ssbf_save();
         }
@@ -4782,11 +4909,20 @@ static bool keys_ssbf(enum key k)
         cfg.ssb_lo = ssbf_lo0;
         cfg.ssb_hi = ssbf_hi0;
         rx_filter(cfg.ssb_lo, cfg.ssb_hi);
+        if (cfg.ssb_w != ssbf_w0) {
+            cfg.ssb_w = ssbf_w0;
+            if (tt.pid > 0)
+                tetra_cmd("power %g\n", (double)cfg.ssb_w);
+        }
         ssbf_sel = -1;
         return true;
     }
     if (k != K_LEFT && k != K_RIGHT)
         return false;
+    if (ssbf_sel == 2) {
+        txp_step(st.mode, k == K_RIGHT ? 1 : -1);
+        return true;
+    }
     int *e = ssbf_sel ? &cfg.ssb_hi : &cfg.ssb_lo;
     int v = *e + (k == K_RIGHT ? SSB_STEP : -SSB_STEP);
     if (ssbf_sel ? v > SSB_HI_MAX || v < cfg.ssb_lo + SSB_GAP : v < SSB_LO_MIN || v > cfg.ssb_hi - SSB_GAP)
@@ -4823,7 +4959,7 @@ static const short fm_dcs[] = { /* octal */
 static const int fm_shifts[] = { -9400000, -7600000, -5000000, -1600000, -600000, 0,
                                  600000, 1600000, 5000000, 7600000, 9400000 };
 #define FM_NSHIFTS (int)(sizeof(fm_shifts) / sizeof(fm_shifts[0]))
-enum { FS_BW, FS_SQ, FS_SHIFT, FS_RXT, FS_TXT, FS_PRE, FS_DE, FS_MIC, FS_N };
+enum { FS_BW, FS_SQ, FS_SHIFT, FS_RXT, FS_TXT, FS_TXP, FS_PRE, FS_DE, FS_MIC, FS_N };
 static int fs_sel;
 
 static void fm_tone_name(int i, char *s, size_t n)
@@ -4869,6 +5005,8 @@ static void fset_save(void)
 
     snprintf(v, sizeof(v), "%d", cfg.fm_mic);
     ok = yaml_set_sub("fm", "mic_gain", v, "#microphone gain, dB, 0..24") == 0;
+    snprintf(v, sizeof(v), "%g", (double)cfg.fm_w);
+    ok &= yaml_set_sub("fm", "tx_power", v, "#TX power level, W: 0.1 0.2 0.5 1 2 5 (5: about 4.5)") == 0;
     ok &= yaml_set_sub("fm", "de_emphasis", cfg.fm_de ? "true" : "false",
                        "#750 us on receive") == 0;
     ok &= yaml_set_sub("fm", "pre_emphasis", cfg.fm_pre ? "true" : "false",
@@ -4885,27 +5023,44 @@ static void fset_save(void)
     say(ok ? "saved" : "saving failed");
 }
 
+/* FM SET's rows, scrolled as in Setup: 9 rows, 8 lines */
+static void fs_row(int i, const char *label, const char *fmt, ...)
+{
+    int first = fs_sel > 7 ? fs_sel - 7 : 0;
+    char b[40];
+    va_list ap;
+
+    if (i < first || i > first + 7)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    kv(i - first, fs_sel == i, label, C_VAL, "%s", b);
+}
+
 static void draw_fset(void)
 {
-    char a[16], b[16];
+    char a[16], b[16], w[24];
 
     header("FM SET");
-    kv(FS_BW, fs_sel == FS_BW, "Width", C_VAL, "< %s kHz >", cfg.fm_wide ? "25" : "12.5");
+    fs_row(FS_BW, "Width", "< %s kHz >", cfg.fm_wide ? "25" : "12.5");
     if (cfg.fm_sq)
-        kv(FS_SQ, fs_sel == FS_SQ, "Squelch", C_VAL, "< %d >", cfg.fm_sq);
+        fs_row(FS_SQ, "Squelch", "< %d >", cfg.fm_sq);
     else
-        kv(FS_SQ, fs_sel == FS_SQ, "Squelch", C_VAL, "< open >");
+        fs_row(FS_SQ, "Squelch", "< open >");
     if (cfg.fm_shift)
-        kv(FS_SHIFT, fs_sel == FS_SHIFT, "Shift", C_VAL, "< %+.1f MHz >", cfg.fm_shift / 1e6);
+        fs_row(FS_SHIFT, "Shift", "< %+.1f MHz >", cfg.fm_shift / 1e6);
     else
-        kv(FS_SHIFT, fs_sel == FS_SHIFT, "Shift", C_VAL, "< off >");
+        fs_row(FS_SHIFT, "Shift", "< off >");
     snprintf(a, sizeof(a), "%s", cfg.fm_rxtone);
     snprintf(b, sizeof(b), "%s", cfg.fm_txtone);
-    kv(FS_RXT, fs_sel == FS_RXT, "RX tone", C_VAL, "< %s >", a);
-    kv(FS_TXT, fs_sel == FS_TXT, "TX tone", C_VAL, "< %s >", b);
-    kv(FS_PRE, fs_sel == FS_PRE, "Pre-emphasis", C_VAL, "< %s >", cfg.fm_pre ? "on" : "off");
-    kv(FS_DE, fs_sel == FS_DE, "De-emphasis", C_VAL, "< %s >", cfg.fm_de ? "on" : "off");
-    kv(FS_MIC, fs_sel == FS_MIC, "Mic gain", C_VAL, "< %d dB >", cfg.fm_mic);
+    txp_label(M_FM, w, sizeof(w));
+    fs_row(FS_RXT, "RX tone", "< %s >", a);
+    fs_row(FS_TXT, "TX tone", "< %s >", b);
+    fs_row(FS_TXP, "TX power", "< %s >", w);
+    fs_row(FS_PRE, "Pre-emphasis", "< %s >", cfg.fm_pre ? "on" : "off");
+    fs_row(FS_DE, "De-emphasis", "< %s >", cfg.fm_de ? "on" : "off");
+    fs_row(FS_MIC, "Mic gain", "< %d dB >", cfg.fm_mic);
     footer("^v row  </> change  ESC save", NULL);
 }
 
@@ -4926,6 +5081,7 @@ static void keys_fset(enum key k)
         return;
     switch (fs_sel) {
     case FS_BW: cfg.fm_wide = !cfg.fm_wide; break;
+    case FS_TXP: txp_step(M_FM, d); return; /* sent by itself */
     case FS_SQ: cfg.fm_sq = cfg.fm_sq + d < 0 ? 0 : cfg.fm_sq + d > 9 ? 9 : cfg.fm_sq + d; break;
     case FS_SHIFT: {
         int i = 5;

@@ -9,6 +9,8 @@
  *   rf: iq_rx_pga  w against the PGA gain            (CAL 5)  added to iq_rx
  *   rf: iq_tx_mix  v against the mixer gain          (CAL 5)  added to iq_tx
  *   rf: tx_dc_mix  the LO leakage correction against the mixer gain (CAL 1)
+ *   rf: tx_levels  the transmit power levels "W:MIX:SCALE,..." (see below)
+ *   rf: tx_levels_lin  the same for the linear modes "W:MIX:AMPLITUDE,..."
  *
  * Each is "X:RE:IM,X:RE:IM,..." in settings.yaml, ascending, linear in
  * between, the end values beyond. X is MHz for the first three and dB for
@@ -34,6 +36,8 @@
 #define LINHT_CALTAB_H
 
 #include <complex.h>
+#include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,7 +55,103 @@ struct cal_tables {
     struct cal_tab rxdc, rxiq, txiq;      /* over MHz */
     struct cal_tab rxiq_pga, txiq_mix;    /* over dB, differences */
     struct cal_tab txdc_mix;              /* over dB */
+    struct cal_tab txlev;                 /* W: mixer dB + I*scale */
+    struct cal_tab txlev_lin;             /* W: mixer dB + I*amplitude */
 };
+
+/*
+ * Transmit power levels, constant envelope (FM, M17): for W watts the mixer
+ * gain MIX (dB) and SCALE, the baseband amplitude against the usual 0.5.
+ * Measured with a SHA851A at 435 MHz on 2026-12-08 (40 dB pad measured,
+ * RG58 estimated): the PA saturates at about 4.5 W ("5 W"), and below a
+ * mixer gain of about -29.5 dB the LO correction (up to 0.75 of full scale)
+ * leaves a carrier of its own, so the low levels come from a smaller
+ * amplitude. The output varies by about +-1 dB over 420-450 MHz (less at
+ * 420, the most near 442 MHz, at full power less at 450): accepted. The
+ * defaults here are a reference unit, rf: tx_levels per unit from a
+ * measurement of its own (without one: the defaults, unchecked).
+ */
+#define CAL_TXLEV_N 6
+static const float cal_txlev_w[CAL_TXLEV_N] = { 0.1f, 0.2f, 0.5f, 1.0f, 2.0f, 5.0f };
+static const float cal_txlev_def[CAL_TXLEV_N][2] = {
+    { -25.5f, 0.464f }, { -27.5f, 0.825f }, { -25.5f, 1.002f },
+    { -21.5f, 0.963f }, { -17.5f, 0.857f }, { -7.5f, 1.000f },
+};
+
+/*
+ * The same for the linear modes (TETRA, SSB, CARI): the average power of
+ * TETRA at the mixer gain and peak amplitude of a tx_cal.yaml entry with
+ * its own DPD (CAL 4 for each). The PA's linear range ends near 2.8 W
+ * peak (the 11-20 drive sweep): TETRA averages 1.5 W there (mixer -19.5,
+ * amplitude 0.8), but with ACPR -48 dBc against -54 at 1 W, so the top
+ * (2 W and 5 W) is 1.2 W: amplitude 0.71, ACPR -53 dBc, SSB 2.5 W PEP. The
+ * defaults are a reference unit, measured with the SHA851A's channel
+ * power at 435 MHz on 2026-12-08, scaled to the FM levels. Power follows
+ * the amplitude squared (-4.3 dB for -4.1 dB).
+ */
+#define CAL_TXLEV_LIN_MAX_W 1.2f
+static const float cal_txlev_lin_def[CAL_TXLEV_N][2] = {
+    { -25.5f, 0.37f }, { -23.5f, 0.42f }, { -19.5f, 0.46f },
+    { -19.5f, 0.64f }, { -19.5f, 0.71f }, { -19.5f, 0.71f },
+};
+
+/* mixer gain and amplitude scale for w watts: the table's point nearest to
+ * w, else the default's. false for w <= 0 (no level: the caller's own). */
+static inline bool cal_txlev(const struct cal_tables *c, float w, float *mix, float *scale)
+{
+    int best = -1;
+    float d = 1e9f;
+
+    if (w <= 0)
+        return false;
+    if (c && c->txlev.n) {
+        for (int i = 0; i < c->txlev.n; i++)
+            if (fabsf(c->txlev.f[i] - w) < d) {
+                d = fabsf(c->txlev.f[i] - w);
+                best = i;
+            }
+        *mix = crealf(c->txlev.v[best]);
+        *scale = cimagf(c->txlev.v[best]);
+        return true;
+    }
+    for (int i = 0; i < CAL_TXLEV_N; i++)
+        if (fabsf(cal_txlev_w[i] - w) < d) {
+            d = fabsf(cal_txlev_w[i] - w);
+            best = i;
+        }
+    *mix = cal_txlev_def[best][0];
+    *scale = cal_txlev_def[best][1];
+    return true;
+}
+
+/* mixer gain and peak amplitude of a linear mode for w watts (at most
+ * CAL_TXLEV_LIN_MAX_W): rf: tx_levels_lin, else the defaults */
+static inline bool cal_txlev_lin(const struct cal_tables *c, float w, float *mix, float *amp)
+{
+    int best = -1;
+    float d = 1e9f;
+
+    if (w <= 0)
+        return false;
+    if (c && c->txlev_lin.n) {
+        for (int i = 0; i < c->txlev_lin.n; i++)
+            if (fabsf(c->txlev_lin.f[i] - w) < d) {
+                d = fabsf(c->txlev_lin.f[i] - w);
+                best = i;
+            }
+        *mix = crealf(c->txlev_lin.v[best]);
+        *amp = cimagf(c->txlev_lin.v[best]);
+        return true;
+    }
+    for (int i = 0; i < CAL_TXLEV_N; i++)
+        if (fabsf(cal_txlev_w[i] - w) < d) {
+            d = fabsf(cal_txlev_w[i] - w);
+            best = i;
+        }
+    *mix = cal_txlev_lin_def[best][0];
+    *amp = cal_txlev_lin_def[best][1];
+    return true;
+}
 
 /* "MHZ:RE:IM,...", returns the points read */
 static inline int cal_tab_parse(const char *s, struct cal_tab *t)
@@ -122,10 +222,10 @@ static inline float complex cal_iq(float complex z, float complex w)
  * many have points */
 static inline int cal_tables_load(struct cal_tables *c, const char *path)
 {
-    static const char *const key[6] = { "rx_dc:", "iq_rx:", "iq_tx:",
-                                        "iq_rx_pga:", "iq_tx_mix:", "tx_dc_mix:" };
-    struct cal_tab *tab[6] = { &c->rxdc, &c->rxiq, &c->txiq,
-                               &c->rxiq_pga, &c->txiq_mix, &c->txdc_mix };
+    static const char *const key[8] = { "rx_dc:", "iq_rx:", "iq_tx:", "iq_rx_pga:", "iq_tx_mix:",
+                                        "tx_dc_mix:", "tx_levels:", "tx_levels_lin:" };
+    struct cal_tab *tab[8] = { &c->rxdc, &c->rxiq, &c->txiq, &c->rxiq_pga, &c->txiq_mix,
+                               &c->txdc_mix, &c->txlev, &c->txlev_lin };
     FILE *f = fopen(path ? path : CAL_SETTINGS, "r");
     char line[1024];
     int found = 0;
@@ -137,7 +237,7 @@ static inline int cal_tables_load(struct cal_tables *c, const char *path)
         const char *k = line;
         while (*k == ' ')
             k++;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 8; i++) {
             size_t kl = strlen(key[i]);
             if (strncmp(k, key[i], kl))
                 continue;
