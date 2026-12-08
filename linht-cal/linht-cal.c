@@ -1295,6 +1295,7 @@ end:
 #define DPD_BLK 1000   /* samples per phase estimate */
 #define DPD_EDGE 3000  /* samples left out at each end of the fit */
 #define TX_CAL_FILE "/var/lib/linht/factory/tx_cal.yaml"
+#define CAL_DPD_MAX 16 /* entries CAL 4 measures, as linht-menu keeps them */
 
 static float complex *dpd_u; /* the signal, peak 1 */
 static long dpd_n;
@@ -1700,8 +1701,24 @@ static void dpd_update(const struct txcor *cor, float complex g[3], const float 
             g[k] = (float complex)x[k];
 }
 
-/* the entries of tx_cal.yaml with a DPD, else the usual three */
-static int dpd_entries(float *mix, float *amp, int max)
+/* one point, unless it is there already */
+static void dpd_add(float *mix, float *amp, int *n, int max, float m, float a)
+{
+    for (int i = 0; i < *n; i++)
+        if (fabsf(mix[i] - m) < 0.05f && fabsf(amp[i] - a) < 0.005f)
+            return;
+    if (*n < max) {
+        mix[*n] = m;
+        amp[(*n)++] = a;
+    }
+}
+
+/*
+ * The entries of tx_cal.yaml with a DPD (else the usual three), and the
+ * points of the TX power levels of TETRA, SSB and CARI (rf: tx_levels_lin,
+ * else caltab.h's): a new unit gets an entry for each of them.
+ */
+static int dpd_entries(const struct cal_tables *tab, float *mix, float *amp, int max)
 {
     FILE *f = fopen(TX_CAL_FILE, "r");
     char l[256];
@@ -1733,10 +1750,15 @@ static int dpd_entries(float *mix, float *amp, int max)
     }
     if (n == 0) {
         static const float dm[3] = { -13.5f, -19.5f, -19.5f }, da[3] = { 0.5f, 0.5f, 0.8f };
-        for (; n < 3 && n < max; n++) {
-            mix[n] = dm[n];
-            amp[n] = da[n];
-        }
+        for (int i = 0; i < 3; i++)
+            dpd_add(mix, amp, &n, max, dm[i], da[i]);
+    }
+    if (tab->txlev_lin.n) {
+        for (int i = 0; i < tab->txlev_lin.n; i++)
+            dpd_add(mix, amp, &n, max, crealf(tab->txlev_lin.v[i]), cimagf(tab->txlev_lin.v[i]));
+    } else {
+        for (int i = 0; i < CAL_TXLEV_N; i++)
+            dpd_add(mix, amp, &n, max, cal_txlev_lin_def[i][0], cal_txlev_lin_def[i][1]);
     }
     return n;
 }
@@ -1744,7 +1766,7 @@ static int dpd_entries(float *mix, float *amp, int max)
 static int cal_dpd(void)
 {
     static struct cal_tables tab;
-    float mix[8], amp[8];
+    float mix[CAL_DPD_MAX], amp[CAL_DPD_MAX];
     int ne, r = 1;
     long ntx;
     int32_t *tx = NULL;
@@ -1761,7 +1783,7 @@ static int cal_dpd(void)
         amp[0] = cfg.amp;
         ne = 1;
     } else {
-        ne = dpd_entries(mix, amp, 8);
+        ne = dpd_entries(&tab, mix, amp, CAL_DPD_MAX);
     }
     if (dpd_signal() != 0)
         goto end;
@@ -1895,7 +1917,8 @@ static void usage(const char *p)
             "  txresp  the transmitter's response over the band through the loopback, and\n"
             "        with the compensation of txcomp.h (linht-cari UL), about 30 s\n"
             "  dpd   the PA's predistortion, the board PA ON: a dummy load on the antenna!\n"
-            "        each DPD entry of tx_cal.yaml, or -M MIX -a AMP alone, at -f HZ\n"
+            "        each DPD entry of tx_cal.yaml and each point of the TX power levels\n"
+            "        (rf: tx_levels_lin), or -M MIX -a AMP alone, at -f HZ\n"
             "        (433500000, 420-450 MHz only), about 15 s an entry\n"
             "  -x  frequency correction, ppm (freq: 0 for the raw error, else a detuning\n"
             "      to test with)\n"

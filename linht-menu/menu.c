@@ -2499,8 +2499,10 @@ static void draw_setup(void)
  *   4  DPD: linht-cal dpd, after a confirmation (it transmits at full
  *      power: a dummy load on the antenna), a closed loop through the copy
  *      of the PA's output the SX1255's receiver sees, for each DPD entry of
- *      factory/tx_cal.yaml (about 12 s each). ENT writes their dpd_re and
- *      dpd_im there, the file as it was kept once as tx_cal.yaml.factory.
+ *      factory/tx_cal.yaml and each point of the TX power levels of TETRA
+ *      and SSB (about 12 s each). ENT writes their dpd_re and dpd_im there,
+ *      a new point as a new entry, the file as it was kept once as
+ *      tx_cal.yaml.factory.
  *      An entry whose PA saturates is shown: there no DPD can help.
  *   6  Clear: after a confirmation, i_dc q_dc 0 (calibrated false), rx_dc,
  *      iq_rx and iq_tx empty, freq_corr 0. factory/tx_cal.yaml stays: it
@@ -2544,8 +2546,8 @@ static struct {
     float qtf[8], qtre[8], qtim[8], qt0[8], qt1[8];
     bool ask;           /* DPD: waiting for ENT (the dummy load) */
     int dn;             /* DPD: entries done */
-    float dmix[8], damp[8], dc6[8][6];
-    bool dsat[8];
+    float dmix[16], damp[16], dc6[16][6]; /* linht-cal's CAL_DPD_MAX */
+    bool dsat[16];
     char dline[28];     /* DPD: the round in progress */
     int qpn, qmn;       /* IQ over the PGA and over the mixer gain */
     float qpg[16], qpre[16], qpim[16], qmx[16], qmre[16], qmim[16];
@@ -2728,7 +2730,7 @@ static void cal_line(char *l)
         float m, a, c[6], rg, rp;
         int rd;
         char sat[16] = "";
-        if (cal.dn < 8 && sscanf(l, "CAL dpd %f %f result %f %f %f %f %f %f %15s", &m, &a, c,
+        if (cal.dn < 16 && sscanf(l, "CAL dpd %f %f result %f %f %f %f %f %f %15s", &m, &a, c,
                                  c + 1, c + 2, c + 3, c + 4, c + 5, sat) >= 8) {
             cal.dmix[cal.dn] = m;
             cal.damp[cal.dn] = a;
@@ -2932,7 +2934,7 @@ static bool tx_cal_write_dpd(void)
 {
     FILE *in = fopen(TX_CAL_FILE, "r"), *o;
     char l[256], tmp[] = TX_CAL_FILE ".tmp";
-    bool done[8] = { false }, ok;
+    bool done[16] = { false }, ok;
     int cur = -1;
 
     if (in && access(TX_CAL_FILE ".factory", F_OK) != 0) {
@@ -3239,7 +3241,7 @@ static void draw_cal(void)
         }
     } else if (cal.what == CAL_DPD && cal.ask) {
         text(2, 14 + 12 * 5, C_WARN, "Dummy load on the antenna?");
-        text(2, 14 + 12 * 6, C_WARN, "TX full power, about 40 s");
+        text(2, 14 + 12 * 6, C_WARN, "TX full power, about 2 min");
         text(2, 14 + 12 * 7, C_DIM, "into tx_cal.yaml on ENT");
     } else if (cal.what == CAL_DPD && cal.ok) {
         int ns = 0, first = -1;
