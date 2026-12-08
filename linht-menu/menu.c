@@ -425,6 +425,36 @@ static int ssbf_sel = -1; /* on the RX screen: -1 tuning, 0 low edge, 1 high edg
 /* the receive AGC, while this program holds the SX1255 (FM, SSB, spectrum) */
 static struct rx_agc agc;
 
+/* The system's time zone as settings: timezone asks it (Setup sets both,
+ * a whole hour, no DST). Set again at start when they differ: a reflash
+ * leaves the image's Universal while a restored settings.yaml keeps +2,
+ * and the header showed UTC (2026-12-08). Also TZ for this process. */
+static void tz_apply(int tz)
+{
+    char z[48], cur[256], c[96];
+    ssize_t n;
+    const char *zn;
+    bool same;
+
+    if (tz)
+        snprintf(z, sizeof(z), "Etc/GMT%+d", -tz); /* Etc/GMT-2 is UTC+2 */
+    else
+        snprintf(z, sizeof(z), "Etc/UTC");
+    n = readlink("/etc/localtime", cur, sizeof(cur) - 1);
+    cur[n > 0 ? n : 0] = '\0';
+    zn = strstr(cur, "zoneinfo/");
+    zn = zn ? zn + 9 : cur;
+    same = !strcmp(zn, z) || (!tz && (!strcmp(zn, "UTC") || !strcmp(zn, "Universal") ||
+                                      !strcmp(zn, "Etc/Universal")));
+    if (!same) {
+        snprintf(c, sizeof(c), "timedatectl set-timezone %s", z);
+        if (system(c) != 0)
+            fprintf(stderr, "linht-menu: could not set the time zone %s\n", z);
+    }
+    setenv("TZ", z, 1);
+    tzset();
+}
+
 static void load_settings(void)
 {
     char *t = read_file(SETTINGS_FILE);
@@ -461,6 +491,7 @@ static void load_settings(void)
     if (!t || !yaml_first(t, "iq_tx", cfg.iq_tx, sizeof(cfg.iq_tx)))
         cfg.iq_tx[0] = '\0';
     cal_tables_load(&ctab, SETTINGS_FILE);
+    tz_apply((int)lround(yaml_num(t, "timezone", 0)));
     {
         /* the gains above are the most sensitive step, AGC on by default */
         char *ag = t ? yaml_block(t, "rx_agc") : NULL, av[8];
@@ -968,6 +999,7 @@ static struct {
     size_t len;
     double seen;       /* last line from it */
     bool tx, locked;
+    long tx_hz;         /* linht-analog: where it transmits ("TX on HZ"), RX + shift in FM */
     float level, offset; /* TETRA: the received carrier against the LO, Hz */
     int mode;            /* the mode it was started for */
     char info[4][64];  /* cell or channel, call, talker, text or error: 26 characters, UTF-8 */
@@ -1438,8 +1470,13 @@ static void analog_line(char *l)
         tt.locked = !strncmp(l + 3, "open", 4);
     } else if (!strncmp(l, "TX on", 5)) {
         tt.tx = true;
+        tt.tx_hz = 0;
+        sscanf(l, "TX on %ld", &tt.tx_hz);
         tt.info[3][0] = '\0';
+        fprintf(stderr, "linht-menu: %s TX on %ld Hz\n", modes[st.mode].name, tt.tx_hz); /* the journal */
     } else if (!strncmp(l, "TX off", 6) || !strncmp(l, "RX ", 3)) {
+        if (tt.tx)
+            fprintf(stderr, "linht-menu: %s TX off\n", modes[st.mode].name);
         tt.tx = false;
     } else if (!strncmp(l, "ERR ", 4)) {
         snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
@@ -4125,6 +4162,10 @@ static void draw_rx(void)
         snprintf(f, sizeof(f), "%s_", entry);
         text_s(2, 14, 2, C_WARN, f);
     } else {
+        /* transmitting: where it transmits (FM: RX + shift, as linht-analog
+         * reports it) */
+        if (tt.tx && tt.tx_hz > 0 && is_analog(st.mode))
+            hz = tt.tx_hz;
         snprintf(f, sizeof(f), "%3ld.%06ld", hz / 1000000, hz % 1000000);
         text_s(2, 14, 2, tt.tx ? C_BAD : C_VAL, f);
     }
@@ -4209,8 +4250,17 @@ static void draw_rx(void)
         } else {
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
         }
-        if (st.mode == M_FM)
+        if (st.mode == M_FM) {
             kv(5, false, "Squelch", tt.locked ? C_OK : C_DIM, "%s", tt.locked ? "open" : "closed");
+            /* a repeater shift: where PTT transmits, a warning colour where
+             * it may not (linht-analog refuses outside 420-450 MHz) */
+            if (cfg.fm_shift) {
+                long txf = st.freq[M_FM] + cfg.fm_shift;
+                bool ok = txf >= 420000000 && txf <= 450000000;
+                kv(6, false, "TX", ok ? C_VAL : C_WARN, "%+.1f > %3ld.%04ld%s", cfg.fm_shift / 1e6,
+                   txf / 1000000, (txf % 1000000) / 100, ok ? "" : " !");
+            }
+        }
         if (is_ssb(st.mode)) {
             kv(5, ssbf_sel == 0, "Low cut", C_VAL, "%d Hz", cfg.ssb_lo);
             kv(6, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);
