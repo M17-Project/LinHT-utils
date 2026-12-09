@@ -9,9 +9,24 @@
 #include <m17.h>
 
 #include "dsp.h"
+#include "m17sig.h"
 
 #define RX_RATE 125000
 #define RX_RING 4096 /* 48 kHz samples kept, more than a frame (1920) */
+
+/* the end of a signed stream (M17 spec 2.2.0, Digital Signatures) */
+enum { RXSIG_READY,       /* all there: hash, sig and auth to verify */
+       RXSIG_MISSING,     /* the stream ended before all 4 signature frames */
+       RXSIG_UNVERIFIED   /* not all frames received well: late entry, a lost
+                           * frame or one with errors, it cannot be checked */
+};
+struct m17_rx_sig {
+    int status;
+    uint8_t hash[M17SIG_HASH_LEN];
+    uint8_t sig[M17SIG_SIG_LEN];
+    uint8_t auth[M17SIG_PAYLOAD_LEN];
+    bool have_auth;
+};
 
 struct m17_rx_cb {
     /* a call starts or its LSF changes, or an SMS came (sms not NULL) */
@@ -20,6 +35,8 @@ struct m17_rx_cb {
     void (*voice)(void *user, const uint8_t c2[16], bool good);
     /* a call starts (lsf) or ends (NULL, frames received), may be NULL */
     void (*call)(void *user, const lsf_t *lsf, int frames);
+    /* a signed call ended, before call(NULL), may be NULL */
+    void (*sig)(void *user, const struct m17_rx_sig *s);
 };
 
 struct m17_rx {
@@ -55,6 +72,13 @@ struct m17_rx {
     bool pkt_ok;
     uint8_t pkt[33 * 25 + 1];
     int pkt_len;
+
+    /* the signature of a signed call: the stream hash from FN 0 */
+    bool sig_on, sig_bad;
+    uint16_t sig_next;
+    uint8_t sig_have; /* bit 0 the Authentication Frame, 1..4 the signature */
+    uint8_t sig_auth[M17SIG_PAYLOAD_LEN], sig_buf[M17SIG_SIG_LEN];
+    m17sig_ctx_t sig; /* holds pointers into itself: struct m17_rx stays put */
 };
 
 int m17_rx_init(struct m17_rx *rx, const struct m17_rx_cb *cb, void *user);

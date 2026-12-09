@@ -105,7 +105,7 @@ static bool lsf_crc_ok(const lsf_t *l)
     return LSF_CRC(l) == (uint16_t)(l->crc[0] << 8 | l->crc[1]);
 }
 
-static void call_start(struct m17_rx *rx, const lsf_t *l, const char *how)
+static void call_start(struct m17_rx *rx, const lsf_t *l, const char *how, bool late)
 {
     char s[128];
 
@@ -115,15 +115,50 @@ static void call_start(struct m17_rx *rx, const lsf_t *l, const char *how)
     rx->call = true;
     rx->frames = 0;
     rx->max_e = 0;
+    /* signed: the hash from FN 0, a late entry missed the start */
+    rx->sig_on = (l->type[0] & (M17_TYPE_SIGNED >> 8)) != 0;
+    rx->sig_bad = late;
+    rx->sig_next = 0;
+    rx->sig_have = 0;
+    if (rx->sig_on)
+        m17sig_init(&rx->sig);
     rx->cb.fields(rx->user, l, NULL);
     if (rx->cb.call)
         rx->cb.call(rx->user, l, 0);
+}
+
+/* the end of a signed call: what there is to verify */
+static void sig_end(struct m17_rx *rx)
+{
+    struct m17_rx_sig r;
+
+    if (!rx->sig_on)
+        return;
+    rx->sig_on = false;
+    memset(&r, 0, sizeof(r));
+    r.have_auth = rx->sig_have & 1;
+    if (r.have_auth)
+        memcpy(r.auth, rx->sig_auth, sizeof(r.auth));
+    if ((rx->sig_have & 0x1F) != 0x1F)
+        r.status = RXSIG_MISSING;
+    else if (rx->sig_bad)
+        r.status = RXSIG_UNVERIFIED;
+    else {
+        r.status = RXSIG_READY;
+        m17sig_final(&rx->sig, r.hash);
+        memcpy(r.sig, rx->sig_buf, sizeof(r.sig));
+    }
+    say("M17_DEC", "signature: %s", r.status == RXSIG_READY ? "received" :
+        r.status == RXSIG_MISSING ? "missing" : "not verifiable (frames lost or with errors)");
+    if (rx->cb.sig)
+        rx->cb.sig(rx->user, &r);
 }
 
 static void call_end(struct m17_rx *rx)
 {
     if (!rx->call)
         return;
+    sig_end(rx);
     rx->call = false;
     say("M17_DEC", "RX end: %d frames, max e=%.1f", rx->frames, rx->max_e);
     if (rx->cb.call)
@@ -158,7 +193,7 @@ static bool on_lsf(struct m17_rx *rx, const float *sym, bool acq)
     }
     if (l.type[1] & 1) { /* stream */
         call_end(rx);
-        call_start(rx, &l, "RX start");
+        call_start(rx, &l, "RX start", false);
         rx->lich_have = 0;
     } else { /* packet: the frames follow */
         rx->pkt_lsf = l;
@@ -185,7 +220,7 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
         rx->lich_have |= 1 << lc;
         if (rx->lich_have == 0x3F && lsf_crc_ok(&rx->lich) && (rx->lich.type[1] & 1)) {
             if (!rx->call)
-                call_start(rx, &rx->lich, "RX start (late entry)");
+                call_start(rx, &rx->lich, "RX start (late entry)", true);
             else if (memcmp(&rx->lich, &rx->lsf, sizeof(lsf_t)) &&
                      !(same_call(&rx->lich, &rx->lsf) && text_block(&rx->lich) &&
                        text_block(&rx->lsf) && rx->lich.meta[0] >> 4 == rx->lsf.meta[0] >> 4)) {
@@ -205,10 +240,36 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
         uint16_t type = (uint16_t)(rx->lsf.type[0] << 8 | rx->lsf.type[1]);
         bool good = e <= rx->vt && !((type >> 3) & 3); /* no keys here */
 
+        uint16_t fm = fn & 0x7FFF;
+
         rx->frames++;
         if (e > rx->max_e)
             rx->max_e = e;
         say("M17_DEC", "FN %04X  e=%.1f", fn, e);
+        if (rx->sig_on && fm >= M17SIG_FN_AUTH) {
+            /* the Authentication Frame (hashed) and the 4 signature frames
+             * (not hashed), muted: they are no voice */
+            if (e > rx->vt)
+                rx->sig_bad = true;
+            if (fm == M17SIG_FN_AUTH) {
+                memcpy(rx->sig_auth, data, sizeof(rx->sig_auth));
+                m17sig_frame(&rx->sig, fn, data);
+                rx->sig_have |= 1;
+            } else {
+                int i = fn == 0xFFFF ? 3 : fm - M17SIG_FN_SIG;
+                if (i >= 0 && i < 3 + (fn == 0xFFFF)) {
+                    memcpy(rx->sig_buf + 16 * i, data, 16);
+                    rx->sig_have |= (uint8_t)(2 << i);
+                }
+            }
+            good = false;
+        } else if (rx->sig_on) {
+            /* voice: every frame in order and good, or no verification */
+            if (fm != rx->sig_next || e > rx->vt)
+                rx->sig_bad = true;
+            rx->sig_next = (fm + 1) & 0x7FFF;
+            m17sig_frame(&rx->sig, fn, data);
+        }
         rx->cb.voice(rx->user, data, good);
         if (fn & 0x8000)
             call_end(rx);
@@ -326,6 +387,8 @@ void m17_rx_reset(struct m17_rx *rx)
     rx->state = S_HUNT;
 }
 
+#define MISS_R 0.8f /* a missed syncword still sets the kind of frame from here */
+
 static void lock_check(struct m17_rx *rx)
 {
     long expect = rx->sync + FRAME;
@@ -363,7 +426,15 @@ static void lock_check(struct m17_rx *rx)
             m17_rx_reset(rx);
             return;
         }
-        rx->sync = expect; /* keep the timing, the same kind of frame */
+        /* keep the timing and the kind of frame, unless one fits clearly:
+         * right after an LSF the stream syncword (its negative) is often
+         * a symbol or two off, and an LSF kept here lost FN 0 */
+        if (bt >= 0 && bt != T_EOT && best >= MISS_R) {
+            rx->sync = expect + bo;
+            rx->ftype = bt;
+        } else {
+            rx->sync = expect;
+        }
     }
     rx->payload_at = rx->sync + PAYLOAD;
     rx->check_at = rx->sync + FRAME + 1;

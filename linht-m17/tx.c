@@ -11,6 +11,9 @@
 
 #include <math.h>
 #include <string.h>
+#include <time.h>
+
+#include "uECC.h"
 
 #define DEV_HZ 800.0 /* per symbol unit */
 
@@ -51,6 +54,12 @@ int m17_tx_stream(struct m17_tx *tx, const lsf_t *lsf, const uint8_t meta[][14],
     tx->meta_new = false;
     if (tx->meta_n)
         memcpy(tx->lsf.meta, tx->meta[0], 14);
+    /* signed only with a key: else the bit goes */
+    tx->sign = tx->key_ok && (tx->lsf.type[0] & (M17_TYPE_SIGNED >> 8));
+    if (!tx->key_ok)
+        tx->lsf.type[0] &= (uint8_t)~(M17_TYPE_SIGNED >> 8);
+    if (tx->sign)
+        m17sig_init(&tx->sig);
     update_LSF_CRC(&tx->lsf);
     tx->fn = 0;
     tx->lich_cnt = 0;
@@ -69,16 +78,66 @@ void m17_tx_meta(struct m17_tx *tx, const uint8_t meta[14])
     tx->meta_new = true;
 }
 
-int m17_tx_frame(struct m17_tx *tx, const uint8_t c2[16], bool last, float *sym)
+int m17_tx_key(struct m17_tx *tx, const uint8_t key[32], const char *signer)
 {
-    uint16_t fn = last ? (tx->fn | 0x8000) : tx->fn;
-    int n = SYM_PER_FRA;
+    tx->key_ok = false;
+    if (!key)
+        return 0;
+    if (encode_callsign_bytes(tx->signer, signer) != 0)
+        return -1;
+    memcpy(tx->key, key, 32);
+    tx->key_ok = true;
+    return 0;
+}
 
-    gen_frame(sym, c2, FRAME_STR, &tx->lsf, tx->lich_cnt, fn);
-    tx->fn = (tx->fn + 1) & 0x7FFF;
+bool m17_tx_full(const struct m17_tx *tx)
+{
+    return tx->sign && tx->fn >= TX_SIGN_FN_LAST;
+}
+
+/* one stream frame with this FN and payload, the LICH counter advancing */
+static void str_frame(struct m17_tx *tx, const uint8_t pld[16], uint16_t fn, float *sym)
+{
+    gen_frame(sym, pld, FRAME_STR, &tx->lsf, tx->lich_cnt, fn);
     tx->lich_cnt = (tx->lich_cnt + 1) % 6;
     if (tx->lich_cnt == 0) /* a new superframe: the next META */
         latch_meta(tx);
+}
+
+/*
+ * The end of a signed stream: the Authentication Frame (signer, the DST as
+ * sent, the time), hashed, then the signature r || s in 4 frames, the last
+ * one with the EOT bit. None of them is encrypted. Returns the symbols.
+ */
+static int sign_tail(struct m17_tx *tx, float *sym)
+{
+    static const uint16_t sig_fn[4] = { 0x7FFC, 0x7FFD, 0x7FFE, 0xFFFF };
+    uint8_t auth[16], hash[32], sig[64];
+    long ts = (long)time(NULL) - M17SIG_EPOCH;
+
+    m17sig_auth_build(auth, tx->signer, tx->lsf.dst, (uint32_t)(ts < 0 ? 0 : ts));
+    str_frame(tx, auth, M17SIG_FN_AUTH, sym);
+    m17sig_frame(&tx->sig, M17SIG_FN_AUTH, auth);
+    m17sig_final(&tx->sig, hash);
+    if (!uECC_sign(tx->key, hash, sizeof(hash), sig, uECC_secp256r1()))
+        memset(sig, 0, sizeof(sig)); /* no RNG: a signature that fails */
+    for (int i = 0; i < 4; i++)
+        str_frame(tx, sig + 16 * i, sig_fn[i], sym + SYM_PER_FRA * (1 + i));
+    return 5 * SYM_PER_FRA;
+}
+
+int m17_tx_frame(struct m17_tx *tx, const uint8_t c2[16], bool last, float *sym)
+{
+    /* signed: the EOT bit goes on the last signature frame instead */
+    uint16_t fn = last && !tx->sign ? (tx->fn | 0x8000) : tx->fn;
+    int n = SYM_PER_FRA;
+
+    str_frame(tx, c2, fn, sym);
+    if (tx->sign)
+        m17sig_frame(&tx->sig, fn, c2);
+    tx->fn = (tx->fn + 1) & 0x7FFF;
+    if (last && tx->sign)
+        n += sign_tail(tx, sym + n);
     if (last) {
         uint32_t cnt = 0;
         gen_eot(sym + n, &cnt);

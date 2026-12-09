@@ -9,11 +9,17 @@
 #include <m17.h>
 
 #include "dsp.h"
+#include "m17sig.h"
 
 #define TX_RATE 125000
 /* I/Q frames for n symbols, at most (125000 / 4800 = 26.04 per symbol) */
 #define TX_IQ_MAX(n) ((n) * 27 + 1)
 #define META_BLOCKS 4
+/* m17_tx_frame() at most: the last voice frame, the Authentication Frame,
+ * the 4 signature frames and the EOT */
+#define TX_FRAME_SYMBOLS (7 * SYM_PER_FRA)
+/* a signed stream ends before its FN reaches the Authentication Frame's */
+#define TX_SIGN_FN_LAST 0x7FFA
 
 struct m17_tx {
     struct dsp_rs rs; /* 4800 -> 125000 Hz, the RRC pulse shaping */
@@ -29,6 +35,14 @@ struct m17_tx {
     uint8_t meta_next[14];
     uint16_t fn;
     uint8_t lich_cnt;
+
+    /* signing (M17 spec 2.2.0, Digital Signatures): the stream hash runs
+     * from FN 0 when the LSF has the Signed Stream bit */
+    bool key_ok;
+    uint8_t key[32];    /* the private key */
+    uint8_t signer[6];  /* the Signer Callsign of the Authentication Frame */
+    bool sign;          /* this stream */
+    m17sig_ctx_t sig;   /* holds pointers into itself: struct m17_tx stays put */
 };
 
 int m17_tx_init(struct m17_tx *tx, float complex dc);
@@ -38,9 +52,17 @@ int m17_tx_init(struct m17_tx *tx, float complex dc);
  * preamble and the LSF, returns the symbols written (384). */
 int m17_tx_stream(struct m17_tx *tx, const lsf_t *lsf, const uint8_t meta[][14], int n,
                   float *sym);
+/* the private key and the callsign of its owner for signed streams, key
+ * NULL: none (an LSF with the Signed Stream bit then goes out unsigned).
+ * Returns -1 when the callsign cannot be encoded. */
+int m17_tx_key(struct m17_tx *tx, const uint8_t key[32], const char *signer);
+/* the stream must end with the next frame (signed: the FN limit) */
+bool m17_tx_full(const struct m17_tx *tx);
 /* a new single META (GNSS) from the next superframe on */
 void m17_tx_meta(struct m17_tx *tx, const uint8_t meta[14]);
-/* one stream frame, then the EOT frame when last: 192 or 384 symbols */
+/* one stream frame, then the EOT frame when last: 192 or 384 symbols, a
+ * signed stream ends with the Authentication Frame and the 4 signature
+ * frames before the EOT (TX_FRAME_SYMBOLS) */
 int m17_tx_frame(struct m17_tx *tx, const uint8_t c2[16], bool last, float *sym);
 /* a whole SMS transmission: preamble, LSF, packet frames, EOT */
 int m17_tx_sms(struct m17_tx *tx, const lsf_t *lsf, const char *text, float *sym);

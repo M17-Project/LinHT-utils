@@ -1030,6 +1030,9 @@ static struct {
     double call_t;           /* its start, or the end of the last one */
     char heard[10], to[10];  /* the last call */
     int heard_can;
+    /* its signature (linht-m17 "SIG ..."), sig empty: unsigned */
+    char sig[12], sig_by[10], sig_chk[10];
+    bool sig_warn;           /* the signer is not the originator */
     char sending_to[10];     /* M17 SMS on its way, its destination */
 } tt = { .in = -1, .out = -1 };
 
@@ -1505,6 +1508,17 @@ static void m17_line(char *l)
         tt.call = true;
         tt.call_t = now_s();
         tt.info[3][0] = '\0';
+        tt.sig[0] = '\0';
+    } else if (!strncmp(l, "SIG ", 4)) {
+        char st[12], by[10], dst[10], when[24], chk[10], warn[10];
+        if (sscanf(l, "SIG %11s %9s %9s %23s %9s %9s", st, by, dst, when, chk, warn) == 6) {
+            snprintf(tt.sig, sizeof(tt.sig), "%s", st);
+            snprintf(tt.sig_by, sizeof(tt.sig_by), "%s", by);
+            snprintf(tt.sig_chk, sizeof(tt.sig_chk), "%s", chk);
+            tt.sig_warn = !strcmp(warn, "signer");
+            fprintf(stderr, "linht-menu: M17 signature %s, signer %s, to %s, %s, %s%s\n", st, by,
+                    dst, when, chk, tt.sig_warn ? ", not the originator" : "");
+        }
     } else if (!strncmp(l, "END", 3)) {
         tt.call = false;
         tt.call_t = now_s();
@@ -4288,7 +4302,18 @@ static void draw_rx(void)
                 snprintf(a, sizeof(a), "%ld min ago", age / 60);
             else
                 snprintf(a, sizeof(a), "%ld h ago", age / 3600);
-            if (!tt.info[3][0])
+            if (!tt.info[3][0] && tt.sig[0] && !tt.call) {
+                /* the signature of the last call (M17 spec 2.2.0) */
+                bool ok = !strcmp(tt.sig, "valid"), late = !strcmp(tt.sig_chk, "old") ||
+                                                           !strcmp(tt.sig_chk, "replay");
+                const char *w = ok ? (late ? tt.sig_chk : tt.sig_warn ? "signer!" : "valid") :
+                                !strcmp(tt.sig, "invalid") ? "INVALID" :
+                                !strcmp(tt.sig, "unknown") ? "no key" :
+                                !strcmp(tt.sig, "missing") ? "missing" : "unchecked";
+                Color c = ok && !late && !tt.sig_warn ? C_OK : !strcmp(tt.sig, "invalid") ? C_BAD :
+                          ok || !strcmp(tt.sig, "unknown") ? C_WARN : C_DIM;
+                kv(7, false, "Signed", c, "%s %s", w, strcmp(tt.sig_by, "-") ? tt.sig_by : "");
+            } else if (!tt.info[3][0])
                 kv(7, false, "Last", tt.call ? C_OK : C_DIM, "%s", a);
         } else {
             kv(5, false, "Heard", C_DIM, "--");
@@ -4428,6 +4453,9 @@ static const char *const meta_kind[3] = { "NONE", "TEXT", "GNSS" };
 static struct {
     int can, meta, sel;
     char dst[10], text[M17_META_MAX + 1];
+    bool sign;     /* channels.vfo_0.extra.signed */
+    char fp[20];   /* the start of the own public key, empty: no key */
+    double armed;  /* New key: the first ENT, the second within 3 s */
 } mset;
 static sms_edit_t medit;
 static enum { ME_DST, ME_TEXT, ME_TO, ME_QTH } medit_for;
@@ -4457,6 +4485,7 @@ static void mset_load(void)
         for (int i = 0; i < 3; i++)
             if (!strcasecmp(v, meta_kind[i]))
                 mset.meta = i;
+    mset.sign = x && yaml_first(x, "signed", v, sizeof(v)) && !strcmp(v, "true");
     snprintf(mset.text, sizeof(mset.text), "LinHT"); /* until one is saved */
     if ((f = fopen(M17_META_FILE, "r"))) {
         mset.text[0] = '\0';
@@ -4736,10 +4765,32 @@ static void draw_tset(void)
     footer(tset.sel == TI_N ? "</> change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
 }
 
+/* the own public key (linht-m17 -k or -K: "CALL X||Y"), its start in fp */
+static bool mset_key(const char *opt)
+{
+    char cmd[64], line[256], call[16], hex[160];
+    FILE *p;
+    bool ok = false;
+
+    snprintf(cmd, sizeof(cmd), "%s %s 2>/dev/null", M17_BIN, opt);
+    mset.fp[0] = '\0';
+    if (!(p = popen(cmd, "r")))
+        return false;
+    if (fgets(line, sizeof(line), p) && sscanf(line, "%15s %159s", call, hex) == 2 &&
+        strlen(hex) == 128) {
+        snprintf(mset.fp, sizeof(mset.fp), "%.12s", hex);
+        ok = true;
+    }
+    pclose(p);
+    return ok;
+}
+
 static void mset_open(void)
 {
     mset_load();
+    mset_key("-k");
     mset.sel = 0;
+    mset.armed = 0;
     scr = S_MSET;
 }
 
@@ -4757,6 +4808,7 @@ static void mset_save(void)
     ok &= yaml_set_vfo0("dst", v) == 0;
     snprintf(v, sizeof(v), "\"%s\"", meta_kind[mset.meta]);
     ok &= yaml_set_vfo0("meta", v) == 0;
+    ok &= yaml_set_vfo0("signed", mset.sign ? "true" : "false") == 0;
     if ((f = fopen(M17_META_FILE ".tmp", "w"))) {
         fprintf(f, "%s\n", mset.text);
         ok &= close_synced(f) == 0 && rename(M17_META_FILE ".tmp", M17_META_FILE) == 0;
@@ -4769,7 +4821,22 @@ static void mset_save(void)
 static void keys_mset(enum key k)
 {
     if (k == K_UP || k == K_DOWN) {
-        mset.sel = (mset.sel + (k == K_UP ? 4 : 1)) % 5;
+        mset.sel = (mset.sel + (k == K_UP ? 6 : 1)) % 7;
+        mset.armed = 0;
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 5) {
+        if (!mset.sign && !mset.fp[0])
+            say("no key: New key first");
+        else
+            mset.sign = !mset.sign;
+    } else if (k == K_ENT && mset.sel == 6) {
+        /* a new key replaces the one others may trust: ENT twice */
+        if (mset.armed && now_s() - mset.armed <= 3) {
+            mset.armed = 0;
+            say(mset_key("-K") ? "new key made" : "key failed");
+        } else {
+            mset.armed = now_s();
+            say(mset.fp[0] ? "ENT again: replace the key" : "ENT again: make a key");
+        }
     } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 4) {
         txp_step(M_M17, k == K_RIGHT ? 1 : -1);
     } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 0) {
@@ -4803,8 +4870,17 @@ static void draw_mset(void)
         txp_label(M_M17, w, sizeof(w));
         kv(4, mset.sel == 4, "TX power", C_VAL, "< %s >", w);
     }
-    text(2, 14 + 12 * 6, C_DIM, mset.meta == 2 ? "GNSS: position, live" : "TEXT: up to 52 characters");
-    footer(mset.sel == 1 || mset.sel == 3 ? "ENT edit  ESC save" : "</> change  ESC save", NULL);
+    kv(5, mset.sel == 5, "Signing", mset.sign ? C_OK : C_VAL, "< %s >", mset.sign ? "on" : "off");
+    kv(6, mset.sel == 6, "New key", mset.fp[0] ? C_VAL : C_WARN, "%s", mset.fp[0] ? "ENT" : "none yet");
+    if (mset.sel >= 5) {
+        char b[32];
+        snprintf(b, sizeof(b), mset.fp[0] ? "Key %s.." : "No key: New key", mset.fp);
+        text(2, 14 + 12 * 7, C_DIM, b);
+    } else {
+        text(2, 14 + 12 * 7, C_DIM, mset.meta == 2 ? "GNSS: position, live" : "TEXT: up to 52 characters");
+    }
+    footer(mset.sel == 1 || mset.sel == 3 ? "ENT edit  ESC save" :
+           mset.sel == 6 ? "ENT twice: key  ESC save" : "</> change  ESC save", NULL);
 }
 
 static void keys_medit(enum key k)

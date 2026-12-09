@@ -43,6 +43,7 @@
 #include "dsp.h"
 #include "../linht-cal/caltab.h"
 #include "rx.h"
+#include "sign.h"
 #include "tx.h"
 #include "../rxagc/rx_agc.h"
 
@@ -103,6 +104,9 @@ static snd_pcm_t *pcm_open(snd_pcm_stream_t dir, unsigned period)
     }
     return p;
 }
+
+static struct m17_tx tx; /* the transmitter, defined below */
+static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* ---- settings.yaml ------------------------------------------------------ */
 
@@ -313,11 +317,27 @@ static void setup(struct tx_setup *s, bool stream)
     type |= M17_TYPE_CAN(can);
     if (stream && kind == META_GNSS)
         type |= M17_TYPE_META_POSITION;
+    /* signed (channels.vfo_0.extra.signed: true) with the key of SIGN_KEY,
+     * the source callsign as the signer; without a key unsigned */
+    if (stream) {
+        uint8_t key[32];
+        bool want = yaml_get("channels.vfo_0.extra.signed", v, sizeof(v)) && !strcmp(v, "true");
+
+        if (want && sign_key_load(key) == 0 && m17_tx_key(&tx, key, src) == 0) {
+            type |= M17_TYPE_SIGNED;
+        } else {
+            if (want)
+                ev("ERR signing: no key in " SIGN_KEY ", unsigned");
+            m17_tx_key(&tx, NULL, NULL);
+        }
+        memset(key, 0, sizeof(key));
+    }
     s->lsf.type[0] = type >> 8;
     s->lsf.type[1] = type & 0xFF;
-    say("M17_ENC", "%s: %s -> %s, CAN %d, META %s%s", stream ? "TX start" : "SMS", src, dst, can,
-        kind == META_TEXT_KIND ? "TEXT" : kind == META_GNSS ? "GNSS" : "NONE",
-        kind != META_NONE && !s->meta_n ? " (nothing yet)" : "");
+    say("M17_ENC", "%s: %s -> %s, CAN %d, META %s%s%s", stream ? "TX start" : "SMS", src, dst,
+        can, kind == META_TEXT_KIND ? "TEXT" : kind == META_GNSS ? "GNSS" : "NONE",
+        kind != META_NONE && !s->meta_n ? " (nothing yet)" : "",
+        type & M17_TYPE_SIGNED ? ", signed" : "");
 }
 
 /* ---- speaker ------------------------------------------------------------- */
@@ -620,7 +640,7 @@ static void send_flush(void)
 
 static void stream(void)
 {
-    static float sym[3 * SYM_PER_FRA];
+    static float sym[TX_FRAME_SYMBOLS];
     struct tx_setup s;
     pthread_t mt;
     long long t;
@@ -643,7 +663,7 @@ static void stream(void)
         sleep_until(t);
         t += FRAME_NS;
         pthread_mutex_lock(&txl);
-        last = eot || quit;
+        last = eot || quit || m17_tx_full(&tx);
         eot = false;
         if (gnss_new && s.kind == META_GNSS) {
             m17_tx_meta(&tx, gnss_meta);
@@ -829,6 +849,94 @@ static void radio_sms(const lsf_t *l, const char *sms)
         if (*c == '\n' || *c == '\r')
             *c = ' ';
     ev("TEXT %s > %s %s", src, dst, t);
+}
+
+/*
+ * The signature of a received stream (M17 spec 2.2.0): checked with the
+ * public key of the Signer Callsign from SIGN_KEYS. The Timestamp is
+ * checked against GNSS time only (a trusted source): 300 s at most, and a
+ * hash seen in that window again is a replay. To the menu:
+ *   SIG valid|invalid|unknown|missing|unverified SIGNER DST TIME CHECK WARN
+ * TIME as YYYY-MM-DDTHH:MM:SSZ (- without), CHECK fresh|old|replay|untimed,
+ * WARN signer (the signer is not the originator) or -.
+ */
+#define SIG_WINDOW 300
+static struct {
+    uint8_t hash[16][M17SIG_HASH_LEN];
+    long t[16];
+    int n;
+} seen;
+
+static bool gnss_time_valid(void)
+{
+    sd_bus *b = NULL;
+    int v = 0;
+
+    if (sd_bus_open_system(&b) < 0)
+        return false;
+    if (sd_bus_get_property_trivial(b, GNSS_NAME, GNSS_PATH, GNSS_NAME, "TimeValid", NULL, 'b',
+                                    &v) < 0)
+        v = 0;
+    sd_bus_flush_close_unref(b);
+    return v != 0;
+}
+
+static void on_sig(void *user, const struct m17_rx_sig *r)
+{
+    static const char *const st[] = { "valid", "invalid", "unknown", "missing", "unverified" };
+    char signer[10] = "-", dst[10] = "-", orig[10] = "", when[24] = "-";
+    const char *check = "untimed";
+    uint8_t sgn[6], dsb[6], pub[64];
+    uint32_t ts = 0;
+    int res;
+
+    (void)user;
+    if (r->have_auth) {
+        time_t t;
+        struct tm tm;
+
+        m17sig_auth_parse(r->auth, sgn, dsb, &ts);
+        decode_callsign_bytes(signer, sgn);
+        decode_callsign_bytes(dst, dsb);
+        t = (time_t)ts + M17SIG_EPOCH;
+        gmtime_r(&t, &tm);
+        strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    }
+    if (r->status == RXSIG_MISSING)
+        res = 3;
+    else if (r->status == RXSIG_UNVERIFIED)
+        res = 4;
+    else if (sign_pub_find(signer, pub))
+        res = 2;
+    else
+        res = sign_verify(pub, r->hash, r->sig) ? 0 : 1;
+
+    if (res == 0 && gnss_time_valid()) {
+        long now = (long)time(NULL), age = now - ((long)ts + M17SIG_EPOCH);
+
+        check = age > SIG_WINDOW || age < -SIG_WINDOW ? "old" : "fresh";
+        for (int i = 0; i < seen.n && !strcmp(check, "fresh"); i++)
+            if (now - seen.t[i] <= SIG_WINDOW && !memcmp(seen.hash[i], r->hash, M17SIG_HASH_LEN))
+                check = "replay";
+        if (!strcmp(check, "fresh")) {
+            int i = seen.n < 16 ? seen.n++ : (int)(now % 16);
+            memcpy(seen.hash[i], r->hash, M17SIG_HASH_LEN);
+            seen.t[i] = now;
+        }
+    }
+    /* the originator: Callsign Field 1 of Extended Callsign Data, else SRC */
+    {
+        uint16_t type = (uint16_t)(rx.lsf.type[0] << 8 | rx.lsf.type[1]);
+        if (!((type >> 3) & 3) && ((type >> 5) & 3) == 2)
+            decode_callsign_bytes(orig, rx.lsf.meta);
+        else
+            decode_callsign_bytes(orig, rx.lsf.src);
+    }
+    say("M17_DEC", "signature %s, signer %s, destination %s, %s, %s", st[res], signer, dst, when,
+        check);
+    if (rad.on)
+        ev("SIG %s %s %s %s %s %s", st[res], signer, dst, when, check,
+           r->have_auth && strcasecmp(signer, orig) ? "signer" : "-");
 }
 
 static uint32_t rf_hz(uint32_t f)
@@ -1058,7 +1166,7 @@ static void *radio_tx(void *arg)
         ok = rf_write(p, sym, m17_tx_stream(&tx, &s.lsf, s.meta, s.meta_n, sym), &under);
         while (ok) {
             uint8_t f[16];
-            bool last = atomic_load(&tx_stop) || quit, have;
+            bool last = atomic_load(&tx_stop) || quit || m17_tx_full(&tx), have;
 
             atomic_store(&beat_tx, now_s());
             if (now_s() != last_stat) { /* the menu hears from us during TX too */
@@ -1537,20 +1645,24 @@ static void usage(const char *p)
             "      -P a power level in W (0.1 0.2 0.5 1 2 5, rf: tx_levels), -M ignored\n"
             "      (stdin: power W)\n"
             "      (dB), -G no receive AGC\n"
+            "  -K  a new signing key pair for the source callsign: the private key\n"
+            "      into " SIGN_KEY " (root only), the public one into\n"
+            "      " SIGN_KEYS "; prints CALLSIGN X||Y. -k prints it again\n"
             "  -v  more in the log\n",
             p, p, p, p);
 }
 
 int main(int argc, char **argv)
 {
-    struct m17_rx_cb cb = { on_fields, on_voice, on_call };
+    struct m17_rx_cb cb = { on_fields, on_voice, on_call, on_sig };
     const char *rec = NULL, *wav = NULL;
     pthread_t rt, st, tt;
     int c;
 
     bool cal = false;
+    char keyop = 0; /* -K a new signing key, -k its public key */
 
-    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRLf:x:l:p:A:M:P:d:G")) != -1) {
+    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRLf:x:l:p:A:M:P:d:GKk")) != -1) {
         switch (c) {
         case 'o': {
             float re = 0, im = 0;
@@ -1576,8 +1688,26 @@ int main(int argc, char **argv)
         case 'P': txw = (float)atof(optarg); break;
         case 'd': rad.dac = atoi(optarg); break;
         case 'G': rad.noagc = true; break;
+        case 'K': keyop = 'K'; break;
+        case 'k': keyop = 'k'; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }
+    }
+    if (keyop) {
+        /* the signing key: a new pair for the source callsign, or the
+         * public key of the one there is */
+        char pub[129], v[64], src[10];
+
+        snprintf(src, sizeof(src), "%s", cfg.src);
+        if (yaml_get("channels.vfo_0.extra.src", v, sizeof(v)) && *v)
+            snprintf(src, sizeof(src), "%.9s", v);
+        if (keyop == 'K' ? sign_keygen(src, pub) : sign_pub_own(pub)) {
+            fprintf(stderr, "linht-m17: %s\n", keyop == 'K' ? "could not write the key files" :
+                                                             "no key in " SIGN_KEY);
+            return 1;
+        }
+        printf("%s %s\n", src, pub);
+        return 0;
     }
     if (m17_rx_init(&rx, &cb, NULL) || m17_tx_init(&tx, cfg.dc)) {
         say("M17", "out of memory");
