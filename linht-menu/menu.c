@@ -378,6 +378,7 @@ static struct {
      * window, FM and M17 0.1..5, TETRA and SSB 0.1..2 (2: their top) */
     float fm_w, m17_w, tetra_w, ssb_w;
     bool tx_cal_ok; /* rf: calibrated: true, the TX DC of CAL 1 */
+    bool gnss_on;   /* gnss: enabled, the header's satellite icon only then */
     long m17_freq;
     int disp_timeout;
     int ssb_lo, ssb_hi; /* USB/LSB audio filter, Hz */
@@ -495,6 +496,11 @@ static void load_settings(void)
         cfg.iq_tx[0] = '\0';
     cal_tables_load(&ctab, SETTINGS_FILE);
     tz_apply((int)lround(yaml_num(t, "timezone", 0)));
+    {
+        char *gb = t ? yaml_block(t, "gnss") : NULL, gv[8];
+        cfg.gnss_on = gb && yaml_first(gb, "enabled", gv, sizeof(gv)) && !strcmp(gv, "true");
+        free(gb);
+    }
     {
         char *mb = t ? yaml_block(t, "m17") : NULL;
         char *tb = t ? yaml_block(t, "tetra") : NULL;
@@ -1708,7 +1714,8 @@ static void header(const char *title)
     ctext(0, C_TXT, clk);
 
     int bx = 158;
-    if (chg.ok) {
+    /* chargerd has no estimate yet (NaN) right after its start */
+    if (chg.ok && !isnan(chg.soc)) {
         snprintf(b, sizeof(b), "%.0f%%", chg.soc);
         rtext(bx, 0, batt_col(chg.soc), b);
         bx -= FW * (int)strlen(b);
@@ -1716,8 +1723,10 @@ static void header(const char *title)
         rtext(bx, 0, C_DIM, "--");
         bx -= 2 * FW;
     }
-    /* no icon while GNSS is off (standby) */
-    if (gns.ok && !strcmp(gns.power, "standby"))
+    /* no icon while GNSS is off: in the settings (gnssd reports "on" for
+     * a moment after its start, until the receiver is in standby), or in
+     * standby */
+    if (!cfg.gnss_on || (gns.ok && !strcmp(gns.power, "standby")))
         return;
     Color sc = !gns.ok || !strcmp(gns.power, "off") ? C_DIM : gnss_fix() ? C_OK : C_WARN;
     int sx = bx - 3 - 10;
@@ -1808,7 +1817,7 @@ static void cell_status(int i, char *s, size_t n, Color *c)
         *c = C_VAL;
         break;
     case 8:
-        if (chg.ok) {
+        if (chg.ok && !isnan(chg.soc)) {
             snprintf(s, n, "%.0f%%", chg.soc);
             *c = batt_col(chg.soc);
         } else {
@@ -2279,6 +2288,7 @@ static void setup_save(void)
         ok &= yaml_set_sub("gnss", "enabled", su.gnss ? "true" : "false",
                            "#GNSS receiver on, false keeps it in standby") == 0;
         gnss_power(su.gnss);
+        cfg.gnss_on = su.gnss;
     }
     if (su.disp != su.disp0) {
         snprintf(v, sizeof(v), "%d", su_disp[su.disp]);
@@ -5222,7 +5232,10 @@ static void draw_power(void)
     if (!chg.ok) {
         kv(0, false, "Charger", C_BAD, "no chargerd");
     } else {
-        kv(0, false, "Battery", C_VAL, "%.2f V %4.0f%%", chg.bv, chg.soc);
+        if (isnan(chg.soc))
+            kv(0, false, "Battery", C_VAL, "%.2f V   --", chg.bv);
+        else
+            kv(0, false, "Battery", C_VAL, "%.2f V %4.0f%%", chg.bv, chg.soc);
         kv(1, false, "Bat current", C_VAL, "%+.2f A", chg.bi);
         if (chg.usb)
             kv(2, false, "USB in", C_VAL, "%.2f V %.2f A", chg.uv, chg.ui);
