@@ -2,3 +2,9 @@
 	path = linht-m17/codec2-mod
 	url = https://github.com/M17-Project/Codec2-mod
 	branch = split-no-doubles
+[submodule "linht-m17/micro-ecc"]
+	path = linht-m17/micro-ecc
+	url = https://github.com/M17-Project/micro-ecc
+[submodule "linht-m17/sha-2"]
+	path = linht-m17/sha-2
+	url = https://github.com/amosnier/sha-2
