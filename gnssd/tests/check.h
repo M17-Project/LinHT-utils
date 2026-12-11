@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd tests: minimal check macros
 
 #ifndef GNSSD_CHECK_H

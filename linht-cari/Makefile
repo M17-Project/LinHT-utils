@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-cari, builds on the LinHT (zeromq, alsa, libsx1255, liblinht-ctrl,
 # libsystemd in the image). The TX correction (DC, DPD) is that of linht-tetra.
 CC ?= gcc

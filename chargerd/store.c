@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: state file and cycle log in the state directory
 
 #include <errno.h>

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: one poll of the charger, without D-Bus
 
 #include <errno.h>

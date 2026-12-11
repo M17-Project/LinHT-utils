@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef LINHT_SETTINGS
 #define LINHT_SETTINGS
 

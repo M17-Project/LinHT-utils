@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * GPIO control - flashlight
  * MX93_PAD_GPIO_IO18__GPIO2_IO18

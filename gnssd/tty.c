@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: the receiver UART and the RESET_N line
 
 #include <errno.h>

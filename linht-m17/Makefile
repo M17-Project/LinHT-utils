@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-m17, builds on the LinHT (libm17, zeromq, alsa, systemd, libsx1255,
 # liblinht-ctrl in the image).
 # Codec2 is Codec2-mod (split-no-doubles), a submodule compiled in.

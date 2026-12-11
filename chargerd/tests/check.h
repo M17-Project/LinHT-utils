@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd tests: minimal check macros
 
 #ifndef CHARGERD_CHECK_H

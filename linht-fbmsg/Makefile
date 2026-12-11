@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-fbmsg, builds on the LinHT or with the SDK
 CC ?= gcc
 CFLAGS ?= -O2 -g -Wall -Wextra

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: receiver state, commands and the NMEA watchdog. No D-Bus
 // and no file descriptors here: the daemon passes the I/O in core_ops, the
 // unit tests pass a fake receiver.

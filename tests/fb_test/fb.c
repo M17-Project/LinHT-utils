@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Simple key scan app with framebuffer access.
  * Includes sample ISS pass skyplot.

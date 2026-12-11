@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: NMEA 0183 parser for the Quectel LG77L
 //
 // Sentences: RMC, GGA, GSA, GSV, ZDA, TXT (ANTSTATUS) and the proprietary

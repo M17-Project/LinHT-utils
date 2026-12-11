@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // Build with gcc sx1255-spi.c -o sx1255-spi -lm -lsx1255
 
 #include <stdio.h>

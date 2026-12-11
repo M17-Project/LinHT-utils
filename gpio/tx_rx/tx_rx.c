@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * GPIO control - TX/RX RF switch
  * MX93_PAD_GPIO_IO15__GPIO2_IO15

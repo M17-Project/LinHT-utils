@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: charger state machine and quiet leases. No I/O.
 
 #include <math.h>

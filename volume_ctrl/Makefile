@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-volume-ctrl, builds on the LinHT (alsa in the image).
 CC ?= gcc
 CFLAGS ?= -O2 -g -Wall -Wextra

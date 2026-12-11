@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-menu: builds on the LinHT (gcc, raylib, libsystemd, libsx1255,
 # liblinht-ctrl and openacelp are in the image).
 CC ?= gcc

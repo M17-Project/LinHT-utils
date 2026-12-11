@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: configuration file /etc/linht/gnssd.conf
 
 #ifndef GNSSD_CONFIG_H

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <stdio.h>
 #include "../../rxagc/rx_level.h" /* the level for the AGC of the chip holder */
 #include <stdint.h>

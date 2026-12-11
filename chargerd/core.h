@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: one poll of the charger. Reads the chip, runs the policy
 // and the telemetry and writes the wanted bits back. No D-Bus here, so the
 // unit tests can drive it with a fake chip.

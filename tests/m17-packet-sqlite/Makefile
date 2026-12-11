@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 optim = -O2 -mcpu=cortex-a55 -mtune=cortex-a55 -ftree-vectorize
 warnings = -Wall -Wextra
 libs = -lm -lm17 -llinht-ctrl -lsqlite3 -lzmq

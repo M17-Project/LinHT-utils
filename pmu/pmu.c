@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "pmu.h"
 
 static bool elapsed(uint32_t now, uint32_t since, uint32_t duration)

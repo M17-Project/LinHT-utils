@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: TI BQ25792 register access (data sheet SLUSDG1B)
 //
 // This is the only file that knows the register map. The I2C transfers go

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd tests: recorded NMEA
 
 #ifndef GNSSD_FIXTURES_H

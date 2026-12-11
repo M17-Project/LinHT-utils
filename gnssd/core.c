@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: receiver state, commands and the NMEA watchdog
 
 #include <errno.h>

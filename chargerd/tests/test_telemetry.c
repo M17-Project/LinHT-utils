@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd tests: averages, energy counter, SoC and capacity learning
 
 #include <math.h>

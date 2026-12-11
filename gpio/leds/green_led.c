@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * GPIO control - green LED
  * MX93_PAD_GPIO_IO04__GPIO2_IO04

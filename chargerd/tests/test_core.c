@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd tests: the poll against a fake chip (register logic,
 // watchdog, quiet, USB plug events, chip errors, stop)
 
