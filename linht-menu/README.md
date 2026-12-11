@@ -1,0 +1,116 @@
+# linht-menu
+
+The main menu of the LinHT, started at boot. It draws on the 160x128
+display with raylib (DRM), reads the keypad, runs the radio modes and the
+calibration as child programs and keeps the settings in
+`/usr/share/linht/settings.yaml`.
+
+The look follows the FART field UI: the Terminus 6x12 bitmap font
+(`font6x12.h`, Latin-1, Latin Extended-A and Cyrillic in
+`font6x12_ext.h`), a 9-colour palette, a 12 px header (callsign, clock,
+GNSS, battery) and a 12 px footer with the key hints.
+
+## Keys
+
+Arrows move, 1..9 open a cell directly, ENT opens, ESC goes back. The
+first key after the display went dark only lights it. Text is typed with
+T9 (`#` switches the mode).
+
+## Main menu
+
+| Cell | |
+|---|---|
+| 1 RADIO | the radio modes, see below |
+| 2 FART | not yet |
+| 3 MSG | the M17 SMS and TETRA SDS received and sent, `/var/lib/linht/messages.db` |
+| 4 GNSS | the receiver, fix, position and altitude, from linht-gnssd |
+| 5 SPECTR | a spectrum and waterfall over 500, 250 or 125 kHz |
+| 6 APRS | not yet |
+| 7 SETUP | the settings below |
+| 8 SYSTEM | image version, kernel, uptime, CPU, free memory and storage, USB network |
+| 9 POWER | battery, charger, USB input, from linht-chargerd |
+| SATS | amateur satellite passes from `/var/lib/linht/tle.txt` (`linht-tle-fetch` updates it) |
+| CARI | the radio as a CARI 2.1 slave for a master on the network (linht-cari) |
+
+The header shows the satellite icon only when GNSS is on in Setup, and
+`--` for the battery until linht-chargerd has a value.
+
+## Radio modes
+
+| Mode | Program | |
+|---|---|---|
+| FM, AM, USB, LSB | `linht-analog` | AM receives only |
+| M17 | `linht-m17 -R` | voice, SMS (`#`), stream signing |
+| TETRA DMO, TETRA TMO | `linht-tetra` | voice, SDS (`#`) |
+
+All of them open `hw:SX1255` themselves, so `linht-zmq-proxy` is stopped
+while they run. The menu sends one command a line on their stdin (`ptt 1`,
+`freq HZ`, `power W` and others) and reads one event a line on their
+stdout (`CALL`, `TEXT`, `SIG`, `TX on` and others): see the READMEs of the
+programs.
+
+On a mode screen: up and down tune by the step, left and right change the
+step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
+420 to 450 MHz). `*` opens the settings window of the mode:
+
+- FM SET: width, squelch, repeater shift, RX and TX tone (CTCSS, DCS),
+  TX power, pre- and de-emphasis, microphone gain. The side button sends
+  1750 Hz.
+- M17 SET: CAN, destination, META (none, text, GNSS), META text, TX
+  power, signing on or off, New key (ENT twice: a new key replaces the
+  one others trust).
+- TETRA SET: MCC, MNC, colour code, own ISSI, group, TMO timeslot, TX
+  power.
+- USB and LSB have no window: `*` steps through the low and high edge of
+  the audio filter and the TX power, left and right change it, ESC undoes.
+
+Each mode keeps its own TX power level (see linht-cal and `caltab.h`).
+The M17 screen shows the result of a signed call in its last row.
+
+## Setup
+
+Display off after, display brightness, keypad light, keypad brightness,
+RX AGC, GNSS (the receiver on or in standby), time from GNSS, time zone,
+QTH (Maidenhead locator), QTH altitude, and Calibration (see
+`../linht-cal/README.md`). ESC saves.
+
+## Files
+
+| File | |
+|---|---|
+| `/usr/share/linht/settings.yaml` | `settings:` blocks `fm`, `ssb`, `m17`, `display`, `keyboard`, `gnss`, `qth`, `rx_agc`, `rf` (the calibration), `timezone`, the `tetra:` section and `channels.vfo_0.extra` (CAN, destination, META, signed) |
+| `/var/lib/linht/menu-state` | the frequency of each mode and the last mode |
+| `/var/lib/linht/messages.db` | the messages (SQLite) |
+| `/var/lib/linht/m17-meta-text` | the M17 META text |
+| `/var/lib/linht/tle.txt` | the TLEs of SATS |
+
+The menu writes a setting in place: the other lines, the indentation and
+the comments stay.
+
+## Service
+
+`linht-menu.service` starts the menu as soon as the file systems are up
+and psplash has opened the display, about 2.7 s after the kernel start. It
+does not wait for D-Bus, linht-chargerd or linht-gnssd: the menu asks them
+again every second until they answer, and opens the keypad when it is
+there. Without a display the menu exits with an error and systemd starts
+it again 2 s later. The systemd watchdog (20 s) restarts a menu whose loop
+hangs, and `linht-tx-off` switches the transmitter off whenever the menu
+stops.
+
+`linht-keypad-dark.service` keeps the keypad light off until a program
+lights it. `linht-gui-test-menu.conf` lets the old `gui_test` replace the
+menu and the menu come back when `gui_test` ends.
+
+The display is drawn only when something changes, or once a second for
+the clock and the battery, and not at all while it is dark. This keeps
+the CPU and the SPI traffic, which the receiver can hear, low.
+
+`kill -USR1` makes the next frame a screenshot in `/tmp/linht-menu.png`
+(`linht-screenshot` does that).
+
+## Build
+
+`make` on the LinHT (raylib, libsystemd, SQLite, libsx1255,
+liblinht-ctrl, libpredict, libm17-t9 and ALSA are in the image).
+`make install` also installs `linht-tle-fetch` and the two units.
