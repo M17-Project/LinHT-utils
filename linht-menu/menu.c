@@ -5449,6 +5449,12 @@ int main(void)
 
     SetTraceLogLevel(LOG_WARNING);
     InitWindow(W, H, "linht-menu");
+    if (!IsWindowReady()) {
+        /* no display (yet): a failure, so that systemd starts it again
+         * (Restart=on-failure), not a dark radio */
+        fprintf(stderr, "linht-menu: no display\n");
+        return 1;
+    }
     SetTargetFPS(10);
     font = make_bitmap_font();
     sms_init_as(&tsms, SDS_TEXT_MAX, false, "");

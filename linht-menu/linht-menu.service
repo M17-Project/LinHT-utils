@@ -1,6 +1,14 @@
 [Unit]
 Description=LinHT main menu
-After=linht-chargerd.service linht-gnssd.service
+# As soon as the file systems are up (about 2.6 s after the kernel start),
+# not after D-Bus, linht-chargerd and linht-gnssd (4.4 s): the menu shows
+# "--" and asks them again every second until they answer, and it opens
+# the keypad when it is there. Earlier, right after the root remount, the
+# display was not usable yet (no DRM connector, 2026-12-11).
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service
+Conflicts=shutdown.target
+Before=shutdown.target
 Conflicts=linht-gui-test.service
 
 [Service]
