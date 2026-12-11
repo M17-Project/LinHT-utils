@@ -9,6 +9,14 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
   `dem.c` is the demodulator. These three have no hardware in them.
 - Without a matching entry in `tx_cal.yaml` the transmitter works with half
   the amplitude and no correction.
+- Power levels (option -w W, or `power W` on stdin): 0.1, 0.2, 0.5, 1 and
+  2 W of average power, 2 and 5 give the top level of 1.2 W. Each level is
+  a mixer gain and peak amplitude from `rf: tx_levels_lin` in
+  settings.yaml (or the defaults of `../linht-cal/caltab.h`) with its own
+  entry in `tx_cal.yaml`. Measured on 2026-12-08 with an SHA851A at 435
+  MHz, adjacent channel power -53 to -56 dBc at every level. Above 1.2 W
+  the PA leaves its linear range (1.5 W gave -48 dBc). CAL 4 makes the
+  entries of the levels on a unit that does not have them yet.
 - Before each transmission the LO leakage is measured in the SX1255's own
   RF loopback, with the board PA off, and the correction from `tx_cal.yaml`
   is improved (about 0.35 s, option -K skips it). On the bench the carrier

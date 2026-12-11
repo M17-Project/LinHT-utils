@@ -10,6 +10,7 @@ program such as `/usr/bin/linht-m17`.
 ```
 linht-m17 [-o DC] [-S SRC] [-D DST] [-C CAN] [-a AUDIO] [-v]
 linht-m17 -r IQ.raw [-w AUDIO.s16] [-v]
+linht-m17 -K | -k
 ```
 
 - `-o` DC correction of the transmitter, as `0.0430+0.0310j`
@@ -19,13 +20,21 @@ linht-m17 -r IQ.raw [-w AUDIO.s16] [-v]
 - `-r` decode a recording (int32 I/Q at 125 kS/s) without the radio,
   `-w` writes its audio (16-bit, 8 kHz, mono)
 - `-v` lock and EOT details in the log
+- `-K` makes a new signing key pair for the source callsign (see Stream
+  signatures below) and prints `CALLSIGN X||Y`, `-k` prints the public
+  key of the key there is
 
 ## Radio mode (`-R`), for linht-menu
 
 ```
 linht-m17 -R [-f HZ] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC] [-G]
-             [-o DC] [-S SRC]
+             [-o DC] [-S SRC] [-P W]
 ```
+
+`-P` is the transmit power level in W: 0.1, 0.2, 0.5, 1, 2 or 5 (5 gives
+about 4.5 W). The mixer gain and the amplitude of each level come from
+`rf: tx_levels` in `settings.yaml`, or the defaults of
+`../linht-cal/caltab.h`, `-M` is then ignored.
 
 As `linht-tetra`: the SX1255, `hw:SX1255` and the transmit chain belong
 to `linht-m17`, without `zmq_proxy`. The menu sends one command a line on
@@ -36,6 +45,7 @@ stdin and reads one event a line on stdout.
 | `ptt 1`, `ptt 0` | voice transmission on, off |
 | `sms DST TEXT` | an SMS to the callsign DST |
 | `freq HZ` | tune, 356 to 511.999969 MHz |
+| `power W` | the power level from the next transmission on |
 | `quit` | |
 
 | Events | |
@@ -44,6 +54,8 @@ stdin and reads one event a line on stdout.
 | `STAT level DBFS`, `STAT tx S s` | once a second |
 | `CALL SRC > DST CAN N`, `END FRAMES` | a call starts, ends |
 | `TEXT SRC > DST TEXT` | an SMS came |
+| `SIG RESULT SIGNER DST TIME CHECK WARN` | the signature of a signed call, before its `END` |
+| `SET power W mixer DB scale S` | a new power level |
 | `TX on`, `TX off ...`, `SENT ok` or `SENT FAILED` | transmitting |
 | `ERR ...` | |
 
@@ -82,6 +94,54 @@ correction. The preamble and the LSF go out at once, then a frame every
 40 ms, 30 to 70 ms ahead of what `zmq_proxy` plays, so the last frame and
 the EOT fit in the sustain time (`tx_sust`, 120 ms).
 
+## Stream signatures
+
+As in the M17 specification 2.2.0, section Digital Signatures: ECDSA
+over secp256r1 (NIST P-256), the stream hash is SHA-256 over the tag
+`M17-SIG-v2` and the frame number and payload of every frame, up to the
+Authentication Frame. `m17sig.c` and `m17sig.h` are the same files as in
+gr-m17 (MIT licence), micro-ecc and sha-2 are submodules at the commits
+gr-m17 uses.
+
+| File | |
+|---|---|
+| `/var/lib/linht/m17-sign.key` | the private key, 64 hex characters, root only (0600) |
+| `/var/lib/linht/m17-keys` | the public keys this radio trusts, a line each: `CALLSIGN X\|\|Y` (128 hex characters), `#` starts a comment |
+
+`linht-m17 -K` makes the key pair and puts its own public key into
+`m17-keys`. The public keys of other stations are added there by hand:
+the specification leaves their distribution open. The menu makes the key
+with M17 SET, New key (ENT twice, a new key replaces the one others
+trust).
+
+Transmitting: with `signed: true` in `channels.vfo_0.extra` and a key,
+the LSF has the Signed Stream bit, the last voice frame goes out without
+the end of transmission bit, then the Authentication Frame (FN `7FFB`:
+signer, destination, seconds since 2020-01-01 UTC), the 4 frames with the
+signature `r||s` (FN `7FFC`, `7FFD`, `7FFE`, `FFFF`, the last with the
+end bit) and the EOT. Each signature uses a fresh random k. Without a key
+the stream goes out unsigned with `ERR signing: no key`. A signed stream
+ends itself before its frame number would reach `7FFB` (about 21
+minutes).
+
+Receiving: the hash runs from FN 0, the Authentication Frame and the
+signature frames are muted. At the end of a signed call `SIG` reports:
+
+- `valid`, `invalid`: checked with the signer's key from `m17-keys`
+- `unknown`: no key for the signer
+- `missing`: the call ended before all 4 signature frames
+- `unverified`: a late entry, a lost frame or one with errors, it cannot
+  be checked
+
+The timestamp is checked only against GNSS time (`TimeValid` of
+linht-gnssd): within 300 s it is `fresh`, else `old`, a hash seen again
+in that window is a `replay`. Without GNSS time it is `untimed`. `WARN`
+is `signer` when the signer is not the originator of the call
+(Callsign Field 1 of Extended Callsign Data, else SRC).
+
+Tested with the test vector of the specification and on air against
+gr-m17, in both directions.
+
 ## Receiving
 
 125 kS/s, channel filter 6 kHz and /10, DC block, FM discriminator, then
@@ -97,6 +157,9 @@ frame), which keeps noise out. Then every frame the syncword is checked
 one sample early, on time and one sample late, which follows the symbol
 clock of the other radio. A new lock is lost at the first missed
 syncword, a confirmed one at the fifth missed in a row, and at an EOT.
-A call starts with a valid LSF, or with one put together from the LICH
+After a syncword that does not match well enough the kind of frame is
+taken from the best fit when it is clear (correlation 0.8 or more), so
+the stream frame right after an LSF (FN 0) is not decoded as a second
+LSF. A call starts with a valid LSF, or with one put together from the LICH
 (late entry). Its audio is played only then, and only frames with a
 Viterbi error up to 30.
