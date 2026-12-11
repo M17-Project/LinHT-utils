@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: D-Bus interface org.m17project.linht.Charger1
 
 #include <errno.h>

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: NMEA pass-through for gpsd, the FART field logger and
 // other readers. The daemon owns the UART, the readers get a copy of every
 // valid sentence:

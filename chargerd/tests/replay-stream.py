@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Polls for tests/replay from logged battery data, one line per second:
 "now wall vbat ibat valid discharging charging full_event".
 

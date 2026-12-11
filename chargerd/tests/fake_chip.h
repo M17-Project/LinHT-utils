@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd tests: a fake BQ25792 behind struct bq_io
 //
 // Models what the daemon depends on: the 40 s watchdog and the bits it

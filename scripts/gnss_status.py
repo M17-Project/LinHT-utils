@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Live LG77L GNSS monitor for LinHT Rev C, Python 3 standard library only.
 
 Examples (on LinHT):

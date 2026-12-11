@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LinHT Rev C BQ25792 diagnostics; Python 3 standard library only.
 
 Run as root: python3 bq25792_status.py [--watch 2] [--json]

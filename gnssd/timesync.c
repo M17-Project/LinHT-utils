@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: system clock and battery-backed RTC from GNSS
 //
 // Without the 1PPS line the time comes from the NMEA second boundary. The

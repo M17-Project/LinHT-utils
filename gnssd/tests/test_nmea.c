@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd tests: NMEA parser and snapshot
 
 #include <math.h>

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-analog, builds on the LinHT (alsa, libsx1255, liblinht-ctrl in the image).
 # The filters and resamplers are those of linht-m17, the TX correction (DC,
 # DPD) for SSB that of linht-tetra.

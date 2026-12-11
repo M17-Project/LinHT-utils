@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: replay of logged battery data through the telemetry.
 //
 //   tests/replay-stream.py cycles cycles.jsonl | tests/replay [VREG]

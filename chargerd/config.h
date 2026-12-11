@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: configuration file /etc/linht/chargerd.conf
 
 #ifndef CHARGERD_CONFIG_H

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * linht-tx-off: turn the LinHT transmitter off, whoever left it on.
  *

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 TARGET ?= attiny826
 COM_PORT ?= /dev/ttyUSB0
 UPDI_BAUD ?= 125k

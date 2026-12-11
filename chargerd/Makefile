@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-chargerd: BQ25792 charger daemon for LinHT
 #
 #   make            the daemon (needs libsystemd)

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Run: python3 -m unittest discover -s scripts/tests -p 'test_bq25792_status.py'."""
 import importlib.util
 from pathlib import Path

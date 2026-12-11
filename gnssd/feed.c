@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: NMEA pass-through, a pty and a unix socket
 
 #define _GNU_SOURCE

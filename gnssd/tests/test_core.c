@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd tests: core with a fake receiver
 
 #include <errno.h>

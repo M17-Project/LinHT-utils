@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-gnssd: Quectel LG77L GNSS daemon for LinHT
 #
 #   make            the daemon (needs libsystemd)

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Parser regression tests and real pseudo-terminal I/O/cleanup checks."""
 import importlib.util
 from pathlib import Path

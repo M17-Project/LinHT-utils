@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # linht-cal, builds on the LinHT (alsa, libsx1255, liblinht-ctrl, libsystemd
 # in the image). caltab.h, the tables it measures, is used by the others.
 CC ?= gcc

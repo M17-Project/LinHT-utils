@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-gnssd: D-Bus interface org.m17project.linht.Gnss1
 
 #ifndef GNSSD_DBUS_H

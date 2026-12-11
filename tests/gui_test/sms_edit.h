@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // Text entry with the LinHT keypad: multi-tap (Abc, abc, ABC), digits and T9.
 // No display and no radio code in here, so that it can be tested on a PC.
 #ifndef SMS_EDIT_H

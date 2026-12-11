@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef F_CPU
 #define F_CPU 1000000UL
 #endif

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // linht-chargerd: averages, energy counter, state of charge and capacity
 // learning. No I/O.
 
