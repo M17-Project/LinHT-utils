@@ -3110,6 +3110,13 @@ static void cal_save(void)
 
     if (cal.what == CAL_FREQ) {
         char v[16];
+        /* nothing measured (no DVB-T signal) and nothing set by hand: the
+         * last calibration stays, its temperature too */
+        if (!cal.fmeas && cal.fc == (int)lround(cfg.freq_corr * 100)) {
+            say("unchanged");
+            cal.what = CAL_NONE;
+            return;
+        }
         snprintf(v, sizeof(v), "%.2f", cal.fc / 100.0);
         ok = yaml_set_sub("rf", "freq_corr", v, "#reference frequency correction, ppm") == 0;
         /* measured: the temperature then (the charger's die, near the TCXO),
