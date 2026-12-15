@@ -15,7 +15,7 @@
  *   CARI (0)    linht-cari, the radio as a CARI 2.1 slave for a master on
  *               the network (the I/Q streams over ZeroMQ), its status lines.
  *   All of them open hw:SX1255 themselves, so linht-zmq-proxy is stopped
- *   while they run. MSG still opens the message list of gui_test.
+ *   while they run.
  *
  * POWER and SYSTEM are pages of the menu, refreshed once a second.
  */
@@ -469,7 +469,9 @@ static void load_settings(void)
     snprintf(cfg.call, sizeof(cfg.call), "LinHT");
     if (t) {
         char v[32];
-        if (yaml_first(t, "src", v, sizeof(v)) && v[0])
+        /* the station's callsign, or the M17 source of older settings */
+        if ((yaml_first(t, "callsign", v, sizeof(v)) && v[0]) ||
+            (yaml_first(t, "src", v, sizeof(v)) && v[0]))
             snprintf(cfg.call, sizeof(cfg.call), "%s", v);
     }
     cfg.freq_corr = yaml_num(t, "freq_corr", 0);
@@ -2165,7 +2167,7 @@ static void draw_spec(void)
  * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
  * setting at its start.
  */
-enum { SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ, SU_QTH, SU_ALT,
+enum { SU_CALL, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ, SU_QTH, SU_ALT,
        SU_CAL, SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
 static const int su_bright[] = { 32, 64, 128, 192, 255 };
@@ -2178,13 +2180,16 @@ static struct {
     int sel;
     bool tsync, tsync0;          /* the clock and RTC set from GNSS (gnss: time_sync) */
     char ppm_entry[12];          /* a number being typed (the altitude) */
+    char call[10], call0[10];    /* the station's callsign */
     char loc[10], loc0[10];      /* QTH locator */
     int dbright, dbright0;       /* display brightness, index into su_bright */
     int tz, tz0;                 /* time zone, hours from UTC */
     int alt, alt0;               /* QTH altitude, m */
 } su;
 
-static void qth_edit(void); /* the locator in the text editor, below */
+static void qth_edit(void);  /* the locator in the text editor, below */
+static void call_edit(void); /* the callsign */
+static bool mset_key(const char *opt);
 
 /* Maidenhead locator of 4, 6 or 8 characters */
 static bool loc_valid(const char *l)
@@ -2239,6 +2244,8 @@ static void setup_open(void)
     char *d = t ? yaml_block(t, "display") : NULL;
     char *k = t ? yaml_block(t, "keyboard") : NULL;
 
+    snprintf(su.call, sizeof(su.call), "%.9s", cfg.call);
+    memcpy(su.call0, su.call, sizeof(su.call));
     su.gnss = g && yaml_first(g, "enabled", v, sizeof(v)) && !strcmp(v, "true");
     /* on unless switched off, as linht-gnssd reads it */
     su.tsync = su.tsync0 = !(g && yaml_first(g, "time_sync", v, sizeof(v)) && strcmp(v, "true"));
@@ -2298,6 +2305,16 @@ static void setup_save(void)
     char v[16];
     bool ok = true;
 
+    if (strcmp(su.call, su.call0)) {
+        snprintf(v, sizeof(v), "\"%s\"", su.call);
+        if (yaml_set("settings", "callsign", v,
+                     "#station callsign, for all modes, up to 9 characters") == 0) {
+            snprintf(cfg.call, sizeof(cfg.call), "%s", su.call);
+            mset_key("-U"); /* the own M17 key under the new callsign, if there is one */
+        } else {
+            ok = false;
+        }
+    }
     if (su.gnss != su.gnss0) {
         ok &= yaml_set_sub("gnss", "enabled", su.gnss ? "true" : "false",
                            "#GNSS receiver on, false keeps it in standby") == 0;
@@ -2372,6 +2389,7 @@ static void setup_save(void)
     lcd_backlight(true);
     if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0 ||
         su.agc != su.agc0 || su.tsync != su.tsync0 || strcmp(su.loc, su.loc0) ||
+        strcmp(su.call, su.call0) ||
         su.dbright != su.dbright0 || su.alt != su.alt0 || su.tz != su.tz0)
         say(ok ? "saved" : "saving failed");
 }
@@ -2408,6 +2426,10 @@ static void keys_setup(enum key k)
                 say("-500..9000 m");
             su.ppm_entry[0] = '\0';
         }
+        return;
+    }
+    if (k == K_ENT && su.sel == SU_CALL) {
+        call_edit();
         return;
     }
     if (k == K_ENT && su.sel == SU_QTH) {
@@ -2472,6 +2494,7 @@ static void draw_setup(void)
     bool typing = su.ppm_entry[0] != '\0';
 
     header("SETUP");
+    su_row(SU_CALL, "Callsign", C_VAL, "%s", su.call);
     su_row(SU_GNSS, "GNSS", su.gnss ? C_OK : C_DIM, "%s", su.gnss ? "on" : "off");
     if (su_disp[su.disp])
         su_row(SU_DISP, "Display off after", C_VAL, "%d s", su_disp[su.disp]);
@@ -2496,6 +2519,7 @@ static void draw_setup(void)
            su.sel == SU_TSYNC && !su.gnss ? "needs GNSS on  ESC save" :
            su.sel == SU_ALT ? "</> 10 m  ENT type  ESC save" :
            su.sel == SU_TZ ? "</> 1 h, no DST  ESC save" :
+           su.sel == SU_CALL ? "ENT edit  ESC save" :
            su.sel == SU_QTH ? "ENT locator  ESC save" :
            su.sel == SU_CAL ? "ENT show  ESC save" : "</> change  ESC save", NULL);
 }
@@ -4458,8 +4482,15 @@ static struct {
     double armed;  /* New key: the first ENT, the second within 3 s */
 } mset;
 static sms_edit_t medit;
-static enum { ME_DST, ME_TEXT, ME_TO, ME_QTH } medit_for;
+static enum { ME_DST, ME_TEXT, ME_TO, ME_QTH, ME_CALL } medit_for;
 static char m17_to[10]; /* destination of the SMS being sent */
+
+static void call_edit(void)
+{
+    sms_init_as(&medit, 9, true, su.call);
+    medit_for = ME_CALL;
+    scr = S_MEDIT;
+}
 
 static void qth_edit(void)
 {
@@ -4900,7 +4931,8 @@ static void keys_medit(enum key k)
         return;
     }
     if (k == K_ESC) { /* not taken */
-        scr = medit_for == ME_TO ? S_TSEND : medit_for == ME_QTH ? S_SETUP : S_MSET;
+        scr = medit_for == ME_TO ? S_TSEND :
+              medit_for == ME_QTH || medit_for == ME_CALL ? S_SETUP : S_MSET;
         return;
     }
     if (k != K_ENT)
@@ -4916,6 +4948,16 @@ static void keys_medit(enum key k)
         for (int i = 0; l[i]; i++)
             l[i] = (char)(i >= 4 && i < 6 ? tolower((unsigned char)l[i]) : toupper((unsigned char)l[i]));
         snprintf(su.loc, sizeof(su.loc), "%.8s", l);
+        scr = S_SETUP;
+        return;
+    }
+    if (medit_for == ME_CALL) {
+        /* a station, not @ALL or a #group */
+        if (!isalnum((unsigned char)medit.text[0]) || !sms_call_valid(medit.text)) {
+            say("not a callsign");
+            return;
+        }
+        snprintf(su.call, sizeof(su.call), "%.9s", medit.text);
         scr = S_SETUP;
         return;
     }
@@ -4936,7 +4978,8 @@ static void draw_medit(void)
 {
     char v[SMS_MAX + SMS_WORD_MAX + 1], n[16];
 
-    header(medit_for == ME_TEXT ? "META TEXT" : medit_for == ME_QTH ? "QTH LOC" : "M17 ADDR");
+    header(medit_for == ME_TEXT ? "META TEXT" : medit_for == ME_QTH ? "QTH LOC" :
+           medit_for == ME_CALL ? "CALLSIGN" : "M17 ADDR");
     snprintf(n, sizeof(n), "%d/%d", (int)strlen(medit.text),
              medit_for == ME_TEXT ? M17_META_MAX : medit_for == ME_QTH ? 8 : 9);
     text(2, 14, C_OK, sms_mode_name(&medit));

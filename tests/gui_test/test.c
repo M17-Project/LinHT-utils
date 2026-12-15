@@ -1946,6 +1946,17 @@ int main(void)
 		fprintf(stderr, "Failed to load: %s\n", cyaml_strerror(err));
 		return -1;
 	}
+	// the station's callsign (settings: callsign) is the M17 source, older
+	// settings files only have the src of the channel. Both strings stay
+	// in conf for cyaml_free
+	if (conf->settings.callsign && conf->settings.callsign[0])
+	{
+		char *src = conf->channels.vfo_0.extra.src;
+		conf->channels.vfo_0.extra.src = conf->settings.callsign;
+		conf->settings.callsign = src;
+	}
+	if (!conf->channels.vfo_0.extra.src)
+		conf->channels.vfo_0.extra.src = strdup("");
 	// the keypad backlight follows the display
 	kbd_backlight_config(conf->settings.keyboard.backlight, conf->settings.keyboard.brightness);
 	lcd_backlight_config(conf->settings.display.brightness);

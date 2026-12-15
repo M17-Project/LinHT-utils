@@ -259,6 +259,18 @@ struct tx_setup {
     int meta_n, kind;
 };
 
+/* the station's callsign: settings: callsign, else the M17 source older
+ * settings files have, else -S */
+static void own_call(char src[10])
+{
+    char v[64];
+
+    snprintf(src, 10, "%.9s", cfg.src);
+    if ((yaml_get("settings.callsign", v, sizeof(v)) && *v) ||
+        (yaml_get("channels.vfo_0.extra.src", v, sizeof(v)) && *v))
+        snprintf(src, 10, "%.9s", v);
+}
+
 /* the LSF and META of the next transmission, from the settings */
 static void setup(struct tx_setup *s, bool stream)
 {
@@ -267,11 +279,9 @@ static void setup(struct tx_setup *s, bool stream)
     uint16_t type;
 
     snprintf(dst, sizeof(dst), "%s", cfg.dst);
-    snprintf(src, sizeof(src), "%s", cfg.src);
+    own_call(src);
     if (yaml_get("channels.vfo_0.extra.dst", v, sizeof(v)) && *v)
         snprintf(dst, sizeof(dst), "%.9s", v);
-    if (yaml_get("channels.vfo_0.extra.src", v, sizeof(v)) && *v)
-        snprintf(src, sizeof(src), "%.9s", v);
     if (yaml_get("channels.vfo_0.extra.can", v, sizeof(v)))
         can = atoi(v) & 15;
     if (yaml_get("channels.vfo_0.extra.meta", v, sizeof(v))) {
@@ -1647,7 +1657,8 @@ static void usage(const char *p)
             "      (dB), -G no receive AGC\n"
             "  -K  a new signing key pair for the source callsign: the private key\n"
             "      into " SIGN_KEY " (root only), the public one into\n"
-            "      " SIGN_KEYS "; prints CALLSIGN X||Y. -k prints it again\n"
+            "      " SIGN_KEYS "; prints CALLSIGN X||Y. -k prints it again,\n"
+            "      -U after a change of the callsign: the own key under the new one\n"
             "  -v  more in the log\n",
             p, p, p, p);
 }
@@ -1660,9 +1671,9 @@ int main(int argc, char **argv)
     int c;
 
     bool cal = false;
-    char keyop = 0; /* -K a new signing key, -k its public key */
+    char keyop = 0; /* -K a new signing key, -k its public key, -U a new callsign */
 
-    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRLf:x:l:p:A:M:P:d:GKk")) != -1) {
+    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRLf:x:l:p:A:M:P:d:GKkU")) != -1) {
         switch (c) {
         case 'o': {
             float re = 0, im = 0;
@@ -1690,20 +1701,23 @@ int main(int argc, char **argv)
         case 'G': rad.noagc = true; break;
         case 'K': keyop = 'K'; break;
         case 'k': keyop = 'k'; break;
+        case 'U': keyop = 'U'; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }
     }
     if (keyop) {
-        /* the signing key: a new pair for the source callsign, or the
-         * public key of the one there is */
-        char pub[129], v[64], src[10];
+        /* the signing key: a new pair for the own callsign, or the public
+         * key of the one there is, with -U put under the own callsign */
+        char pub[129], src[10];
 
-        snprintf(src, sizeof(src), "%s", cfg.src);
-        if (yaml_get("channels.vfo_0.extra.src", v, sizeof(v)) && *v)
-            snprintf(src, sizeof(src), "%.9s", v);
+        own_call(src);
         if (keyop == 'K' ? sign_keygen(src, pub) : sign_pub_own(pub)) {
             fprintf(stderr, "linht-m17: %s\n", keyop == 'K' ? "could not write the key files" :
                                                              "no key in " SIGN_KEY);
+            return 1;
+        }
+        if (keyop == 'U' && sign_pub_put(src, pub)) {
+            fprintf(stderr, "linht-m17: could not write " SIGN_KEYS "\n");
             return 1;
         }
         printf("%s %s\n", src, pub);

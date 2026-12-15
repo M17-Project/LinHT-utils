@@ -10,19 +10,21 @@ program such as `/usr/bin/linht-m17`.
 ```
 linht-m17 [-o DC] [-S SRC] [-D DST] [-C CAN] [-a AUDIO] [-v]
 linht-m17 -r IQ.raw [-w AUDIO.s16] [-v]
-linht-m17 -K | -k
+linht-m17 -K | -k | -U
 ```
 
 - `-o` DC correction of the transmitter, as `0.0430+0.0310j`
 - `-S`, `-D`, `-C` source, destination and CAN, used when `settings.yaml`
-  does not have them
+  does not have them. The source is the station's callsign,
+  `settings: callsign`, or `channels.vfo_0.extra.src` in older files
 - `-a` ALSA device for the microphone and the speaker (`plughw:AUDIO`)
 - `-r` decode a recording (int32 I/Q at 125 kS/s) without the radio,
   `-w` writes its audio (16-bit, 8 kHz, mono)
 - `-v` lock and EOT details in the log
 - `-K` makes a new signing key pair for the source callsign (see Stream
   signatures below) and prints `CALLSIGN X||Y`, `-k` prints the public
-  key of the key there is
+  key of the key there is, `-U` puts it under the new callsign in
+  `m17-keys` after the callsign was changed (Setup in the menu runs it)
 
 ## Radio mode (`-R`), for linht-menu
 

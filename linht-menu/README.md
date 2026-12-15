@@ -69,16 +69,21 @@ The M17 screen shows the result of a signed call in its last row.
 
 ## Setup
 
-Display off after, display brightness, keypad light, keypad brightness,
+Callsign (ENT edits it), display off after, display brightness, keypad light, keypad brightness,
 RX AGC, GNSS (the receiver on or in standby), time from GNSS, time zone,
 QTH (Maidenhead locator), QTH altitude, and Calibration (see
 `../linht-cal/README.md`). ESC saves.
+
+The callsign is the station's, for all modes: `settings: callsign`. The
+header, the M17 source and signer and both boot splashes use it. Settings
+files without it fall back to `channels.vfo_0.extra.src`. When it changes,
+the radio's own M17 public key moves to the new callsign in `m17-keys`.
 
 ## Files
 
 | File | |
 |---|---|
-| `/usr/share/linht/settings.yaml` | `settings:` blocks `fm`, `ssb`, `m17`, `display`, `keyboard`, `gnss`, `qth`, `rx_agc`, `rf` (the calibration), `timezone`, the `tetra:` section and `channels.vfo_0.extra` (CAN, destination, META, signed) |
+| `/usr/share/linht/settings.yaml` | `settings:` blocks `fm`, `ssb`, `m17`, `display`, `keyboard`, `gnss`, `qth`, `rx_agc`, `rf` (the calibration), `callsign`, `timezone`, the `tetra:` section and `channels.vfo_0.extra` (CAN, destination, META, signed) |
 | `/var/lib/linht/menu-state` | the frequency of each mode and the last mode |
 | `/var/lib/linht/messages.db` | the messages (SQLite) |
 | `/var/lib/linht/m17-meta-text` | the M17 META text |

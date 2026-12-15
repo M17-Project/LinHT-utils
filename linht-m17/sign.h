@@ -27,6 +27,9 @@ int sign_pub_find(const char *call, uint8_t pub[64]);
  * public one into SIGN_KEYS under call (replacing an older line of it).
  * pubhex gets X||Y in hex. 0, or -1 with errno or a message on stderr. */
 int sign_keygen(const char *call, char pubhex[129]);
+/* a public key (X||Y in hex) into SIGN_KEYS under call, replacing call's
+ * older line and the line of the same key under another callsign: 0 or -1 */
+int sign_pub_put(const char *call, const char *pubhex);
 /* the public key of the private one in SIGN_KEY, in hex: 0 or -1 */
 int sign_pub_own(char pubhex[129]);
 /* ECDSA verification of the stream hash: true when the signature is good */

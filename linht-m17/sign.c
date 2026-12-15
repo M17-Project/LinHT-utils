@@ -82,10 +82,11 @@ int sign_pub_find(const char *call, uint8_t pub[64])
     return r;
 }
 
-/* SIGN_KEYS without the lines of call, then call's new one */
-static int keys_put(const char *call, const char *pubhex)
+/* the lines of call and of the same key under another callsign go, then
+ * call's new one */
+int sign_pub_put(const char *call, const char *pubhex)
 {
-    char tmp[] = SIGN_KEYS ".tmp", line[256], c[16];
+    char tmp[] = SIGN_KEYS ".tmp", line[256], c[16], h[160];
     FILE *in = fopen(SIGN_KEYS, "r"), *out = fopen(tmp, "w");
 
     if (!out) {
@@ -95,9 +96,13 @@ static int keys_put(const char *call, const char *pubhex)
     }
     if (!in)
         fputs("# M17 public keys this radio trusts: CALLSIGN X||Y (128 hex characters)\n", out);
-    while (in && fgets(line, sizeof(line), in))
-        if (!(sscanf(line, "%15s", c) == 1 && c[0] != '#' && !strcasecmp(c, call)))
-            fputs(line, out);
+    while (in && fgets(line, sizeof(line), in)) {
+        int n = sscanf(line, "%15s %159s", c, h);
+        if (n >= 1 && c[0] != '#' &&
+            (!strcasecmp(c, call) || (n == 2 && !strncasecmp(h, pubhex, 128))))
+            continue;
+        fputs(line, out);
+    }
     if (in)
         fclose(in);
     fprintf(out, "%s %s\n", call, pubhex);
@@ -129,7 +134,7 @@ int sign_keygen(const char *call, char pubhex[129])
     if (rename(tmp, SIGN_KEY))
         return -1;
     tohex(pub, 64, pubhex);
-    return keys_put(call, pubhex);
+    return sign_pub_put(call, pubhex);
 }
 
 int sign_pub_own(char pubhex[129])

@@ -21,6 +21,7 @@ typedef struct
 
 typedef struct
 {
+    char *callsign;
     float timezone;
     ui_t keyboard;
     ui_t display;
@@ -106,6 +107,7 @@ cyaml_schema_field_t rf_fields[] =
 
 cyaml_schema_field_t hw_settings_fields[] =
 {
+	CYAML_FIELD_STRING_PTR("callsign", CYAML_FLAG_POINTER | CYAML_FLAG_OPTIONAL, hw_settings_t, callsign, 0, CYAML_UNLIMITED),
 	CYAML_FIELD_FLOAT("timezone", CYAML_FLAG_DEFAULT, hw_settings_t, timezone),
 	CYAML_FIELD_MAPPING("keyboard", CYAML_FLAG_DEFAULT, hw_settings_t, keyboard, ui_fields),
 	CYAML_FIELD_MAPPING("display", CYAML_FLAG_DEFAULT, hw_settings_t, display, ui_fields),
@@ -137,7 +139,7 @@ cyaml_schema_field_t channel_extra_fields[] =
 	CYAML_FIELD_FLOAT("ctcss_tone", CYAML_FLAG_DEFAULT, channel_extra_t, ctcss_tone),
 	CYAML_FIELD_BOOL("ctcss_tx", CYAML_FLAG_DEFAULT, channel_extra_t, ctcss_tx),
 	CYAML_FIELD_BOOL("ctcss_rx", CYAML_FLAG_DEFAULT, channel_extra_t, ctcss_rx),
-	CYAML_FIELD_STRING_PTR("src", CYAML_FLAG_POINTER, channel_extra_t, src, 0, CYAML_UNLIMITED),
+	CYAML_FIELD_STRING_PTR("src", CYAML_FLAG_POINTER | CYAML_FLAG_OPTIONAL, channel_extra_t, src, 0, CYAML_UNLIMITED),
 	CYAML_FIELD_STRING_PTR("dst", CYAML_FLAG_POINTER, channel_extra_t, dst, 0, CYAML_UNLIMITED),
 	CYAML_FIELD_UINT("can", CYAML_FLAG_DEFAULT, channel_extra_t, can),
 	CYAML_FIELD_BOOL("encrypted", CYAML_FLAG_DEFAULT, channel_extra_t, encrypted),
