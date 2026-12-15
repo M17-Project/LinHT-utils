@@ -23,6 +23,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <ifaddrs.h>
 #include <arpa/inet.h>
 #include <math.h>
@@ -5537,6 +5538,32 @@ static void backlight(bool on)
     lcd_backlight(on);
 }
 
+/* At boot the menu starts next to psplash. raylib only takes a DRM connector
+ * that has an encoder, and that comes with the display's first enable, which
+ * psplash does: wait for it, 3 s at most. */
+static void wait_display(void)
+{
+    for (int i = 0; i < 300; i++) {
+        glob_t g;
+        bool on = false;
+
+        if (glob("/sys/class/drm/card*-*/enabled", 0, NULL, &g) == 0) {
+            for (size_t k = 0; k < g.gl_pathc && !on; k++) {
+                char v[16] = "";
+                FILE *f = fopen(g.gl_pathv[k], "r");
+                if (f) {
+                    on = fgets(v, sizeof(v), f) && !strncmp(v, "enabled", 7);
+                    fclose(f);
+                }
+            }
+            globfree(&g);
+        }
+        if (on)
+            return;
+        usleep(10000);
+    }
+}
+
 int main(void)
 {
     signal(SIGTERM, on_signal);
@@ -5553,6 +5580,7 @@ int main(void)
     refresh_live();
 
     SetTraceLogLevel(LOG_WARNING);
+    wait_display();
     InitWindow(W, H, "linht-menu");
     if (!IsWindowReady()) {
         /* no display (yet): a failure, so that systemd starts it again

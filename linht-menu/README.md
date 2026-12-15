@@ -103,9 +103,11 @@ the comments stay.
 
 ## Service
 
-`linht-menu.service` starts the menu as soon as the file systems are up
-and psplash has opened the display, about 2.7 s after the kernel start. It
-does not wait for D-Bus, linht-chargerd or linht-gnssd: the menu asks them
+`linht-menu.service` starts the menu as soon as the root file system is
+writable, about 1.5 s after the kernel start, and it is on the display
+about 2 s after the kernel start. It starts next to psplash and waits
+itself until that has switched the display on, 3 s at most. It does not
+wait for D-Bus, linht-chargerd or linht-gnssd: the menu asks them
 again every second until they answer, and opens the keypad when it is
 there. Without a display the menu exits with an error and systemd starts
 it again 2 s later. The systemd watchdog (20 s) restarts a menu whose loop
