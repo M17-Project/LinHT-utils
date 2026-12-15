@@ -432,10 +432,14 @@ static struct rx_agc agc;
 /* The system's time zone as settings: timezone asks it (Setup sets both,
  * a whole hour, no DST). Set again at start when they differ: a reflash
  * leaves the image's Universal while a restored settings.yaml keeps +2,
- * and the header showed UTC (2026-12-08). Also TZ for this process. */
-static void tz_apply(int tz)
+ * and the header showed UTC (2026-12-08). The link is made here, as
+ * timedatectl makes it: that one needs D-Bus, which starts after the menu.
+ * Also TZ for this process. */
+static bool tz_apply(int tz)
 {
+    static const char tmp[] = "/etc/.localtime.linht";
     char z[48], cur[256], c[96];
+    bool ok = true;
     ssize_t n;
     const char *zn;
     bool same;
@@ -451,12 +455,17 @@ static void tz_apply(int tz)
     same = !strcmp(zn, z) || (!tz && (!strcmp(zn, "UTC") || !strcmp(zn, "Universal") ||
                                       !strcmp(zn, "Etc/Universal")));
     if (!same) {
-        snprintf(c, sizeof(c), "timedatectl set-timezone %s", z);
-        if (system(c) != 0)
+        snprintf(c, sizeof(c), "/usr/share/zoneinfo/%s", z);
+        ok = access(c, R_OK) == 0;
+        snprintf(c, sizeof(c), "../usr/share/zoneinfo/%s", z);
+        unlink(tmp);
+        ok = ok && symlink(c, tmp) == 0 && rename(tmp, "/etc/localtime") == 0;
+        if (!ok)
             fprintf(stderr, "linht-menu: could not set the time zone %s\n", z);
     }
     setenv("TZ", z, 1);
     tzset();
+    return ok;
 }
 
 static void load_settings(void)
@@ -2382,19 +2391,9 @@ static void setup_save(void)
         ok &= yaml_set_sub("qth", "alt", v, "#observer altitude, metres") == 0;
     }
     if (su.tz != su.tz0) {
-        char z[48];
-        /* Etc/GMT-2 is UTC+2: the POSIX sign is the other way round */
-        if (su.tz)
-            snprintf(z, sizeof(z), "Etc/GMT%+d", -su.tz);
-        else
-            snprintf(z, sizeof(z), "Etc/UTC");
         snprintf(v, sizeof(v), "%.1f", (double)su.tz);
         ok &= yaml_set("settings", "timezone", v, "#UTC-referenced timezone offset") == 0;
-        char c[96];
-        snprintf(c, sizeof(c), "timedatectl set-timezone %s", z);
-        ok &= system(c) == 0;
-        setenv("TZ", z, 1); /* this process, the clock in the header */
-        tzset();
+        ok &= tz_apply(su.tz); /* the system and the clock in the header */
     }
     if (strcmp(su.loc, su.loc0)) {
         double lat = 0, lon = 0;
@@ -2880,9 +2879,9 @@ static void cal_line(char *l)
             cal.ok = u < 0.1f && fabsf(p) < 100;
             snprintf(cal.fline[0], sizeof(cal.fline[0]), "%s %+.3f ppm", cal_method(m), p);
             if (isnan(cal.ftemp))
-                snprintf(cal.fline[1], sizeof(cal.fline[1]), "+-%.3f ppm%s", u, cal.ok ? "" : " too much");
+                snprintf(cal.fline[1], sizeof(cal.fline[1]), "\u00b1%.3f ppm%s", u, cal.ok ? "" : " too much");
             else
-                snprintf(cal.fline[1], sizeof(cal.fline[1]), "+-%.3f ppm %.1f\u00b0C%s", u, cal.ftemp,
+                snprintf(cal.fline[1], sizeof(cal.fline[1]), "\u00b1%.3f ppm %.1f\u00b0C%s", u, cal.ftemp,
                          cal.ok ? "" : " !");
         } else if (!strncmp(l + 9, "try ", 4) || !strncmp(l + 9, "fail ", 5) ||
                    !strncmp(l + 9, "found ", 6) || !strncmp(l + 9, "none", 4)) {
