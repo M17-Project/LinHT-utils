@@ -1173,9 +1173,11 @@ static void tetra_gone(void)
 
 /*
  * TETRA identity, the "tetra:" section of settings.yaml. Missing keys take
- * the defaults, the ISSI has none: 0 means not set, and linht-tetra then
- * does not transmit.
+ * the defaults. The own ISSI is the station's, settings: tetra_issi (issi in
+ * the tetra: section of older files). 0 means the DMR ID (settings: dmr_id),
+ * as is the convention. Without that one too linht-tetra does not transmit.
  */
+#define DMR_ID_MAX 16776415 /* the last individual ID */
 enum { TI_MCC, TI_MNC, TI_CC, TI_ISSI, TI_GSSI, TI_TN, TI_N };
 
 static const struct {
@@ -1185,14 +1187,21 @@ static const struct {
     { "mcc", "MCC", "#Mobile Country Code", 260, 0, 999 },
     { "mnc", "MNC", "#Mobile Network Code", 1717, 0, 16383 },
     { "colour_code", "Colour code", "#TMO colour code", 1, 1, 63 },
-    { "issi", "Own ISSI", "#own ISSI, by convention the DMR ID, 0: not set, no TX", 0, 0, 16777215 },
+    { "tetra_issi", "Own ISSI", "#TETRA ISSI, 0: the DMR ID, no TX without one", 0, 0, 16777215 },
     { "gssi", "Group", "#talkgroup", 1000, 1, 16777214 },
     { "timeslot", "TMO slot", "#TMO speech timeslot, 2..4", 2, 2, 4 },
 };
 
 static struct {
     long v[TI_N];
+    long dmr;   /* settings: dmr_id, 0: not set */
 } tid;
+
+/* the ISSI in use, 0: none */
+static long tetra_issi(void)
+{
+    return tid.v[TI_ISSI] ? tid.v[TI_ISSI] : tid.dmr;
+}
 
 /* the text from the line after "name:" (top level) to the next top level line */
 static const char *yaml_section(const char *txt, const char *name, size_t *len)
@@ -1226,9 +1235,13 @@ static void tetra_ident_load(void)
     char *part = sec ? strndup(sec, len) : NULL;
 
     for (int i = 0; i < TI_N; i++) {
-        long v = (long)yaml_num(part, ti[i].key, (double)ti[i].def);
+        long v = (long)(i == TI_ISSI ? yaml_num(t, ti[i].key, yaml_num(part, "issi", 0)) :
+                                       yaml_num(part, ti[i].key, (double)ti[i].def));
         tid.v[i] = v < ti[i].min || v > ti[i].max ? ti[i].def : v;
     }
+    tid.dmr = (long)yaml_num(t, "dmr_id", 0);
+    if (tid.dmr < 0 || tid.dmr > DMR_ID_MAX)
+        tid.dmr = 0;
     free(part);
     free(t);
 }
@@ -1407,7 +1420,7 @@ static void tetra_start(int mode)
     char cell[32], issi[16], gssi[16], tn[4];
     tetra_ident_load();
     snprintf(cell, sizeof(cell), "%ld:%ld:%ld", tid.v[TI_MCC], tid.v[TI_MNC], tid.v[TI_CC]);
-    tt.issi = tid.v[TI_ISSI];
+    tt.issi = tetra_issi();
     tt.gssi = tid.v[TI_GSSI];
     snprintf(issi, sizeof(issi), "%ld", tt.issi);
     snprintf(gssi, sizeof(gssi), "%ld", tt.gssi);
@@ -2167,8 +2180,8 @@ static void draw_spec(void)
  * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
  * setting at its start.
  */
-enum { SU_CALL, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ, SU_QTH, SU_ALT,
-       SU_CAL, SU_N };
+enum { SU_CALL, SU_DMR, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ,
+       SU_QTH, SU_ALT, SU_CAL, SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
 static const int su_bright[] = { 32, 64, 128, 192, 255 };
 
@@ -2179,8 +2192,9 @@ static struct {
     int disp0, bright0;
     int sel;
     bool tsync, tsync0;          /* the clock and RTC set from GNSS (gnss: time_sync) */
-    char ppm_entry[12];          /* a number being typed (the altitude) */
+    char ppm_entry[12];          /* a number being typed (altitude, DMR ID) */
     char call[10], call0[10];    /* the station's callsign */
+    long dmr, dmr0;              /* DMR ID, 0: not set */
     char loc[10], loc0[10];      /* QTH locator */
     int dbright, dbright0;       /* display brightness, index into su_bright */
     int tz, tz0;                 /* time zone, hours from UTC */
@@ -2246,6 +2260,9 @@ static void setup_open(void)
 
     snprintf(su.call, sizeof(su.call), "%.9s", cfg.call);
     memcpy(su.call0, su.call, sizeof(su.call));
+    /* older settings have the DMR ID only as the ISSI */
+    tetra_ident_load();
+    su.dmr = su.dmr0 = tid.dmr ? tid.dmr : tid.v[TI_ISSI];
     su.gnss = g && yaml_first(g, "enabled", v, sizeof(v)) && !strcmp(v, "true");
     /* on unless switched off, as linht-gnssd reads it */
     su.tsync = su.tsync0 = !(g && yaml_first(g, "time_sync", v, sizeof(v)) && strcmp(v, "true"));
@@ -2314,6 +2331,14 @@ static void setup_save(void)
         } else {
             ok = false;
         }
+    }
+    if (su.dmr != su.dmr0) {
+        snprintf(v, sizeof(v), "%ld", su.dmr);
+        ok &= yaml_set("settings", "dmr_id", v, "#DMR ID, 0: not set") == 0;
+        /* an ISSI that was the DMR ID follows it, another one stays */
+        if (ok && tid.v[TI_ISSI] && tid.v[TI_ISSI] == su.dmr0)
+            ok &= yaml_set("settings", ti[TI_ISSI].key, "0", ti[TI_ISSI].comment) == 0;
+        tetra_ident_load();
     }
     if (su.gnss != su.gnss0) {
         ok &= yaml_set_sub("gnss", "enabled", su.gnss ? "true" : "false",
@@ -2389,7 +2414,7 @@ static void setup_save(void)
     lcd_backlight(true);
     if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0 ||
         su.agc != su.agc0 || su.tsync != su.tsync0 || strcmp(su.loc, su.loc0) ||
-        strcmp(su.call, su.call0) ||
+        strcmp(su.call, su.call0) || su.dmr != su.dmr0 ||
         su.dbright != su.dbright0 || su.alt != su.alt0 || su.tz != su.tz0)
         say(ok ? "saved" : "saving failed");
 }
@@ -2399,6 +2424,25 @@ static void keys_setup(enum key k)
     int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
     size_t pe = strlen(su.ppm_entry);
 
+    /* the DMR ID typed: digits only, 0 is none */
+    if (su.sel == SU_DMR && (pe || (k >= K_0 && k <= K_9))) {
+        if (k >= K_0 && k <= K_9 && pe < 8) {
+            su.ppm_entry[pe] = (char)('0' + (k - K_0));
+            su.ppm_entry[pe + 1] = '\0';
+        } else if (k == K_LEFT) {
+            su.ppm_entry[pe - 1] = '\0';
+        } else if (k == K_ESC) {
+            su.ppm_entry[0] = '\0';
+        } else if (k == K_ENT) {
+            long x = atol(su.ppm_entry);
+            if (x <= DMR_ID_MAX)
+                su.dmr = x;
+            else
+                say("not a DMR ID");
+            su.ppm_entry[0] = '\0';
+        }
+        return;
+    }
     /* a number typed (the altitude): digits, * the point, # the sign */
     if (su.sel == SU_ALT && (pe || (k >= K_0 && k <= K_9) || k == K_ENT)) {
         if (k >= K_0 && k <= K_9 && pe < 8) {
@@ -2495,6 +2539,12 @@ static void draw_setup(void)
 
     header("SETUP");
     su_row(SU_CALL, "Callsign", C_VAL, "%s", su.call);
+    if (typing && su.sel == SU_DMR)
+        su_row(SU_DMR, "DMR ID", C_WARN, "%s_", su.ppm_entry);
+    else if (su.dmr)
+        su_row(SU_DMR, "DMR ID", C_VAL, "%ld", su.dmr);
+    else
+        su_row(SU_DMR, "DMR ID", C_DIM, "not set");
     su_row(SU_GNSS, "GNSS", su.gnss ? C_OK : C_DIM, "%s", su.gnss ? "on" : "off");
     if (su_disp[su.disp])
         su_row(SU_DISP, "Display off after", C_VAL, "%d s", su_disp[su.disp]);
@@ -2515,7 +2565,9 @@ static void draw_setup(void)
     else
         su_row(SU_ALT, "QTH altitude", C_VAL, "%d m", su.alt);
     su_row(SU_CAL, "Calibration", C_DIM, ">");
-    footer(typing ? "* .  # -  ENT ok  ESC" :
+    footer(typing && su.sel == SU_DMR ? "0-9  P1 del  ENT ok  ESC" :
+           typing ? "* .  # -  ENT ok  ESC" :
+           su.sel == SU_DMR ? "0-9 type  ESC save" :
            su.sel == SU_TSYNC && !su.gnss ? "needs GNSS on  ESC save" :
            su.sel == SU_ALT ? "</> 10 m  ENT type  ESC save" :
            su.sel == SU_TZ ? "</> 1 h, no DST  ESC save" :
@@ -3836,7 +3888,7 @@ static bool own_src(const char *proto, const char *src)
 {
     if (!strcmp(proto, "TETRA")) {
         tetra_ident_load();
-        return tid.v[TI_ISSI] && atol(src) == tid.v[TI_ISSI];
+        return tetra_issi() && atol(src) == tetra_issi();
     }
     return !strcasecmp(src, cfg.call);
 }
@@ -4703,7 +4755,7 @@ static void tset_open(void)
     tetra_ident_load();
     for (int i = 0; i < TI_N; i++)
         snprintf(tset.v[i], sizeof(tset.v[i]), "%ld", tid.v[i]);
-    tset.sel = tid.v[TI_ISSI] ? 0 : TI_ISSI;
+    tset.sel = tetra_issi() ? 0 : TI_ISSI;
     tset.typed = false;
     tset.w0 = cfg.tetra_w;
     scr = S_TSET;
@@ -4760,7 +4812,7 @@ static void keys_tset(enum key k)
             if (atol(tset.v[i]) == tid.v[i])
                 continue;
             changed = true;
-            ok = yaml_set("tetra", ti[i].key, tset.v[i], ti[i].comment) == 0;
+            ok = yaml_set(i == TI_ISSI ? "settings" : "tetra", ti[i].key, tset.v[i], ti[i].comment) == 0;
         }
         scr = S_RX;
         if (!ok) {
@@ -4784,6 +4836,10 @@ static void draw_tset(void)
     for (int i = 0; i < TI_N; i++) {
         bool sel = i == tset.sel;
         bool unset = i == TI_ISSI && atol(tset.v[i]) == 0 && !(sel && tset.typed);
+        if (unset && tid.dmr) {
+            kv(i, sel, ti[i].label, C_VAL, "DMR %ld", tid.dmr);
+            continue;
+        }
         kv(i, sel, ti[i].label, unset ? C_BAD : C_VAL, "%s%s", unset ? "not set" : tset.v[i],
            sel && tset.typed ? "_" : "");
     }
@@ -4792,7 +4848,7 @@ static void draw_tset(void)
         txp_label(st.mode, w, sizeof(w));
         kv(TI_N, tset.sel == TI_N, "TX power", C_VAL, "< %s >", w);
     }
-    text(2, 14 + 12 * 7, C_DIM, "ISSI: by convention DMR ID");
+    text(2, 14 + 12 * 7, C_DIM, "ISSI 0: the DMR ID of Setup");
     footer(tset.sel == TI_N ? "</> change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
 }
 

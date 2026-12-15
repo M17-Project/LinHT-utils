@@ -59,8 +59,8 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
 - M17 SET: CAN, destination, META (none, text, GNSS), META text, TX
   power, signing on or off, New key (ENT twice: a new key replaces the
   one others trust).
-- TETRA SET: MCC, MNC, colour code, own ISSI, group, TMO timeslot, TX
-  power.
+- TETRA SET: MCC, MNC, colour code, own ISSI (0: the DMR ID of Setup),
+  group, TMO timeslot, TX power.
 - USB and LSB have no window: `*` steps through the low and high edge of
   the audio filter and the TX power, left and right change it, ESC undoes.
 
@@ -69,9 +69,10 @@ The M17 screen shows the result of a signed call in its last row.
 
 ## Setup
 
-Callsign (ENT edits it), display off after, display brightness, keypad light, keypad brightness,
-RX AGC, GNSS (the receiver on or in standby), time from GNSS, time zone,
-QTH (Maidenhead locator), QTH altitude, and Calibration (see
+Callsign (ENT edits it), DMR ID (type it, ENT takes it), display off
+after, display brightness, keypad light, keypad brightness, RX AGC, GNSS
+(the receiver on or in standby), time from GNSS, time zone, QTH
+(Maidenhead locator), QTH altitude, and Calibration (see
 `../linht-cal/README.md`). ESC saves.
 
 The callsign is the station's, for all modes: `settings: callsign`. The
@@ -79,11 +80,19 @@ header, the M17 source and signer and both boot splashes use it. Settings
 files without it fall back to `channels.vfo_0.extra.src`. When it changes,
 the radio's own M17 public key moves to the new callsign in `m17-keys`.
 
+The DMR ID and the TETRA ISSI are the station's too: `settings: dmr_id`
+and `settings: tetra_issi`. With `tetra_issi: 0` TETRA uses the DMR ID as
+the own ISSI, another number is used as it is. Without both nothing is
+transmitted in TETRA. Settings files without `tetra_issi` fall back to
+`tetra: issi`, those without `dmr_id` show the ISSI as the DMR ID. An ISSI
+equal to the old DMR ID becomes 0 when the DMR ID is changed, so that it
+follows.
+
 ## Files
 
 | File | |
 |---|---|
-| `/usr/share/linht/settings.yaml` | `settings:` blocks `fm`, `ssb`, `m17`, `display`, `keyboard`, `gnss`, `qth`, `rx_agc`, `rf` (the calibration), `callsign`, `timezone`, the `tetra:` section and `channels.vfo_0.extra` (CAN, destination, META, signed) |
+| `/usr/share/linht/settings.yaml` | `settings:` blocks `fm`, `ssb`, `m17`, `display`, `keyboard`, `gnss`, `qth`, `rx_agc`, `rf` (the calibration), `callsign`, `dmr_id`, `tetra_issi`, `timezone`, the `tetra:` section and `channels.vfo_0.extra` (CAN, destination, META, signed) |
 | `/var/lib/linht/menu-state` | the frequency of each mode and the last mode |
 | `/var/lib/linht/messages.db` | the messages (SQLite) |
 | `/var/lib/linht/m17-meta-text` | the M17 META text |

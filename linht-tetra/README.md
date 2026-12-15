@@ -37,8 +37,9 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
 - Identity (options -c, -u, -g, -t): MNI 260-1717, colour code 1, group
   1000, TMO speech in timeslot 2 (2 to 4, TN1 is the control channel). The
   own ISSI, by convention the DMR ID, has no default: without -u nothing is
-  transmitted. linht-menu takes all of them from the `tetra:` section of
-  settings.yaml. DMO: a group call.
+  transmitted. linht-menu takes the ISSI from `settings: tetra_issi` of
+  settings.yaml (0: `settings: dmr_id`), the others from its `tetra:`
+  section. DMO: a group call.
 - Receives from 356 MHz (where the SX1255 PLL still locks) to 510 MHz,
   transmits only from 420 to 450 MHz.
 - The transmitter goes off at the end, on SIGTERM, after 180 s, when a
