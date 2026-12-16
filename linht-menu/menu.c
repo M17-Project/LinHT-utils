@@ -4278,10 +4278,9 @@ static void draw_fart(void)
         return;
     }
     text(2, 26, C_VAL, fart.ip[0] ? fart.ip : "no address");
-    if (fart.tx)
-        rtext(158, 26, fart.air ? C_BAD : C_OK, fart.air ? "TX" : "on the air");
-    else
-        rtext(158, 26, C_DIM, "TX off");
+    /* the power with the state of the transmitter, red during a burst */
+    snprintf(a, sizeof(a), "%s %s", fart.tx ? "TX" : "off", fart_level[fs.level].name);
+    rtext(158, 26, !fart.tx ? C_DIM : fart.air ? C_BAD : C_OK, a);
     snprintf(a, sizeof(a), "RX %.0f TX %.0f kbit/s", fart.rx_kbps, fart.tx_kbps);
     text(2, 38, fart.rx_kbps + fart.tx_kbps >= 0.5f ? C_VAL : C_DIM, a);
     if (!fart.n)
