@@ -26,6 +26,7 @@
 #define SOCK "/run/linht-fart/fartd.ctl"
 #define DIR_VAR "/var/lib/linht-fart"
 #define INI DIR_VAR "/radio.ini"
+#define INI_PKG "/usr/share/linht-fart/fartd.ini"
 #define STAT_RX "/sys/class/net/radio0/statistics/rx_bytes"
 #define STAT_TX "/sys/class/net/radio0/statistics/tx_bytes"
 
@@ -127,9 +128,33 @@ static long corr_hz(double ppm, long hz)
     return lround(ppm * 1e-6 * (double)hz);
 }
 
+/* The ctl_cmd line of the package with the SX1255 rate of the profile: the
+ * RF path helper gets the rate at its start, from its command line only. */
+static bool write_ctl_cmd(FILE *f, int khz)
+{
+    FILE *p = fopen(INI_PKG, "r");
+    char line[1024];
+    bool ok = false;
+
+    if (!p)
+        return false;
+    while (!ok && fgets(line, sizeof(line), p)) {
+        char *q = strstr(line, "--rate "), *e;
+
+        if (strncmp(line, "ctl_cmd", 7) || !q || !strchr(line, '\n'))
+            continue;
+        q += strlen("--rate ");
+        strtol(q, &e, 10);
+        ok = e > q && fprintf(f, "%.*s%d%s", (int)(q - line), line, khz, e) > 0;
+    }
+    fclose(p);
+    return ok;
+}
+
 static bool write_ini(const char *call, double ppm, const struct fart_set *s)
 {
     FILE *f = fopen(INI ".tmp", "w");
+    int rate = s->profile < 7 ? 125000 : 250000;
     bool ok;
 
     if (!f)
@@ -140,14 +165,15 @@ static bool write_ini(const char *call, double ppm, const struct fart_set *s)
                "# the receiver also runs with the transmitter off, the charger quiet\n"
                "active = always\nrx_sleep = no\n"
                "# of the profile, fartd sets them by itself only while it runs\n"
-               "radio_rate = %d\nblock_len = %d\n"
-               "[txpower]\npa_allow = yes\nindex = %d\n"
+               "radio_rate = %d\nblock_len = %d\n",
+            call, s->hz, corr_hz(ppm, s->hz), rate, s->profile < 7 ? 64 : 256);
+    ok = write_ctl_cmd(f, rate / 1000);
+    fprintf(f, "[txpower]\npa_allow = yes\nindex = %d\n"
                "[phy]\nprofile = %d\n"
                "# the menu switches the transmitter on\n"
                "[safety]\ntx_enable = no\n",
-            call, s->hz, corr_hz(ppm, s->hz), s->profile < 7 ? 125000 : 250000,
-            s->profile < 7 ? 64 : 256, fart_level[s->level].index, s->profile);
-    ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+            fart_level[s->level].index, s->profile);
+    ok &= fflush(f) == 0 && fsync(fileno(f)) == 0;
     ok &= fclose(f) == 0;
     return ok && rename(INI ".tmp", INI) == 0;
 }
