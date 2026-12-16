@@ -5577,7 +5577,6 @@ int main(void)
     system("systemctl --no-block start linht-zmq-proxy.service");
     load_settings();
     load_state();
-    refresh_live();
 
     SetTraceLogLevel(LOG_WARNING);
     wait_display();
@@ -5596,8 +5595,9 @@ int main(void)
     bool first_frame = true;
     double wd_last = 0;
 
-    double next_refresh = now_s() + 1.0;
+    double next_refresh = 0; /* right after the first frame */
     double last_key = now_s();
+    const double menu_start = now_s();
     bool lit = true;
 
     while (!quit && !WindowShouldClose()) {
@@ -5650,9 +5650,17 @@ int main(void)
         }
         if (state_dirty_at && now_s() - state_dirty_at > 2)
             state_flush();
-        if (now_s() >= next_refresh) {
+        /* not before the first frame: at boot D-Bus is just starting, and the
+         * first question waits for it */
+        if (!first_frame && now_s() >= next_refresh) {
+            bool was = chg.ok && gns.ok;
+
             refresh_live();
-            next_refresh = now_s() + 1.0;
+            /* at boot the charger and GNSS services come after the menu: ask
+             * more often for the first 10 s, and show them at once */
+            if (!was && (chg.ok || gns.ok))
+                need_draw = true;
+            next_refresh = now_s() + (!(chg.ok && gns.ok) && now_s() - menu_start < 10 ? 0.2 : 1.0);
         }
         rx_poll();
         tetra_poll();

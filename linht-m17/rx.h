@@ -13,6 +13,7 @@
 
 #define RX_RATE 125000
 #define RX_RING 4096 /* 48 kHz samples kept, more than a frame (1920) */
+#define RX_CAND 8    /* syncwords waiting for their payload when unlocked */
 
 /* the end of a signed stream (M17 spec 2.2.0, Digital Signatures) */
 enum { RXSIG_READY,       /* all there: hash, sig and auth to verify */
@@ -57,6 +58,12 @@ struct m17_rx {
     long cand, peak_end, sync, payload_at, check_at;
     int ctype, ftype;
     float cand_r, g, d;
+    struct m17_rx_cand {
+        long at;
+        int type;
+        float r, g, d;
+    } q[RX_CAND]; /* oldest first */
+    int qn;
     int missed;
     bool decoded;
 

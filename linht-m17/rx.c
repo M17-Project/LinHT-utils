@@ -10,7 +10,8 @@
  * correlation at every sample, the peak gives the sampling point, and the
  * fit of the syncword gives gain and offset (deviation and frequency
  * error do not matter). The first frame is decoded before the lock is
- * taken (LSF CRC, or the Viterbi error of a stream or packet frame). Then
+ * taken (LSF CRC, or the Viterbi error of a stream or packet frame), the
+ * search goes on until then: noise has false syncwords. Then
  * every 1920 samples the syncword is checked at -1, 0 and +1 sample from
  * where it is expected, which follows the symbol clock. A new lock is lost
  * at the first missed syncword, a confirmed one (two in a row) at the
@@ -32,7 +33,7 @@
 #define ACQ_R 0.92f /* correlation to take a syncword when unlocked */
 #define PEAK 6       /* samples to look for the best one after that */
 
-enum { S_HUNT, S_PEAK, S_ACQ, S_LOCK };
+enum { S_HUNT, S_PEAK, S_LOCK };
 enum { T_LSF, T_STR, T_PKT, T_EOT, T_N };
 
 static const char *const tname[T_N] = { "LSF", "stream", "packet", "EOT" };
@@ -195,6 +196,9 @@ static bool on_lsf(struct m17_rx *rx, const float *sym, bool acq)
         call_end(rx);
         call_start(rx, &l, "RX start", false);
         rx->lich_have = 0;
+    } else if ((l.type[1] >> 3) & 3) { /* M17 spec 2.2.0, 3.1.2: discard it */
+        say("M17_DEC", "Encrypted packet - dropped");
+        rx->pkt_ok = false;
     } else { /* packet: the frames follow */
         rx->pkt_lsf = l;
         rx->pkt_ok = true;
@@ -208,13 +212,16 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
     uint8_t data[16], lich[5], lc;
     uint16_t fn;
     float e = (float)decode_str_frame(data, lich, &fn, &lc, sym) / 0xFFFF;
+    bool ok = e <= rx->vt; /* else its FN means nothing */
 
-    if (acq && (e > rx->vt || lc > 5)) /* lc is 0xFF when the LICH is bad (1.4.4) */
+    if (acq && (!ok || lc > 5)) /* lc is 0xFF when the LICH is bad (1.4.4) */
         return false;
 
-    /* the LSF from the LICH: late entry, or a change (META) */
+    /* the LSF from the LICH: late entry, or a change (META). In a call the
+     * parts of one superframe only, for a late entry any six in a row (the
+     * CRC tells if a META changed in between) */
     if (lc < 6) {
-        if (lc == 0 || (fn & 0x7FFF) != rx->next_fn)
+        if ((rx->call && lc == 0) || (ok && (fn & 0x7FFF) != rx->next_fn))
             rx->lich_have = 0;
         memcpy((uint8_t *)&rx->lich + lc * 5, lich, 5);
         rx->lich_have |= 1 << lc;
@@ -234,11 +241,11 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
             }
         }
     }
-    rx->next_fn = (fn + 1) & 0x7FFF;
+    rx->next_fn = ((ok ? fn : rx->next_fn) + 1) & 0x7FFF;
 
     if (rx->call) {
         uint16_t type = (uint16_t)(rx->lsf.type[0] << 8 | rx->lsf.type[1]);
-        bool good = e <= rx->vt && !((type >> 3) & 3); /* no keys here */
+        bool good = ok && !((type >> 3) & 3); /* no keys here */
 
         uint16_t fm = fn & 0x7FFF;
 
@@ -249,7 +256,7 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
         if (rx->sig_on && fm >= M17SIG_FN_AUTH) {
             /* the Authentication Frame (hashed) and the 4 signature frames
              * (not hashed), muted: they are no voice */
-            if (e > rx->vt)
+            if (!ok)
                 rx->sig_bad = true;
             if (fm == M17SIG_FN_AUTH) {
                 memcpy(rx->sig_auth, data, sizeof(rx->sig_auth));
@@ -265,13 +272,13 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
             good = false;
         } else if (rx->sig_on) {
             /* voice: every frame in order and good, or no verification */
-            if (fm != rx->sig_next || e > rx->vt)
+            if (fm != rx->sig_next || !ok)
                 rx->sig_bad = true;
             rx->sig_next = (fm + 1) & 0x7FFF;
             m17sig_frame(&rx->sig, fn, data);
         }
         rx->cb.voice(rx->user, data, good);
-        if (fn & 0x8000)
+        if (ok && (fn & 0x8000)) /* not on noise, in a fade the call goes on */
             call_end(rx);
     }
     return true;
@@ -385,6 +392,7 @@ void m17_rx_reset(struct m17_rx *rx)
     call_end(rx);
     rx->pkt_ok = false;
     rx->state = S_HUNT;
+    rx->qn = 0;
 }
 
 #define MISS_R 0.8f /* a missed syncword still sets the kind of frame from here */
@@ -471,26 +479,14 @@ static void sample(struct m17_rx *rx, float v)
             rx->cand = i;
         }
         if (i >= rx->peak_end) {
-            fit(rx, rx->cand, rx->ctype, &rx->g, &rx->d);
-            rx->sync = rx->cand;
-            rx->ftype = rx->ctype;
-            rx->payload_at = rx->sync + PAYLOAD;
-            rx->state = S_ACQ;
-        }
-        break;
-    case S_ACQ:
-        if (i < rx->payload_at)
-            break;
-        if (frame(rx, true)) {
-            if (verbose)
-                say("M17_DEC", "lock: %s syncword, r=%.3f, symbol 3 = %.2f, offset %.2f",
-                    tname[rx->ftype], rx->cand_r, 3 * rx->g, rx->d);
-            rx->state = S_LOCK;
-            rx->missed = rx->ftype == T_LSF ? 5 : 1;
-            rx->decoded = true;
-            rx->check_at = rx->sync + FRAME + 1;
-        } else
+            if (rx->qn < RX_CAND) {
+                struct m17_rx_cand *c = &rx->q[rx->qn++];
+                c->at = rx->cand;
+                c->type = rx->ctype;
+                c->r = fit(rx, rx->cand, rx->ctype, &c->g, &c->d);
+            }
             rx->state = S_HUNT;
+        }
         break;
     case S_LOCK:
         if (!rx->decoded && i >= rx->payload_at) {
@@ -499,7 +495,29 @@ static void sample(struct m17_rx *rx, float v)
         }
         if (i >= rx->check_at)
             lock_check(rx);
-        break;
+        return;
+    }
+
+    /* unlocked: the payload of the oldest syncword is there, lock on it? */
+    if (rx->qn && i >= rx->q[0].at + PAYLOAD) {
+        struct m17_rx_cand c = rx->q[0];
+
+        rx->qn--;
+        memmove(&rx->q[0], &rx->q[1], (size_t)rx->qn * sizeof(rx->q[0]));
+        rx->sync = c.at;
+        rx->ftype = c.type;
+        rx->g = c.g;
+        rx->d = c.d;
+        if (frame(rx, true)) {
+            if (verbose)
+                say("M17_DEC", "lock: %s syncword, r=%.3f, symbol 3 = %.2f, offset %.2f",
+                    tname[rx->ftype], c.r, 3 * rx->g, rx->d);
+            rx->state = S_LOCK;
+            rx->qn = 0;
+            rx->missed = rx->ftype == T_LSF ? 5 : 1;
+            rx->decoded = true;
+            rx->check_at = rx->sync + FRAME + 1;
+        }
     }
 }
 

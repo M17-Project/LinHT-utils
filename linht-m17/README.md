@@ -165,3 +165,9 @@ the stream frame right after an LSF (FN 0) is not decoded as a second
 LSF. A call starts with a valid LSF, or with one put together from the LICH
 (late entry). Its audio is played only then, and only frames with a
 Viterbi error up to 30.
+
+## Conformance
+
+`conformance/` has an adapter for the M17 conformance vectors of the
+M17 Project: whole transmissions, robustness and baseband through this
+receiver and transmitter, with the results.

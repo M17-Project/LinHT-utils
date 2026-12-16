@@ -1,6 +1,11 @@
 [Unit]
 Description=LinHT GNSS daemon (Quectel LG77L on /dev/ttyLP2)
-After=dbus.service
+After=dbus.service systemd-remount-fs.service
+# Early, for the menu's header: without the default dependencies (they wait
+# for sysinit.target), D-Bus is early too (meta-linht-software, dbus)
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
 # The daemon holds the flock of /dev/ttyLP2. A reader that opens the tty
 # directly (gnss-status, fart-field-log with --gnss /dev/ttyLP2) must
 # stop first or read the pass-through /run/linht-gnssd/nmea instead.
@@ -17,9 +22,10 @@ Restart=always
 RestartSec=2
 RuntimeDirectory=linht-gnssd
 RuntimeDirectoryMode=0755
+# /tmp and /var/tmp are read only too (strict). No PrivateTmp, it waits for
+# systemd-tmpfiles-setup
 ProtectSystem=strict
 ProtectHome=yes
-PrivateTmp=yes
 NoNewPrivileges=yes
 
 [Install]

@@ -107,8 +107,9 @@ the comments stay.
 writable, about 1.5 s after the kernel start, and it is on the display
 about 2 s after the kernel start. It starts next to psplash and waits
 itself until that has switched the display on, 3 s at most. It does not
-wait for D-Bus, linht-chargerd or linht-gnssd: the menu asks them
-again every second until they answer, and opens the keypad when it is
+wait for D-Bus, linht-chargerd or linht-gnssd, which are ready about half
+a second later: the menu asks them five times a second until they answer,
+after 10 s once a second, and opens the keypad when it is
 there. Without a display the menu exits with an error and systemd starts
 it again 2 s later. The systemd watchdog (20 s) restarts a menu whose loop
 hangs, and `linht-tx-off` switches the transmitter off whenever the menu
