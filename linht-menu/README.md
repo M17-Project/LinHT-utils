@@ -21,7 +21,7 @@ T9 (`#` switches the mode).
 | Cell | |
 |---|---|
 | 1 RADIO | the radio modes, see below |
-| 2 FART | not yet |
+| 2 FART | the IP packet network FART: opens receiving only, ENT switches the transmitter, `*` the settings |
 | 3 MSG | the M17 SMS and TETRA SDS received and sent, `/var/lib/linht/messages.db` |
 | 4 GNSS | the receiver, fix, position and altitude, from linht-gnssd |
 | 5 SPECTR | a spectrum and waterfall over 500, 250 or 125 kHz |
@@ -61,11 +61,31 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   one others trust).
 - TETRA SET: MCC, MNC, colour code, own ISSI (0: the DMR ID of Setup),
   group, TMO timeslot, TX power.
+- FART SET: frequency (430 to 440 MHz), profile 1 to 13, TX power. Two
+  stations hear each other on the same frequency with profiles 1 to 6, or
+  7 to 13.
 - USB and LSB have no window: `*` steps through the low and high edge of
   the audio filter and the TX power, left and right change it, ESC undoes.
 
 Each mode keeps its own TX power level (see linht-cal and `caltab.h`).
 The M17 screen shows the result of a signed call in its last row.
+
+## FART
+
+`fart.c` runs [FART](https://github.com/M17-Project/FART) as
+`linht-fart.service` (meta-linht-software, recipe `fart`) while its screen
+is open. It shows the own address, the stations heard with the last two
+numbers of their address and their SNR, and the traffic on `radio0`.
+
+FART sends the callsign every 10 s while its transmitter is on. So it
+starts with the transmitter off, the receiver runs, and ENT switches it
+on, not with the callsign of a fresh image. ESC stops FART, it says goodbye
+on the air for up to 3 s. It also ends with the menu.
+
+The settings are in `settings: fart` (`freq`, `profile`, `tx_level`). The
+menu writes them, the callsign and the frequency correction to
+`/var/lib/linht-fart/radio.ini`. The folder also holds the secret key of
+the station (`station.key`).
 
 ## Setup
 

@@ -14,6 +14,8 @@
  *   TETRA       TMO and DMO: linht-tetra, PTT transmits.
  *   CARI (0)    linht-cari, the radio as a CARI 2.1 slave for a master on
  *               the network (the I/Q streams over ZeroMQ), its status lines.
+ * FART (2)      fartd, an IP network over the radio (fart.c). It opens with
+ *               the transmitter off, ENT switches it on.
  *   All of them open hw:SX1255 themselves, so linht-zmq-proxy is stopped
  *   while they run.
  *
@@ -58,6 +60,7 @@
 #include "../linht-cal/caltab.h"
 #include "spectrum.h"
 #include "sats.h"
+#include "fart.h"
 #include "../rxagc/rx_agc.h"
 
 #define W 160
@@ -1716,7 +1719,8 @@ static void tetra_stop(void)
 /* ---- screens --------------------------------------------------------- */
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
-              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET, S_REMOTE };
+              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET, S_REMOTE,
+              S_FART, S_FARTSET };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1812,7 +1816,7 @@ static void cell_status(int i, char *s, size_t n, Color *c)
         *c = C_VAL;
         break;
     case 1:
-        snprintf(s, n, "n/a");
+        snprintf(s, n, "%s", access(FART_BIN, X_OK) == 0 ? "off" : "n/a");
         break;
     case 2:
         if (msg_unread > 0) {
@@ -4206,12 +4210,214 @@ static void keys_remote(enum key k)
     }
 }
 
+/*
+ * FART: fartd runs while this screen is open. It starts receiving only, ENT
+ * switches the transmitter: FART then sends the callsign every 10 s by
+ * itself. Settings in settings.yaml, settings: fart.
+ */
+static struct fart_set fs;      /* in use */
+static struct {
+    struct fart_set s;
+    int sel;
+    char typed[12];             /* the frequency, MHz */
+} fse;
+static int fart_top;            /* the first station shown */
+
+static void fart_load(void)
+{
+    char *t = read_file(SETTINGS_FILE), *b = t ? yaml_block(t, "fart") : NULL;
+
+    fs.hz = (long)yaml_num(b, "freq", 438100000);
+    fs.profile = (int)yaml_num(b, "profile", 1);
+    fs.level = (int)yaml_num(b, "tx_level", 0);
+    fart_clamp(&fs);
+    free(b);
+    free(t);
+}
+
+static void fart_open(void)
+{
+    if (access(FART_BIN, X_OK) != 0) {
+        say("FART is not in this image");
+        return;
+    }
+    if (tt.pid > 0)
+        tetra_stop(); /* the radio mode lets go of the chip */
+    fart_load();
+    fart_top = 0;
+    if (!fart_start(cfg.call, cfg.freq_corr, &fs))
+        say("FART did not start");
+    scr = S_FART;
+}
+
+/* a callsign to transmit with, not the one of a fresh image */
+static bool call_set(void)
+{
+    return sms_call_valid(cfg.call) && isalnum((unsigned char)cfg.call[0]) &&
+           strcmp(cfg.call, "L1NHT") && strcmp(cfg.call, "N0CALL");
+}
+
+static void draw_fart(void)
+{
+    const struct fart_prof *p = &fart_prof[fart.profile > 0 ? fart.profile : 1];
+    char a[40];
+
+    header("FART");
+    snprintf(a, sizeof(a), "%ld.%04ld", fart.hz / 1000000, fart.hz % 1000000 / 100);
+    text(2, 14, C_VAL, a);
+    snprintf(a, sizeof(a), "%d %s", fart.profile, p->name);
+    rtext(158, 14, C_TXT, a);
+    if (fart.stopping) {
+        text(2, 14 + 12 * 2, C_DIM, "stopping...");
+        footer("", NULL);
+        return;
+    }
+    if (!fart.up) {
+        text(2, 14 + 12 * 2, fart.failed ? C_BAD : C_DIM, fart.failed ? "stopped, see the journal" : "starting...");
+        footer(fart.failed ? "ENT start  ESC back" : "ESC back", NULL);
+        return;
+    }
+    text(2, 26, C_VAL, fart.ip[0] ? fart.ip : "no address");
+    if (fart.tx)
+        rtext(158, 26, fart.air ? C_BAD : C_OK, fart.air ? "TX" : "on the air");
+    else
+        rtext(158, 26, C_DIM, "TX off");
+    snprintf(a, sizeof(a), "RX %.0f TX %.0f kbit/s", fart.rx_kbps, fart.tx_kbps);
+    text(2, 38, fart.rx_kbps + fart.tx_kbps >= 0.5f ? C_VAL : C_DIM, a);
+    if (!fart.n)
+        text(2, 50, C_DIM, "no station heard");
+    if (fart_top > fart.n - 5)
+        fart_top = fart.n > 5 ? fart.n - 5 : 0;
+    for (int i = 0; i < 5 && fart_top + i < fart.n; i++) {
+        const struct fart_nb *b = &fart.nb[fart_top + i];
+        int y = 50 + 12 * i;
+        /* the last two numbers of the address, the first two are 10.73 */
+        const char *q = strchr(b->ip, '.');
+        q = q ? strchr(q + 1, '.') : NULL;
+
+        text(2, y, b->age > 30 ? C_DIM : C_TXT, b->call);
+        text(2 + 10 * FW, y, C_DIM, q ? q : b->ip);
+        if (isnan(b->snr))
+            snprintf(a, sizeof(a), "--");
+        else
+            snprintf(a, sizeof(a), "%.0f dB", b->snr);
+        rtext(158, y, b->snr >= 20 ? C_OK : b->snr >= 8 ? C_VAL : C_WARN, a);
+    }
+    snprintf(a, sizeof(a), "%d", fart.n);
+    footer(fart.tx ? "ENT TX off  * set  ESC" : "ENT TX on  * set  ESC", fart.n > 5 ? a : NULL);
+}
+
+static void keys_fart(enum key k)
+{
+    if (fart.stopping) {
+        return; /* the screen closes when it has ended */
+    } else if (k == K_ESC) {
+        fart_stop(false);
+        if (!fart.on)
+            scr = S_MAIN;
+    } else if (k == K_ENT && fart.failed) {
+        fart_open();
+    } else if (k == K_ENT && fart.up) {
+        if (!fart.tx && !call_set())
+            say("set the callsign in Setup");
+        else if (!fart_tx(!fart.tx))
+            say("FART refused it");
+        else
+            say(fart.tx ? "on the air" : "transmitter off");
+    } else if (k == K_STAR) {
+        fse.s = fs;
+        fse.sel = 0;
+        fse.typed[0] = '\0';
+        scr = S_FARTSET;
+    } else if (k == K_DOWN && fart_top + 5 < fart.n) {
+        fart_top++;
+    } else if (k == K_UP && fart_top > 0) {
+        fart_top--;
+    }
+}
+
+static void draw_fartset(void)
+{
+    const struct fart_prof *p = &fart_prof[fse.s.profile];
+
+    header("FART SET");
+    if (fse.typed[0])
+        kv(0, fse.sel == 0, "Frequency", C_WARN, "%s_", fse.typed);
+    else
+        kv(0, fse.sel == 0, "Frequency", C_VAL, "%ld.%04ld", fse.s.hz / 1000000, fse.s.hz % 1000000 / 100);
+    kv(1, fse.sel == 1, "Profile", C_VAL, "< %d >", fse.s.profile);
+    kv(2, false, "", C_DIM, "%s", p->name);
+    kv(3, false, "", C_DIM, "%d kHz, %d kbit/s", p->khz, p->kbps);
+    kv(4, fse.sel == 2, "TX power", C_VAL, "< %s >", fart_level[fse.s.level].name);
+    text(2, 14 + 12 * 6, C_DIM, "both stations: the same");
+    text(2, 14 + 12 * 7, C_DIM, "frequency and 1-6 or 7-13");
+    footer(fse.typed[0] ? "* .  P1 del  ENT ok  ESC" :
+           fse.sel == 0 ? "0-9 type  ESC save" : "</> change  ESC save", NULL);
+}
+
+static void keys_fartset(enum key k)
+{
+    size_t n = strlen(fse.typed);
+    int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
+
+    if (fse.sel == 0 && (n || (k >= K_0 && k <= K_9))) {
+        if (k >= K_0 && k <= K_9 && n < 8) {
+            fse.typed[n] = (char)('0' + (k - K_0));
+            fse.typed[n + 1] = '\0';
+        } else if (k == K_STAR && !strchr(fse.typed, '.') && n < 8) {
+            fse.typed[n] = '.';
+            fse.typed[n + 1] = '\0';
+        } else if (k == K_LEFT) {
+            fse.typed[n - 1] = '\0';
+        } else if (k == K_ESC) {
+            fse.typed[0] = '\0';
+        } else if (k == K_ENT) {
+            struct fart_set x = fse.s;
+            x.hz = lround(atof(fse.typed) * 1e6);
+            long want = x.hz;
+            fart_clamp(&x);
+            if (x.hz != want)
+                say("430-440 MHz, channel inside");
+            else
+                fse.s = x;
+            fse.typed[0] = '\0';
+        }
+        return;
+    }
+    if (k == K_UP || k == K_DOWN) {
+        fse.sel = (fse.sel + (k == K_UP ? 2 : 1)) % 3;
+    } else if (d && fse.sel == 1) {
+        fse.s.profile = fse.s.profile + d < 1 ? 1 : fse.s.profile + d > FART_PROFILES ? FART_PROFILES : fse.s.profile + d;
+        fart_clamp(&fse.s);
+    } else if (d && fse.sel == 2) {
+        fse.s.level = fse.s.level + d < 0 ? 0 : fse.s.level + d >= FART_LEVELS ? FART_LEVELS - 1 : fse.s.level + d;
+    } else if (k == K_ESC) {
+        scr = S_FART;
+        if (!memcmp(&fse.s, &fs, sizeof(fs)))
+            return;
+        char v[24];
+        bool ok;
+        fs = fse.s;
+        snprintf(v, sizeof(v), "%ld", fs.hz);
+        ok = yaml_set_sub("fart", "freq", v, "#Hz, 430-440 MHz") == 0;
+        snprintf(v, sizeof(v), "%d", fs.profile);
+        ok &= yaml_set_sub("fart", "profile", v, "#1-6: 25 kHz, 7-13: 110 kHz") == 0;
+        snprintf(v, sizeof(v), "%d", fs.level);
+        ok &= yaml_set_sub("fart", "tx_level", v, "#0-4: 50, 100, 500 mW, 1, 2 W") == 0;
+        bool taken = fart_apply(cfg.call, cfg.freq_corr, &fs);
+        say(!ok ? "saving failed" : taken ? "saved" : "saved, FART refused it now");
+    }
+}
+
 static void open_cell(int i)
 {
     switch (i) {
     case 0:
         sel_mode = st.mode;
         scr = S_MODES;
+        break;
+    case 1:
+        fart_open();
         break;
     case 3:
         gns.detail = true;
@@ -4233,9 +4439,6 @@ static void open_cell(int i)
         break;
     case 2:
         msgs_open();
-        break;
-    case 1:
-        say("FART not installed");
         break;
     case 9:
         sats_open();
@@ -5598,6 +5801,7 @@ int main(void)
     double next_refresh = 0; /* right after the first frame */
     double last_key = now_s();
     const double menu_start = now_s();
+    double fart_next = 0;
     bool lit = true;
 
     while (!quit && !WindowShouldClose()) {
@@ -5622,6 +5826,8 @@ int main(void)
             case S_POWER: keys_power(k); break;
             case S_SYSTEM: if (k == K_ESC) scr = S_MAIN; break;
             case S_REMOTE: keys_remote(k); break;
+            case S_FART: keys_fart(k); break;
+            case S_FARTSET: keys_fartset(k); break;
             case S_TWRITE: keys_twrite(k); break;
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
@@ -5665,6 +5871,13 @@ int main(void)
         rx_poll();
         tetra_poll();
         sats_tick();
+        if (fart.on && now_s() >= fart_next) {
+            fart_poll();
+            fart_next = now_s() + (fart.stopping ? 0.2 : 1);
+            need_draw = true;
+            if (!fart.on && (scr == S_FART || scr == S_FARTSET))
+                scr = S_MAIN;
+        }
         if (scr == S_CAL)
             cal_tick();
         if (rf_open && rx_agc_poll(&agc))
@@ -5709,6 +5922,8 @@ int main(void)
         case S_POWER: draw_power(); break;
         case S_SYSTEM: draw_system(); break;
         case S_REMOTE: draw_remote(); break;
+        case S_FART: draw_fart(); break;
+        case S_FARTSET: draw_fartset(); break;
         case S_TWRITE: draw_twrite(); break;
         case S_TSEND: draw_tsend(); break;
         case S_TSET: draw_tset(); break;
@@ -5747,6 +5962,7 @@ int main(void)
     rx_stop();
     if (tt.pid > 0)
         tetra_stop();
+    fart_stop(true);
     /* dark before the display is released, the next program lights it */
     backlight(false);
     CloseWindow();
