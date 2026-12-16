@@ -40,6 +40,7 @@ const struct fart_prof fart_prof[FART_PROFILES + 1] = {
     { "64QAM", 25, 60 }, { "256QAM", 25, 88 },
     { "QPSK 1/2", 110, 73 }, { "QPSK", 110, 114 }, { "16QAM 1/2", 110, 142 },
     { "16QAM", 110, 231 }, { "64QAM", 110, 314 }, { "64QAM 5/6", 110, 349 }, { "256QAM", 110, 400 },
+    { "64QAM", 350, 1000 }, { "64QAM 5/6", 350, 1100 },
 };
 
 struct fart_state fart;
@@ -128,6 +129,12 @@ static long corr_hz(double ppm, long hz)
     return lround(ppm * 1e-6 * (double)hz);
 }
 
+/* the sample rate of the SX1255 */
+static int prof_rate(int profile)
+{
+    return profile < 7 ? 125000 : profile < 14 ? 250000 : 500000;
+}
+
 /* The ctl_cmd line of the package with the SX1255 rate of the profile: the
  * RF path helper gets the rate at its start, from its command line only. */
 static bool write_ctl_cmd(FILE *f, int khz)
@@ -154,7 +161,7 @@ static bool write_ctl_cmd(FILE *f, int khz)
 static bool write_ini(const char *call, double ppm, const struct fart_set *s)
 {
     FILE *f = fopen(INI ".tmp", "w");
-    int rate = s->profile < 7 ? 125000 : 250000;
+    int rate = prof_rate(s->profile);
     bool ok;
 
     if (!f)
@@ -166,7 +173,10 @@ static bool write_ini(const char *call, double ppm, const struct fart_set *s)
                "active = always\nrx_sleep = no\n"
                "# of the profile, fartd sets them by itself only while it runs\n"
                "radio_rate = %d\nblock_len = %d\n",
-            call, s->hz, corr_hz(ppm, s->hz), rate, s->profile < 7 ? 64 : 256);
+            call, s->hz, corr_hz(ppm, s->hz), rate,
+            /* bursts start on blocks: 1.024 ms, at 500 kS/s 0.512 ms, else the
+             * gaps between them take a fifth of the time */
+            rate == 125000 ? 64 : 256);
     ok = write_ctl_cmd(f, rate / 1000);
     fprintf(f, "[txpower]\npa_allow = yes\nindex = %d\n"
                "[phy]\nprofile = %d\n"
@@ -208,6 +218,34 @@ void fart_stop(bool wait)
         ended();
     else
         fart.stopping = true;
+}
+
+/* The profiles of this fartd, once. */
+static void count_profiles(void)
+{
+    char t[8192];
+    int n = 0;
+
+    if (fart.profiles || !ask("profiles", t, sizeof(t)))
+        return;
+    for (const char *p = t; (p = strstr(p, "profile id=")); p++)
+        n++;
+    fart.profiles = n < 1 ? 13 : n > FART_PROFILES ? FART_PROFILES : n;
+}
+
+/* Without a TX DC correction for the level fartd sends nothing and says so
+ * only in its log. It looks for one when the transmitter goes on and at a
+ * new level, which takes up to 8 s. */
+static void check_power(void)
+{
+    static double since;
+    char t[8192];
+
+    if (!fart.tx || !ask("txpower", t, sizeof(t)) || num(t, "txpower.txdc_ok", 1) > 0)
+        since = 0;
+    else if (since == 0)
+        since = now_mono();
+    fart.no_power = since > 0 && now_mono() - since > 10;
 }
 
 static void neighbours(void)
@@ -286,6 +324,8 @@ void fart_poll(void)
     at = n;
     rx0 = r;
     tx0 = x;
+    count_profiles();
+    check_power();
     neighbours();
 }
 

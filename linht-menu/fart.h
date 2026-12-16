@@ -6,14 +6,14 @@
 #include <stdbool.h>
 
 #define FART_BIN "/usr/bin/fartd"
-#define FART_PROFILES 13
+#define FART_PROFILES 15 /* that the menu knows, fart.profiles: that fartd has */
 #define FART_NB_MAX 32
 #define FART_HZ_MIN 430000000L /* what its RF helper allows, with the */
 #define FART_HZ_MAX 440000000L /* bandwidth of the profile inside */
 
 struct fart_set {
     long hz;
-    int profile; /* 1..13 */
+    int profile; /* 1..FART_PROFILES */
     int level;   /* into fart_level[] */
 };
 
@@ -45,8 +45,10 @@ struct fart_state {
     bool failed;  /* the service has ended by itself */
     bool tx;      /* the transmitter is allowed */
     bool air;     /* a burst right now */
+    bool no_power; /* this radio cannot transmit at the level */
     char inhibit[20], ip[20];
     int profile;
+    int profiles; /* 1 to this one, 0 not known yet */
     long hz;
     float rx_kbps, tx_kbps; /* on radio0, since the last poll */
     int n;

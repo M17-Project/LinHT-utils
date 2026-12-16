@@ -4279,8 +4279,8 @@ static void draw_fart(void)
     }
     text(2, 26, C_VAL, fart.ip[0] ? fart.ip : "no address");
     /* the power with the state of the transmitter, red during a burst */
-    snprintf(a, sizeof(a), "%s %s", fart.tx ? "TX" : "off", fart_level[fs.level].name);
-    rtext(158, 26, !fart.tx ? C_DIM : fart.air ? C_BAD : C_OK, a);
+    snprintf(a, sizeof(a), "%s %s", fart.no_power ? "no TX at" : fart.tx ? "TX" : "off", fart_level[fs.level].name);
+    rtext(158, 26, !fart.tx ? C_DIM : fart.air || fart.no_power ? C_BAD : C_OK, a);
     snprintf(a, sizeof(a), "RX %.0f TX %.0f kbit/s", fart.rx_kbps, fart.tx_kbps);
     text(2, 38, fart.rx_kbps + fart.tx_kbps >= 0.5f ? C_VAL : C_DIM, a);
     if (!fart.n)
@@ -4348,8 +4348,8 @@ static void draw_fartset(void)
     kv(2, false, "", C_DIM, "%s", p->name);
     kv(3, false, "", C_DIM, "%d kHz, %d kbit/s", p->khz, p->kbps);
     kv(4, fse.sel == 2, "TX power", C_VAL, "< %s >", fart_level[fse.s.level].name);
-    text(2, 14 + 12 * 6, C_DIM, "both stations: the same");
-    text(2, 14 + 12 * 7, C_DIM, "frequency and 1-6 or 7-13");
+    text(2, 14 + 12 * 6, C_DIM, "both: same frequency,");
+    text(2, 14 + 12 * 7, C_DIM, "profiles 1-6, 7-13, 14-15");
     footer(fse.typed[0] ? "* .  P1 del  ENT ok  ESC" :
            fse.sel == 0 ? "0-9 type  ESC save" : "</> change  ESC save", NULL);
 }
@@ -4386,7 +4386,8 @@ static void keys_fartset(enum key k)
     if (k == K_UP || k == K_DOWN) {
         fse.sel = (fse.sel + (k == K_UP ? 2 : 1)) % 3;
     } else if (d && fse.sel == 1) {
-        fse.s.profile = fse.s.profile + d < 1 ? 1 : fse.s.profile + d > FART_PROFILES ? FART_PROFILES : fse.s.profile + d;
+        int top = fart.profiles ? fart.profiles : 13;
+        fse.s.profile = fse.s.profile + d < 1 ? 1 : fse.s.profile + d > top ? top : fse.s.profile + d;
         fart_clamp(&fse.s);
     } else if (d && fse.sel == 2) {
         fse.s.level = fse.s.level + d < 0 ? 0 : fse.s.level + d >= FART_LEVELS ? FART_LEVELS - 1 : fse.s.level + d;
@@ -4400,7 +4401,7 @@ static void keys_fartset(enum key k)
         snprintf(v, sizeof(v), "%ld", fs.hz);
         ok = yaml_set_sub("fart", "freq", v, "#Hz, 430-440 MHz") == 0;
         snprintf(v, sizeof(v), "%d", fs.profile);
-        ok &= yaml_set_sub("fart", "profile", v, "#1-6: 25 kHz, 7-13: 110 kHz") == 0;
+        ok &= yaml_set_sub("fart", "profile", v, "#1-6: 25 kHz, 7-13: 110 kHz, 14-15: 350 kHz") == 0;
         snprintf(v, sizeof(v), "%d", fs.level);
         ok &= yaml_set_sub("fart", "tx_level", v, "#0-4: 50, 100, 500 mW, 1, 2 W") == 0;
         bool taken = fart_apply(cfg.call, cfg.freq_corr, &fs);
