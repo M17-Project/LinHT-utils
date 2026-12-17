@@ -2171,10 +2171,26 @@ static void draw_spec(void)
     for (int q = 1; q <= 3; q++)
         for (int y = SP_Y; y < SP_Y + SP_H; y += 3)
             DrawPixel(q * SPEC_W / 4, y, C_GRID);
-    for (int r = 0; r < wf_h; r++)
-        for (int c = 0; c < SPEC_W; c++)
-            if (wf[r][c])
-                DrawPixel(c, wf_y + r, wf_color(wf[r][c]));
+    if (wf_h > 0) {
+        /* one texture for the waterfall, not a quad per pixel: the software
+         * renderer spends its time on the quads */
+        static Texture2D wf_tex;
+        static Color wf_px[WF_ROWS][SPEC_W], wf_lut[256];
+        if (!wf_tex.id) {
+            Image im = GenImageColor(SPEC_W, WF_ROWS, BLANK);
+            wf_tex = LoadTextureFromImage(im);
+            UnloadImage(im);
+            SetTextureFilter(wf_tex, TEXTURE_FILTER_POINT);
+            for (int v = 1; v < 256; v++)
+                wf_lut[v] = wf_color(v);
+            wf_lut[0] = BLANK; /* nothing there: the grid shows through */
+        }
+        for (int r = 0; r < wf_h; r++)
+            for (int c = 0; c < SPEC_W; c++)
+                wf_px[r][c] = wf_lut[wf[r][c]];
+        UpdateTexture(wf_tex, wf_px);
+        DrawTextureRec(wf_tex, (Rectangle){ 0, 0, SPEC_W, (float)wf_h }, (Vector2){ 0, (float)wf_y }, WHITE);
+    }
     /* the step of up and down */
     long sp = steps[step_idx];
     if (sp >= 1000000)
