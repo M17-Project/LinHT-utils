@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <sx1255.h>
 #include <getopt.h>
+#include <sys/stat.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -41,6 +42,7 @@
 
 #include "vagc.h"
 #include "codec2_mod.h" /* Codec2-mod, split-no-doubles: 3200 only, no malloc */
+#include "c2fargan.h"  /* Codec2-mod-neural: FARGAN in place of the Codec2 synthesis */
 #include "dsp.h"
 #include "../linht-cal/caltab.h"
 #include "rx.h"
@@ -357,6 +359,8 @@ static void setup(struct tx_setup *s, bool stream)
 static struct {
     uint8_t c2[SPK_N][16];
     bool good[SPK_N];
+    bool first[SPK_N]; /* of a call */
+    bool start;        /* the next one is */
     unsigned head, n;
     pthread_mutex_t lock;
 } spk = { .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -373,6 +377,8 @@ static void on_voice(void *user, const uint8_t c2[16], bool good)
     }
     memcpy(spk.c2[(spk.head + spk.n) % SPK_N], c2, 16);
     spk.good[(spk.head + spk.n) % SPK_N] = good;
+    spk.first[(spk.head + spk.n) % SPK_N] = spk.start;
+    spk.start = false;
     spk.n++;
     pthread_mutex_unlock(&spk.lock);
 }
@@ -385,13 +391,32 @@ static void spk_talker(const char *who)
     pthread_mutex_unlock(&spk.lock);
 }
 
+/* settings: m17: fargan, read again when the file has changed: the menu
+ * switches it while a call is heard */
+static bool fargan_on(void)
+{
+    static struct timespec seen;
+    static bool on;
+    struct stat st;
+    char v[16];
+
+    if (stat(SETTINGS, &st) == 0 &&
+        (st.st_mtim.tv_sec != seen.tv_sec || st.st_mtim.tv_nsec != seen.tv_nsec)) {
+        seen = st.st_mtim;
+        on = yaml_get("settings.m17.fargan", v, sizeof(v)) && !strcmp(v, "true");
+    }
+    return on;
+}
+
 static void *speaker(void *arg)
 {
     static codec2_decoder_t c2;
-    static struct vagc agc8;
+    static struct vagc agc;
     char who[12] = "", v[16];
-    static float lp[6 * 34];
-    struct dsp_rs up;
+    static float lp[6 * 34], lp16[3 * 34];
+    struct dsp_rs up, up16;
+    c2f_decoder *nn = NULL; /* made when it is used first */
+    bool neural = false;
     snd_pcm_t *p = NULL;
     int16_t pcm[2 * C2_SAMPLES * 6];
     int idle = 0;
@@ -400,13 +425,15 @@ static void *speaker(void *arg)
     /* settings: m17: audio_agc: false leaves the level as it was sent */
     const bool level = !yaml_get("settings.m17.audio_agc", v, sizeof(v)) || strcmp(v, "false");
 
-    vagc_init(&agc8);
+    vagc_init(&agc);
     codec2_decoder_init(&c2);
     dsp_lowpass(lp, 6 * 34, 3600.0f / AUDIO_RATE, 6);
     dsp_rs_init(&up, 6, 1, lp, 6 * 34);
+    dsp_lowpass(lp16, 3 * 34, 7200.0f / AUDIO_RATE, 3); /* FARGAN: 16 kHz */
+    dsp_rs_init(&up16, 3, 1, lp16, 3 * 34);
     while (!quit) {
         uint8_t f[16];
-        bool good = false, have;
+        bool good = false, first = false, have;
         unsigned n;
 
         pthread_mutex_lock(&spk.lock);
@@ -429,6 +456,7 @@ static void *speaker(void *arg)
         if (have) {
             memcpy(f, spk.c2[spk.head], 16);
             good = spk.good[spk.head];
+            first = spk.first[spk.head];
             spk.head = (spk.head + 1) % SPK_N;
             spk.n--;
         }
@@ -442,23 +470,39 @@ static void *speaker(void *arg)
             p = NULL;
             if (level)
                 say("M17_DEC", "speech of %s: %.0f dBFS, gain %+.0f dB", who[0] ? who : "?",
-                    agc8.loud, 20 * log10f(agc8.gain));
+                    agc.loud, 20 * log10f(agc.gain));
             continue;
         }
-        int16_t s8[2 * C2_SAMPLES];
+        if (neural != fargan_on()) {
+            neural = !neural;
+            if (neural && !nn && !(nn = c2f_create())) {
+                say("M17_DEC", "FARGAN: no memory");
+                neural = false;
+            } else
+                say("M17_DEC", "speech from %s", neural ? "FARGAN" : "Codec2");
+            first = true;
+        }
+        /* FARGAN goes on from its own output: it starts anew with a call */
+        if (neural && first)
+            c2f_reset(nn);
+        const int bl = neural ? C2F_SAMPLES_PER_FRAME : C2_SAMPLES; /* 20 ms */
+        int16_t s[2 * C2F_SAMPLES_PER_FRAME];
         if (have && good) {
-            codec2_decode(&c2, s8, f);
-            codec2_decode(&c2, s8 + C2_SAMPLES, f + 8);
+            for (int i = 0; i < 2; i++)
+                if (neural)
+                    c2f_decode(nn, s + i * bl, f + 8 * i);
+                else
+                    codec2_decode(&c2, s + i * bl, f + 8 * i);
             if (level) {
-                vagc_talker(&agc8, who);
-                vagc_run(&agc8, s8);
-                vagc_run(&agc8, s8 + C2_SAMPLES);
+                vagc_talker(&agc, who);
+                vagc_run(&agc, s, bl);
+                vagc_run(&agc, s + bl, bl);
             }
         } else
-            memset(s8, 0, sizeof(s8));
-        for (int i = 0, o = 0; i < 2 * C2_SAMPLES; i++) {
+            memset(s, 0, sizeof(s));
+        for (int i = 0, o = 0; i < 2 * bl; i++) {
             float y[6];
-            int m = dsp_rs_push(&up, s8[i], y);
+            int m = dsp_rs_push(neural ? &up16 : &up, s[i], y);
             for (int j = 0; j < m; j++)
                 pcm[o++] = (int16_t)(y[j] > 32767 ? 32767 : y[j] < -32768 ? -32768 : y[j]);
         }
@@ -471,6 +515,9 @@ static void *speaker(void *arg)
     if (p)
         snd_pcm_close(p);
     dsp_rs_free(&up);
+    dsp_rs_free(&up16);
+    if (nn)
+        c2f_destroy(nn);
     return NULL;
 }
 
@@ -875,6 +922,11 @@ static void on_call(void *user, const lsf_t *l, int frames)
     char src[10] = "", dst[10] = "", talker[10] = "";
 
     (void)user;
+    if (l) {
+        pthread_mutex_lock(&spk.lock);
+        spk.start = true;
+        pthread_mutex_unlock(&spk.lock);
+    }
     if (!rad.on)
         return;
     if (!l) {
@@ -1727,11 +1779,14 @@ static void on_signal(int s)
     quit = 1;
 }
 
-static int offline(const char *in, const char *out)
+/* fargan: OUT is 16 kHz, else 8 kHz */
+static int offline(const char *in, const char *out, bool fargan)
 {
     FILE *f = fopen(in, "rb"), *w = out ? fopen(out, "wb") : NULL;
     static int32_t iq[2 * 4096];
     static codec2_decoder_t c2;
+    c2f_decoder *nn = fargan ? c2f_create() : NULL;
+    const int bl = nn ? C2F_SAMPLES_PER_FRAME : C2_SAMPLES;
     size_t n;
 
     codec2_decoder_init(&c2);
@@ -1744,19 +1799,24 @@ static int offline(const char *in, const char *out)
         m17_rx_iq(&rx, iq, (unsigned)n);
         pthread_mutex_lock(&spk.lock);
         while (spk.n) {
-            int16_t s8[2 * C2_SAMPLES] = { 0 };
-            if (spk.good[spk.head]) {
-                codec2_decode(&c2, s8, spk.c2[spk.head]);
-                codec2_decode(&c2, s8 + C2_SAMPLES, spk.c2[spk.head] + 8);
-            }
+            int16_t s[2 * C2F_SAMPLES_PER_FRAME] = { 0 };
+            if (nn && spk.first[spk.head])
+                c2f_reset(nn);
+            for (int i = 0; i < 2 && spk.good[spk.head]; i++)
+                if (nn)
+                    c2f_decode(nn, s + i * bl, spk.c2[spk.head] + 8 * i);
+                else
+                    codec2_decode(&c2, s + i * bl, spk.c2[spk.head] + 8 * i);
             if (w)
-                fwrite(s8, 2, 2 * C2_SAMPLES, w);
+                fwrite(s, 2, 2 * (size_t)bl, w);
             spk.head = (spk.head + 1) % SPK_N;
             spk.n--;
         }
         pthread_mutex_unlock(&spk.lock);
     }
     m17_rx_reset(&rx);
+    if (nn)
+        c2f_destroy(nn);
     fclose(f);
     if (w)
         fclose(w);
@@ -1770,13 +1830,13 @@ static void usage(const char *p)
             "       %s -R [-f HZ] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC] [-G]\n"
             "             [-o DC] [-S SRC] [-a AUDIO] [-v]\n"
             "       %s -L [-f HZ] [-x PPM] [-M MIX] [-d DAC] [-o DC]\n"
-            "       %s -r IQ.raw [-w AUDIO.s16] [-v]\n"
+            "       %s -r IQ.raw [-w AUDIO.s16 [-F]] [-v]\n"
             "  -o  DC correction of the transmitter, as 0.0430+0.0310j\n"
             "  -S  source callsign, -D destination, -C CAN, used when settings.yaml\n"
             "      does not have them\n"
             "  -a  ALSA device for the microphone and the speaker (plughw:AUDIO)\n"
             "  -r  decode a recording (int32 I/Q at 125 kS/s), -w its audio\n"
-            "      (16-bit 8 kHz mono)\n"
+            "      (16-bit 8 kHz mono, with -F 16 kHz from FARGAN)\n"
             "  -L  measure the LO leakage of the transmitter through the chip's\n"
             "      loopback (nothing goes out) from -o on, with -f -x -M -d: prints\n"
             "      CAL lo I Q DB, the DC correction for -o and settings rf i_dc q_dc\n"
@@ -1798,13 +1858,14 @@ int main(int argc, char **argv)
 {
     struct m17_rx_cb cb = { on_fields, on_voice, on_call, on_sig, on_meta };
     const char *rec = NULL, *wav = NULL;
+    bool fargan = false;
     pthread_t rt, st, tt;
     int c;
 
     bool cal = false;
     char keyop = 0; /* -K a new signing key, -k its public key, -U a new callsign */
 
-    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:vhRLf:x:l:p:A:M:P:d:GKkU")) != -1) {
+    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:FvhRLf:x:l:p:A:M:P:d:GKkU")) != -1) {
         switch (c) {
         case 'o': {
             float re = 0, im = 0;
@@ -1818,6 +1879,7 @@ int main(int argc, char **argv)
         case 'a': cfg.audio = optarg; break;
         case 'r': rec = optarg; break;
         case 'w': wav = optarg; break;
+        case 'F': fargan = true; break;
         case 'v': verbose = 1; break;
         case 'R': rad.on = true; break;
         case 'L': cal = true; break;
@@ -1863,7 +1925,7 @@ int main(int argc, char **argv)
         txw = 0;
     cal_for(rad.freq);
     if (rec)
-        return offline(rec, wav);
+        return offline(rec, wav, fargan);
     if (cal) {
         if (rad.freq < F_MIN || rad.freq > F_MAX) {
             usage(argv[0]);

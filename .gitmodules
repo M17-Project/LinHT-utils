@@ -8,3 +8,6 @@
 [submodule "linht-m17/sha-2"]
 	path = linht-m17/sha-2
 	url = https://github.com/amosnier/sha-2
+[submodule "linht-m17/codec2-mod-neural"]
+	path = linht-m17/codec2-mod-neural
+	url = https://github.com/M17-Project/Codec2-mod-neural

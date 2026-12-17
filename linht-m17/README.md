@@ -9,7 +9,7 @@ program such as `/usr/bin/linht-m17`.
 
 ```
 linht-m17 [-o DC] [-S SRC] [-D DST] [-C CAN] [-a AUDIO] [-v]
-linht-m17 -r IQ.raw [-w AUDIO.s16] [-v]
+linht-m17 -r IQ.raw [-w AUDIO.s16 [-F]] [-v]
 linht-m17 -K | -k | -U
 ```
 
@@ -95,6 +95,14 @@ RRC pulse shape (a symbol of 3 is 2.4 kHz). FM at half scale, plus the DC
 correction. The preamble and the LSF go out at once, then a frame every
 40 ms, 30 to 70 ms ahead of what `zmq_proxy` plays, so the last frame and
 the EOT fit in the sustain time (`tx_sust`, 120 ms).
+
+Received speech comes from the Codec2 synthesis (8 kHz) or, with
+`settings: m17: fargan: true`, from FARGAN (16 kHz), a neural synthesis from
+the same Codec2 frames (Codec2-mod-neural, a submodule). M17 SET switches it,
+also during a call. It takes 8.8 ms of one Cortex-A55 for 20 ms of speech, only
+while there is speech, and is 10 ms later than Codec2. What is sent does not
+change. `settings: m17: audio_agc: false` switches the level control of the
+speech off, for both.
 
 ## Stream signatures
 

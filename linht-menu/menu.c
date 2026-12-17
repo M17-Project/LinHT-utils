@@ -4968,12 +4968,15 @@ static int yaml_set_vfo0(const char *key, const char *value)
 }
 
 /* M17 settings: CAN, destination, META, its text, saved on ESC */
+enum { MS_CAN, MS_DST, MS_META, MS_TEXT, MS_TXP, MS_FARGAN, MS_SIGN, MS_KEY, MS_N };
+#define MS_ROWS 7 /* seen at a time, the line below them is a hint */
 static const char *const meta_kind[3] = { "NONE", "TEXT", "GNSS" };
 #define M17_META_MAX 52
 static struct {
     int can, meta, sel;
     char dst[10], text[M17_META_MAX + 1];
     bool sign;     /* channels.vfo_0.extra.signed */
+    bool fargan;   /* settings.m17.fargan: the neural voice */
     char fp[20];   /* the start of the own public key, empty: no key */
     double armed;  /* New key: the first ENT, the second within 3 s */
 } mset;
@@ -5013,6 +5016,9 @@ static void mset_load(void)
             if (!strcasecmp(v, meta_kind[i]))
                 mset.meta = i;
     mset.sign = x && yaml_first(x, "signed", v, sizeof(v)) && !strcmp(v, "true");
+    free(x);
+    x = t ? yaml_block(t, "m17") : NULL;
+    mset.fargan = x && yaml_first(x, "fargan", v, sizeof(v)) && !strcmp(v, "true");
     snprintf(mset.text, sizeof(mset.text), "LinHT"); /* until one is saved */
     if ((f = fopen(M17_META_FILE, "r"))) {
         mset.text[0] = '\0';
@@ -5340,6 +5346,8 @@ static void mset_save(void)
     snprintf(v, sizeof(v), "\"%s\"", meta_kind[mset.meta]);
     ok &= yaml_set_vfo0("meta", v) == 0;
     ok &= yaml_set_vfo0("signed", mset.sign ? "true" : "false") == 0;
+    ok &= yaml_set_sub("m17", "fargan", mset.fargan ? "true" : "false",
+                       "#neural voice (FARGAN) for received speech, 16 kHz, about half a CPU core") == 0;
     if ((f = fopen(M17_META_FILE ".tmp", "w"))) {
         fprintf(f, "%s\n", mset.text);
         ok &= close_synced(f) == 0 && rename(M17_META_FILE ".tmp", M17_META_FILE) == 0;
@@ -5352,14 +5360,14 @@ static void mset_save(void)
 static void keys_mset(enum key k)
 {
     if (k == K_UP || k == K_DOWN) {
-        mset.sel = (mset.sel + (k == K_UP ? 6 : 1)) % 7;
+        mset.sel = (mset.sel + (k == K_UP ? MS_N - 1 : 1)) % MS_N;
         mset.armed = 0;
-    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 5) {
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_SIGN) {
         if (!mset.sign && !mset.fp[0])
             say("no key: New key first");
         else
             mset.sign = !mset.sign;
-    } else if (k == K_ENT && mset.sel == 6) {
+    } else if (k == K_ENT && mset.sel == MS_KEY) {
         /* a new key replaces the one others may trust: ENT twice */
         if (mset.armed && now_s() - mset.armed <= 3) {
             mset.armed = 0;
@@ -5368,17 +5376,19 @@ static void keys_mset(enum key k)
             mset.armed = now_s();
             say(mset.fp[0] ? "ENT again: replace the key" : "ENT again: make a key");
         }
-    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 4) {
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_TXP) {
         txp_step(M_M17, k == K_RIGHT ? 1 : -1);
-    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 0) {
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_FARGAN) {
+        mset.fargan = !mset.fargan;
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_CAN) {
         mset.can = (mset.can + (k == K_RIGHT ? 1 : 15)) % 16;
-    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == 2) {
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_META) {
         mset.meta = (mset.meta + (k == K_RIGHT ? 1 : 2)) % 3;
-    } else if (k == K_ENT && mset.sel == 1) {
+    } else if (k == K_ENT && mset.sel == MS_DST) {
         sms_init_as(&medit, 9, true, mset.dst);
         medit_for = ME_DST;
         scr = S_MEDIT;
-    } else if (k == K_ENT && mset.sel == 3) {
+    } else if (k == K_ENT && mset.sel == MS_TEXT) {
         sms_init_as(&medit, M17_META_MAX, false, mset.text);
         medit_for = ME_TEXT;
         scr = S_MEDIT;
@@ -5388,30 +5398,40 @@ static void keys_mset(enum key k)
     }
 }
 
+/* a row, when it is among the MS_ROWS in sight */
+#define ms_row(n, ...) do { \
+        int row_ = (n) - (mset.sel >= MS_ROWS ? mset.sel - MS_ROWS + 1 : 0); \
+        if (row_ >= 0 && row_ < MS_ROWS) \
+            kv(row_, mset.sel == (n), __VA_ARGS__); \
+    } while (0)
+
 static void draw_mset(void)
 {
     header("M17 SET");
-    kv(0, mset.sel == 0, "CAN", C_VAL, "< %d >", mset.can);
-    kv(1, mset.sel == 1, "Destination", C_VAL, "%s", mset.dst);
-    kv(2, mset.sel == 2, "META", C_VAL, "< %s >", meta_kind[mset.meta]);
-    kv(3, mset.sel == 3, "META text", C_VAL, "%.13s%s", mset.text[0] ? mset.text : "--",
+    ms_row(MS_CAN, "CAN", C_VAL, "< %d >", mset.can);
+    ms_row(MS_DST, "Destination", C_VAL, "%s", mset.dst);
+    ms_row(MS_META, "META", C_VAL, "< %s >", meta_kind[mset.meta]);
+    ms_row(MS_TEXT, "META text", C_VAL, "%.13s%s", mset.text[0] ? mset.text : "--",
        strlen(mset.text) > 13 ? ".." : "");
     {
         char w[24];
         txp_label(M_M17, w, sizeof(w));
-        kv(4, mset.sel == 4, "TX power", C_VAL, "< %s >", w);
+        ms_row(MS_TXP, "TX power", C_VAL, "< %s >", w);
     }
-    kv(5, mset.sel == 5, "Signing", mset.sign ? C_OK : C_VAL, "< %s >", mset.sign ? "on" : "off");
-    kv(6, mset.sel == 6, "New key", mset.fp[0] ? C_VAL : C_WARN, "%s", mset.fp[0] ? "ENT" : "none yet");
-    if (mset.sel >= 5) {
+    ms_row(MS_FARGAN, "FARGAN", mset.fargan ? C_OK : C_VAL, "< %s >", mset.fargan ? "on" : "off");
+    ms_row(MS_SIGN, "Signing", mset.sign ? C_OK : C_VAL, "< %s >", mset.sign ? "on" : "off");
+    ms_row(MS_KEY, "New key", mset.fp[0] ? C_VAL : C_WARN, "%s", mset.fp[0] ? "ENT" : "none yet");
+    if (mset.sel == MS_FARGAN) {
+        text(2, 14 + 12 * 7, C_DIM, "Neural voice, for RX");
+    } else if (mset.sel >= MS_SIGN) {
         char b[32];
         snprintf(b, sizeof(b), mset.fp[0] ? "Key %s.." : "No key: New key", mset.fp);
         text(2, 14 + 12 * 7, C_DIM, b);
     } else {
         text(2, 14 + 12 * 7, C_DIM, mset.meta == 2 ? "GNSS: position, live" : "TEXT: up to 52 characters");
     }
-    footer(mset.sel == 1 || mset.sel == 3 ? "ENT edit  ESC save" :
-           mset.sel == 6 ? "ENT twice: key  ESC save" : "</> change  ESC save", NULL);
+    footer(mset.sel == MS_DST || mset.sel == MS_TEXT ? "ENT edit  ESC save" :
+           mset.sel == MS_KEY ? "ENT twice: key  ESC save" : "</> change  ESC save", NULL);
 }
 
 static void keys_medit(enum key k)

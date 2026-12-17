@@ -57,8 +57,8 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   TX power, pre- and de-emphasis, microphone gain. The side button sends
   1750 Hz.
 - M17 SET: CAN, destination, META (none, text, GNSS), META text, TX
-  power, signing on or off, New key (ENT twice: a new key replaces the
-  one others trust).
+  power, FARGAN (the neural voice for received speech) on or off, signing
+  on or off, New key (ENT twice: a new key replaces the one others trust).
 - TETRA SET: MCC, MNC, colour code, own ISSI (0: the DMR ID of Setup),
   group, TMO timeslot, TX power.
 - FART SET: frequency (430 to 440 MHz), profile 1 to 13, TX power. Two

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * vagc.h: the level of received speech, 8 kHz, in blocks of 20 ms.
+ * vagc.h: the level of received speech, in blocks of 20 ms at any rate.
  *
  * Stations differ by 20 dB and more in loudness. A control on the peaks (the
  * maximum of the last half second to full scale, as in DSD and what came
@@ -22,7 +22,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VAGC_N 160            /* a block, 20 ms */
 #define VAGC_TARGET -17.0f    /* dBFS RMS of the speech */
 #define VAGC_MAX 30.0f        /* most gain, dB, and most attenuation */
 #define VAGC_MIN -12.0f
@@ -90,17 +89,18 @@ static inline void vagc_talker(struct vagc *a, const char *who)
         }
 }
 
-static inline void vagc_run(struct vagc *a, int16_t s[VAGC_N])
+/* n samples, 20 ms */
+static inline void vagc_run(struct vagc *a, int16_t *s, int n)
 {
     float e = 0, peak = 1, l, g, step, d;
 
-    for (int i = 0; i < VAGC_N; i++) {
+    for (int i = 0; i < n; i++) {
         float v = s[i], m = fabsf(v);
         e += v * v;
         if (m > peak)
             peak = m;
     }
-    l = 10 * log10f(e / VAGC_N / (32768.0f * 32768.0f) + 1e-12f);
+    l = 10 * log10f(e / n / (32768.0f * 32768.0f) + 1e-12f);
     if (l > VAGC_FLOOR && l > a->loud - VAGC_BELOW) {
         /* louder counts more than softer: the loudness is that of the
          * vowels. The first half second of a station is learnt fast. */
@@ -116,9 +116,9 @@ static inline void vagc_run(struct vagc *a, int16_t s[VAGC_N])
     if (g * peak > VAGC_PEAK * 32767)
         g = VAGC_PEAK * 32767 / peak;
     /* down within 2.5 ms, for the limiter, up over the block */
-    step = g < a->gain ? 20 : VAGC_N;
+    step = g < a->gain ? n / 8 : n;
     d = (g - a->gain) / step;
-    for (int i = 0; i < VAGC_N; i++) {
+    for (int i = 0; i < n; i++) {
         float v;
         if (i < (int)step)
             a->gain += d;
