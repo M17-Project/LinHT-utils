@@ -1858,7 +1858,11 @@ static void cell_status(int i, char *s, size_t n, Color *c)
         }
         break;
     case 7:
-        snprintf(s, n, "%.8s", image_version());
+        /* a nightly is 261217104016Z-dev: its first digits say nothing */
+        if (strstr(image_version(), "-dev"))
+            snprintf(s, n, "dev");
+        else
+            snprintf(s, n, "%.8s", image_version());
         *c = C_VAL;
         break;
     case 8:
