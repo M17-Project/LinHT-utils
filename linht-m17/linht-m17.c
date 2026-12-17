@@ -798,7 +798,7 @@ static struct {
     float ppm, mix, att0, att1;
     int lna, pga, dac;
     bool noagc;
-} rad = { .freq = 433475000, .mix = -13.5f, .lna = 20, .pga = 24 };
+} rad = { .freq = 433475000, .mix = -13.5f, .lna = 48, .pga = 24 };
 static float txw; /* -P / "power": watts, 0 = -M as given */
 
 static struct rx_agc agc;

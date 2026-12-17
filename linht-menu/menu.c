@@ -77,6 +77,7 @@
 #define ANALOG_BIN "/usr/bin/linht-analog"
 #define CARI_BIN "/usr/bin/linht-cari"
 #define CAL_BIN "/usr/bin/linht-cal"
+#define CAL_LNA "20" /* the calibrations were checked with it, not cfg.lna */
 #define TLE_FETCH "/usr/bin/linht-tle-fetch"
 #define M17_META_FILE "/var/lib/linht/m17-meta-text"
 #define TX_OFF "/usr/bin/linht-tx-off"
@@ -495,7 +496,7 @@ static void load_settings(void)
     cfg.iq_theta = yaml_num(t, "iq_theta", 0);
     cfg.atten0 = yaml_num(t, "atten_0", 0);
     cfg.atten1 = yaml_num(t, "atten_1", 0);
-    cfg.lna = yaml_num(t, "lna_gain", 20);
+    cfg.lna = yaml_num(t, "lna_gain", 48);
     cfg.pga = yaml_num(t, "pga_gain", 24);
     cfg.mix = yaml_num(t, "mix_gain", -13.5);
     cfg.dac = yaml_num(t, "dac_gain", 0);
@@ -2701,7 +2702,7 @@ static void cal_lo_start(void)
     snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
     snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
     snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
-    char *const argv[] = { CAL_BIN, "lo", "-x", ppm, "-l", lna, "-p", pga, "-M", mix,
+    char *const argv[] = { CAL_BIN, "lo", "-x", ppm, "-l", CAL_LNA, "-p", pga, "-M", mix,
                            "-d", dac, "-o", dc, NULL };
     cal_spawn(CAL_LO, 40, argv);
 }
@@ -2726,7 +2727,7 @@ static void cal_iq_start(void)
     snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
     snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
     snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
-    char *const argv[] = { CAL_BIN, "iq", "-x", ppm, "-l", lna, "-p", pga, "-M", mix,
+    char *const argv[] = { CAL_BIN, "iq", "-x", ppm, "-l", CAL_LNA, "-p", pga, "-M", mix,
                            "-d", dac, "-o", dc, NULL };
     cal_spawn(CAL_IQ, 150, argv);
 }
@@ -2754,7 +2755,7 @@ static void cal_freq_measure(void)
 
     snprintf(lna, sizeof(lna), "%d", (int)cfg.lna);
     snprintf(pga, sizeof(pga), "%d", (int)cfg.pga);
-    char *const argv[] = { CAL_BIN, "freq", "-x", "0", "-l", lna, "-p", pga, NULL };
+    char *const argv[] = { CAL_BIN, "freq", "-x", "0", "-l", CAL_LNA, "-p", pga, NULL };
     cal_spawn(CAL_FREQ, 60, argv);
     cal.fc = fc; /* kept if nothing is found */
     cal.ftemp = NAN;

@@ -8,9 +8,16 @@
  * chip).
  *
  * The gains of settings.yaml are the most sensitive setting. The AGC takes
- * gain away in this order: PGA in 2 dB steps, LNA in 6 dB steps, then the
- * first and the second attenuator in 2 dB steps up to 31.5 dB, and gives it
- * back in the reverse order.
+ * gain away in this order: LNA down to 24 dB, PGA in 2 dB steps, the rest of
+ * the LNA, then the first and the second attenuator in 2 dB steps up to
+ * 31.5 dB, and gives it back in the reverse order.
+ *
+ * Why (measured with a B210 at 433.4 MHz, 2026-12-17): with the LNA at 48 dB
+ * the stages after it compress by 1 dB at about -37 dBm, whatever the PGA,
+ * so the PGA alone cannot protect them. The LNA comes first because it costs
+ * less sensitivity than the attenuators for the same protection: 1.3 against
+ * 5.6 dB for the first 6 dB, 5.0 against 11.2 dB for 12 dB. The attenuators
+ * are for what overloads the LNA itself.
  *
  * Above -3 dBFS it takes 6 dB at once, above -6 dBFS 2 dB, then it waits
  * 300 ms for the buffered samples to pass. After 2 s below -30 dBFS it gives
@@ -57,24 +64,34 @@ struct rx_agc {
     char who[16];
 };
 
+/* the gains the LNA has, dB */
+static const int rx_agc_lna[] = { 48, 42, 36, 24, 12, 0 };
+#define RX_AGC_LNAS ((int)(sizeof(rx_agc_lna) / sizeof(rx_agc_lna[0])))
+
 /* the steps from the most sensitive gains (settings.yaml) down */
 static inline void rx_agc_init(struct rx_agc *a, bool enabled, int lna, int pga, double att0,
                                double att1)
 {
     struct rx_agc_gain g = { lna, pga, att0, att1, 0 };
     float red = 0;
+    int l = 0;
+
+    /* what libsx1255 makes of the setting: the nearest one */
+    while (l < RX_AGC_LNAS - 1 && 2 * lna <= rx_agc_lna[l] + rx_agc_lna[l + 1])
+        l++;
+    g.lna = rx_agc_lna[l];
 
     memset(a, 0, sizeof(*a));
     a->enabled = enabled;
     a->step[a->n++] = g;
     while (a->n < RX_AGC_MAX_STEPS) {
         float d;
-        if (g.pga >= 2) {
+        if (g.lna > 24 || (g.pga < 2 && g.lna > 0)) {
+            d = (float)(g.lna - rx_agc_lna[l + 1]);
+            g.lna = rx_agc_lna[++l];
+        } else if (g.pga >= 2) {
             g.pga -= 2;
             d = 2;
-        } else if (g.lna >= 6) {
-            g.lna -= 6;
-            d = 6;
         } else if (g.att0 <= 29.5) {
             g.att0 += 2;
             d = 2;

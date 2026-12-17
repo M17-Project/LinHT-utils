@@ -80,7 +80,7 @@ static struct {
      * convention the DMR ID) is not set: no transmitting until -u gives it.
      * Options -c, -u, -g and -t change them. */
     .s = { false, 260, 1717, 1, 0, 1000, 433475000, .tn = 2 },
-    .mix = -19.5f, .amplitude = 0.8f, .lna = 20, .pga = 24,
+    .mix = -19.5f, .amplitude = 0.8f, .lna = 48, .pga = 24,
     .cal = "/var/lib/linht/factory/tx_cal.yaml",
 };
 

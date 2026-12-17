@@ -127,7 +127,7 @@ static struct {
     bool noagc;
     float complex dc;
     const char *audio, *cal;
-} rad = { .mix = -13.5f, .scale = 1, .lna = 20, .pga = 24, .audio = "plughw:AUDIO", .cal = TX_CAL };
+} rad = { .mix = -13.5f, .scale = 1, .lna = 48, .pga = 24, .audio = "plughw:AUDIO", .cal = TX_CAL };
 
 static volatile sig_atomic_t quit;
 static struct cal_tables ctab; /* Setup > Calibration (caltab.h) */
