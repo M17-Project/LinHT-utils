@@ -186,6 +186,12 @@ static bool write_ini(const char *call, double ppm, const struct fart_set *s)
                "# the menu switches the transmitter on\n"
                "[safety]\ntx_enable = no\n",
             fart_level[s->level].index, s->profile);
+    /* read at the start only: a profile chosen while FART runs keeps the
+     * queue of the old one */
+    if (rate == 500000)
+        fprintf(f, "# 1 Mbit/s needs more than the default queue of 32 packets, it is\n"
+                   "# about 10 %% faster with 128\n"
+                   "[mac]\nqueue_limit = 128\nqos_target_ms = 300\n");
     ok &= fflush(f) == 0 && fsync(fileno(f)) == 0;
     ok &= fclose(f) == 0;
     return ok && rename(INI ".tmp", INI) == 0;
