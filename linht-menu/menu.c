@@ -5840,7 +5840,6 @@ int main(void)
             if (scr == S_DEMO) { /* any key press ends it */
                 if (k != K_PTT_UP && k != K_SIDE_UP) {
                     demo_stop();
-                    SetTargetFPS(10);
                     scr = S_MAIN;
                 }
                 continue;
@@ -5849,7 +5848,6 @@ int main(void)
                 const int d = demo_konami(k);
                 if (d == 2) {
                     demo_start();
-                    SetTargetFPS(30);
                     scr = S_DEMO;
                 }
                 if (d)
@@ -5950,6 +5948,11 @@ int main(void)
         }
         need_draw = false;
         last_draw = now_s();
+        /* what moves gets more frames than the menus do */
+        static int fps = 10;
+        const int want = scr == S_DEMO ? 30 : scr == S_SPEC ? 25 : 10;
+        if (want != fps)
+            SetTargetFPS(fps = want);
         BeginDrawing();
         ClearBackground(C_BG);
         switch (scr) {
