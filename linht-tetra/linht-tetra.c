@@ -333,6 +333,15 @@ static struct tetra_speech_ws speech_ws;
 static oa_dec_t voice;
 static unsigned rx_frames, rx_bad;
 static uint32_t talker;
+static int64_t voice_at; /* the last good speech frame, ms, 0: no speech */
+
+static int64_t mono_ms(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
 static const char *const call_name[] = {
     "setup", "connect", "granted", "ceased", "late entry", "info", "release",
@@ -382,6 +391,11 @@ static void on_event(void *user, const struct tetra_event *e)
         if (e->u.traffic.talker_ssi != talker) {
             talker = e->u.traffic.talker_ssi;
             say("TALK %u", talker);
+        }
+        if (!sp.bfi[0] || !sp.bfi[1]) {
+            if (!voice_at)
+                say("VOICE 1");
+            voice_at = mono_ms();
         }
         for (int f = 0; f < 2; f++) {
             rx_frames++;
@@ -461,6 +475,10 @@ static void *rx_thread(void *arg)
             pw += crealf(x[i]) * crealf(x[i]) + cimagf(x[i]) * cimagf(x[i]);
         }
         dem_push(d, x, (unsigned)n);
+        if (voice_at && mono_ms() - voice_at > 400) { /* 7 TDMA frames */
+            voice_at = 0;
+            say("VOICE 0");
+        }
         /* a continuous signal gives no power jump to start from */
         if (!cfg.s.dmo && !tetra_tmo_locked(&tmo) && ++unlocked >= 40) {
             unlocked = 0;

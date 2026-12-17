@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <zmq.h>
 
+#include "vagc.h"
 #include "codec2_mod.h" /* Codec2-mod, split-no-doubles: 3200 only, no malloc */
 #include "dsp.h"
 #include "../linht-cal/caltab.h"
@@ -359,6 +360,7 @@ static struct {
     unsigned head, n;
     pthread_mutex_t lock;
 } spk = { .lock = PTHREAD_MUTEX_INITIALIZER };
+static char spk_who[12]; /* who talks, for the level control (spk.lock) */
 static atomic_bool tx_on;
 
 static void on_voice(void *user, const uint8_t c2[16], bool good)
@@ -375,9 +377,19 @@ static void on_voice(void *user, const uint8_t c2[16], bool good)
     pthread_mutex_unlock(&spk.lock);
 }
 
+/* who is heard from now on */
+static void spk_talker(const char *who)
+{
+    pthread_mutex_lock(&spk.lock);
+    snprintf(spk_who, sizeof(spk_who), "%s", who);
+    pthread_mutex_unlock(&spk.lock);
+}
+
 static void *speaker(void *arg)
 {
     static codec2_decoder_t c2;
+    static struct vagc agc8;
+    char who[12] = "", v[16];
     static float lp[6 * 34];
     struct dsp_rs up;
     snd_pcm_t *p = NULL;
@@ -385,6 +397,10 @@ static void *speaker(void *arg)
     int idle = 0;
 
     (void)arg;
+    /* settings: m17: audio_agc: false leaves the level as it was sent */
+    const bool level = !yaml_get("settings.m17.audio_agc", v, sizeof(v)) || strcmp(v, "false");
+
+    vagc_init(&agc8);
     codec2_decoder_init(&c2);
     dsp_lowpass(lp, 6 * 34, 3600.0f / AUDIO_RATE, 6);
     dsp_rs_init(&up, 6, 1, lp, 6 * 34);
@@ -416,6 +432,7 @@ static void *speaker(void *arg)
             spk.head = (spk.head + 1) % SPK_N;
             spk.n--;
         }
+        memcpy(who, spk_who, sizeof(who));
         pthread_mutex_unlock(&spk.lock);
         if (have)
             idle = 0;
@@ -423,12 +440,20 @@ static void *speaker(void *arg)
             snd_pcm_drop(p);
             snd_pcm_close(p);
             p = NULL;
+            if (level)
+                say("M17_DEC", "speech of %s: %.0f dBFS, gain %+.0f dB", who[0] ? who : "?",
+                    agc8.loud, 20 * log10f(agc8.gain));
             continue;
         }
         int16_t s8[2 * C2_SAMPLES];
         if (have && good) {
             codec2_decode(&c2, s8, f);
             codec2_decode(&c2, s8 + C2_SAMPLES, f + 8);
+            if (level) {
+                vagc_talker(&agc8, who);
+                vagc_run(&agc8, s8);
+                vagc_run(&agc8, s8 + C2_SAMPLES);
+            }
         } else
             memset(s8, 0, sizeof(s8));
         for (int i = 0, o = 0; i < 2 * C2_SAMPLES; i++) {
@@ -777,8 +802,14 @@ static void control(const uint8_t *b, int n)
  * program, the menu talks to it over stdin and stdout, one line each.
  *
  *   commands  ptt 1 | ptt 0 | sms DST TEXT | freq HZ | quit
- *   events    RX m17 HZ | STAT level DBFS | CALL SRC > DST CAN N | END FRAMES
+ *   events    RX m17 HZ | STAT level DBFS | CALL SRC > DST CAN N TYPE HEX
+ *             META none | META text TEXT | META ecd CF1 CF2 | META enc
+ *             META pos LAT LON FLAGS ALT SPEED COURSE STATION | META raw HEX
+ *             END FRAMES
  *             TEXT SRC > DST TEXT | TX on | TX off ... | SENT ok|FAILED | ERR ...
+ * A callsign can have spaces ("SP5WWP  H", a module): they go out as "_",
+ * which the M17 alphabet does not have. META comes after CALL and when it
+ * changes.
  */
 
 #define SPI_DEV "/dev/spidev0.0"
@@ -830,9 +861,18 @@ static void ev(const char *fmt, ...)
     pthread_mutex_unlock(&out_lock);
 }
 
+/* a callsign as one word of an event */
+static char *word(char *call)
+{
+    for (char *c = call; *c; c++)
+        if (*c == ' ')
+            *c = '_';
+    return call;
+}
+
 static void on_call(void *user, const lsf_t *l, int frames)
 {
-    char src[10] = "", dst[10] = "";
+    char src[10] = "", dst[10] = "", talker[10] = "";
 
     (void)user;
     if (!rad.on)
@@ -843,7 +883,97 @@ static void on_call(void *user, const lsf_t *l, int frames)
     }
     decode_callsign_bytes(dst, l->dst);
     decode_callsign_bytes(src, l->src);
-    ev("CALL %s > %s CAN %d", src, dst, (l->type[0] << 8 | l->type[1]) >> 7 & 15);
+    /* behind a gateway the talker is in the META */
+    if (((l->type[1] >> 3) & 15) == 2 << 2)
+        decode_callsign_bytes(talker, l->meta);
+    spk_talker(talker[0] ? talker : src);
+    ev("CALL %s > %s CAN %d TYPE %02X%02X", word(src), word(dst),
+       (l->type[0] << 8 | l->type[1]) >> 7 & 15, l->type[0], l->type[1]);
+}
+
+/* what the META says, as one event, when it is new. The blocks of a longer
+ * text (13 bytes each, the first byte says which of which) take turns: the
+ * missing ones are "..." until they come. */
+static void on_meta(void *user, const lsf_t *l)
+{
+    static struct {
+        uint8_t id[14]; /* DST SRC TYPE of the call */
+        uint8_t used, have, t[4][13];
+        char last[160];
+    } m;
+    uint16_t type = (uint16_t)(l->type[0] << 8 | l->type[1]);
+    const uint8_t *d = l->meta;
+    char s[160] = "none";
+    bool any = false;
+
+    (void)user;
+    for (int i = 0; i < 14; i++)
+        any |= d[i] != 0;
+    if (memcmp(m.id, l, sizeof(m.id))) {
+        memset(&m, 0, sizeof(m));
+        memcpy(m.id, l, sizeof(m.id));
+    }
+    if ((type >> 3) & 3) {
+        snprintf(s, sizeof(s), "enc"); /* a nonce */
+    } else if (any && ((type >> 5) & 3) == 0) {
+        uint8_t used = d[0] >> 4, now = d[0] & 15;
+        int i = now == 1 ? 0 : now == 2 ? 1 : now == 4 ? 2 : now == 8 ? 3 : -1;
+
+        if (i < 0 || !(used & now) || (used & (used + 1))) {
+            goto raw;
+        } else {
+            char *p = s + sprintf(s, "text ");
+            if (used != m.used) {
+                m.used = used;
+                m.have = 0;
+            }
+            memcpy(m.t[i], d + 1, 13);
+            m.have |= now;
+            for (i = 0; i < 4 && (used >> i & 1); i++) {
+                if (m.have >> i & 1)
+                    for (int k = 0; k < 13; k++)
+                        *p++ = m.t[i][k] < 0x20 || m.t[i][k] == 0x7F ? ' ' : (char)m.t[i][k];
+                else
+                    p += sprintf(p, "...");
+            }
+            while (p > s + 5 && p[-1] == ' ')
+                p--;
+            *p = '\0';
+            if (p == s + 5)
+                snprintf(s, sizeof(s), "none");
+        }
+    } else if (any && ((type >> 5) & 3) == 2) {
+        char a[10] = "", b[10] = "";
+
+        decode_callsign_bytes(a, d);
+        for (int i = 6; i < 12; i++)
+            if (d[i]) { /* Callsign Field 2 is optional */
+                decode_callsign_bytes(b, d + 6);
+                break;
+            }
+        snprintf(s, sizeof(s), "ecd %s %s", a[0] ? word(a) : "-", b[0] ? word(b) : "-");
+    } else if (any && ((type >> 5) & 3) == 1) {
+        uint8_t src, sta, val;
+        uint16_t course;
+        float lat, lon, alt, speed, radius;
+
+        if (get_LSF_meta_position(&src, &sta, &lat, &lon, &val, &alt, &course, &speed, &radius, l))
+            return;
+        snprintf(s, sizeof(s), "pos %.5f %.5f %u %.0f %.0f %u %u", (double)lat, (double)lon, val,
+                 (double)alt, (double)speed, course, sta);
+    } else if (any) {
+        char *p;
+    raw:
+        p = s + sprintf(s, "raw ");
+        for (int i = 0; i < 14; i++)
+            p += sprintf(p, "%02X", d[i]);
+    }
+    if (!strcmp(s, m.last))
+        return;
+    snprintf(m.last, sizeof(m.last), "%s", s);
+    say("M17_DEC", "META %s", s);
+    if (rad.on)
+        ev("META %s", s);
 }
 
 static void radio_sms(const lsf_t *l, const char *sms)
@@ -858,7 +988,7 @@ static void radio_sms(const lsf_t *l, const char *sms)
     for (char *c = t; *c; c++) /* one line */
         if (*c == '\n' || *c == '\r')
             *c = ' ';
-    ev("TEXT %s > %s %s", src, dst, t);
+    ev("TEXT %s > %s %s", word(src), word(dst), t);
 }
 
 /*
@@ -944,9 +1074,10 @@ static void on_sig(void *user, const struct m17_rx_sig *r)
     }
     say("M17_DEC", "signature %s, signer %s, destination %s, %s, %s", st[res], signer, dst, when,
         check);
-    if (rad.on)
-        ev("SIG %s %s %s %s %s %s", st[res], signer, dst, when, check,
-           r->have_auth && strcasecmp(signer, orig) ? "signer" : "-");
+    if (rad.on) {
+        const char *warn = r->have_auth && strcasecmp(signer, orig) ? "signer" : "-";
+        ev("SIG %s %s %s %s %s %s", st[res], word(signer), word(dst), when, check, warn);
+    }
 }
 
 static uint32_t rf_hz(uint32_t f)
@@ -1665,7 +1796,7 @@ static void usage(const char *p)
 
 int main(int argc, char **argv)
 {
-    struct m17_rx_cb cb = { on_fields, on_voice, on_call, on_sig };
+    struct m17_rx_cb cb = { on_fields, on_voice, on_call, on_sig, on_meta };
     const char *rec = NULL, *wav = NULL;
     pthread_t rt, st, tt;
     int c;

@@ -126,6 +126,8 @@ static void call_start(struct m17_rx *rx, const lsf_t *l, const char *how, bool 
     rx->cb.fields(rx->user, l, NULL);
     if (rx->cb.call)
         rx->cb.call(rx->user, l, 0);
+    if (rx->cb.meta)
+        rx->cb.meta(rx->user, l);
 }
 
 /* the end of a signed call: what there is to verify */
@@ -239,6 +241,8 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
                 rx->lsf = rx->lich; /* a new META */
                 rx->cb.fields(rx->user, &rx->lsf, NULL);
             }
+            if (rx->cb.meta)
+                rx->cb.meta(rx->user, &rx->lich);
         }
     }
     rx->next_fn = ((ok ? fn : rx->next_fn) + 1) & 0x7FFF;

@@ -10,7 +10,7 @@ PREFIX ?= /usr
 SRC = linht-m17.c rx.c tx.c dsp.c sign.c m17sig.c sha-2/sha-256.c micro-ecc/uECC.c
 C2 = $(wildcard codec2-mod/src/*.c)
 
-linht-m17: $(SRC) $(C2) rx.h tx.h dsp.h sign.h m17sig.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../linht-cal/caltab.h
+linht-m17: $(SRC) $(C2) rx.h tx.h dsp.h vagc.h sign.h m17sig.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../linht-cal/caltab.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Icodec2-mod/inc -Imicro-ecc -Isha-2 $(LDFLAGS) -std=gnu11 -o $@ $(SRC) $(C2) \
 		-lm17 -lzmq -lasound -lsystemd -lsx1255 -llinht-ctrl -lpthread -lm
 

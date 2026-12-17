@@ -38,6 +38,10 @@ struct m17_rx_cb {
     void (*call)(void *user, const lsf_t *lsf, int frames);
     /* a signed call ended, before call(NULL), may be NULL */
     void (*sig)(void *user, const struct m17_rx_sig *s);
+    /* the Link Setup Data as received: at the start of a call, after call(),
+     * and again from every complete LICH (6 frames), with the block of a
+     * multi-block Text Data META that is its turn, may be NULL */
+    void (*meta)(void *user, const lsf_t *lsf);
 };
 
 struct m17_rx {

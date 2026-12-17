@@ -387,6 +387,7 @@ static struct {
     bool gnss_on;   /* gnss: enabled, the header's satellite icon only then */
     long m17_freq;
     int disp_timeout;
+    bool rx_light;      /* a reception switches the light on, as a key does */
     int ssb_lo, ssb_hi; /* USB/LSB audio filter, Hz */
     /* FM: the fm block of settings.yaml */
     bool fm_wide, fm_pre, fm_de;
@@ -569,6 +570,7 @@ static void load_settings(void)
     }
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
+    cfg.rx_light = disp && yaml_first(disp, "on_rx", v, sizeof(v)) && !strcmp(v, "true");
     lcd_backlight_config((int)yaml_num(disp, "brightness", 255));
     /* the keypad backlight follows the display */
     kbd_backlight_config(!(kbd && yaml_first(kbd, "backlight", v, sizeof(v)) &&
@@ -1035,6 +1037,7 @@ static struct {
     size_t len;
     double seen;       /* last line from it */
     bool tx, locked;
+    bool voice;         /* TETRA: good speech frames arrive */
     long tx_hz;         /* linht-analog: where it transmits ("TX on HZ"), RX + shift in FM */
     float level, offset; /* TETRA: the received carrier against the LO, Hz */
     int mode;            /* the mode it was started for */
@@ -1047,6 +1050,15 @@ static struct {
     double call_t;           /* its start, or the end of the last one */
     char heard[10], to[10];  /* the last call */
     int heard_can;
+    unsigned type;           /* TYPE of its Link Setup Data */
+    char meta[8];            /* kind of its META (linht-m17 "META ..."), empty: none yet */
+    char mtext[64];          /* text: the text, raw: the bytes */
+    char cf1[10], cf2[10];   /* ecd: who talks, and the reflector if there is one */
+    struct {
+        float lat, lon, alt, speed;
+        int flags, course, station;
+    } pos;
+    int frames;              /* at its end */
     /* its signature (linht-m17 "SIG ..."), sig empty: unsigned */
     char sig[12], sig_by[10], sig_chk[10];
     bool sig_warn;           /* the signer is not the originator */
@@ -1181,7 +1193,7 @@ static void tetra_gone(void)
         close(tt.out);
     tt.in = tt.out = -1;
     tt.pid = 0;
-    tt.tx = tt.locked = false;
+    tt.tx = tt.locked = tt.voice = tt.call = false;
     tt.len = 0;
     system(TX_OFF);
 }
@@ -1519,11 +1531,38 @@ static void tetra_start(int mode)
     }
 }
 
+/* a callsign in an event of linht-m17: its spaces are "_" there */
+static void m17_call(char d[10], const char *s)
+{
+    snprintf(d, 10, "%.9s", strcmp(s, "-") ? s : "");
+    for (; *d; d++)
+        if (*d == '_')
+            *d = ' ';
+}
+
+/* something is received: a call in M17, speech in TETRA, the open squelch in FM */
+static bool rx_active(void)
+{
+    return tt.pid > 0 && !tt.tx &&
+           (tt.mode == M_M17 ? tt.call : is_tetra(tt.mode) ? tt.voice : tt.mode == M_FM && tt.locked);
+}
+
+/* the green LED shows it */
+static void rx_led(void)
+{
+    static bool lit;
+    bool on = rx_active();
+
+    if (on != lit && linht_ctrl_green_led_set(on) == 0)
+        lit = on;
+}
+
 /* what linht-m17 says, see its radio mode */
 static void m17_line(char *l)
 {
     char a[16], b[16];
     int can = 0, n = 0;
+    unsigned type = 0;
 
     if (sscanf(l, "STAT level %f", &tt.level) == 1 || !strncmp(l, "STAT", 4))
         return;
@@ -1531,19 +1570,35 @@ static void m17_line(char *l)
         tt.tx = true;
     } else if (!strncmp(l, "TX off", 6) || !strncmp(l, "RX ", 3)) {
         tt.tx = false;
-    } else if (sscanf(l, "CALL %15s > %15s CAN %d", a, b, &can) == 3) {
-        snprintf(tt.heard, sizeof(tt.heard), "%.9s", a);
-        snprintf(tt.to, sizeof(tt.to), "%.9s", b);
+    } else if (sscanf(l, "CALL %15s > %15s CAN %d TYPE %x", a, b, &can, &type) >= 3) {
+        m17_call(tt.heard, a);
+        m17_call(tt.to, b);
         tt.heard_can = can;
+        tt.type = type;
+        tt.meta[0] = tt.cf1[0] = tt.cf2[0] = '\0';
+        tt.frames = 0;
         tt.call = true;
         tt.call_t = now_s();
         tt.info[3][0] = '\0';
         tt.sig[0] = '\0';
+    } else if (sscanf(l, "META %7s %n", tt.meta, &n) == 1) {
+        if (!strcmp(tt.meta, "ecd") && sscanf(l + n, "%15s %15s", a, b) == 2) {
+            m17_call(tt.cf1, a);
+            m17_call(tt.cf2, b);
+        } else if (!strcmp(tt.meta, "pos")) {
+            if (sscanf(l + n, "%f %f %d %f %f %d %d", &tt.pos.lat, &tt.pos.lon, &tt.pos.flags,
+                       &tt.pos.alt, &tt.pos.speed, &tt.pos.course, &tt.pos.station) != 7)
+                tt.meta[0] = '\0';
+        } else {
+            snprintf(tt.mtext, sizeof(tt.mtext), "%s", n ? l + n : "");
+        }
     } else if (!strncmp(l, "SIG ", 4)) {
         char st[12], by[10], dst[10], when[24], chk[10], warn[10];
         if (sscanf(l, "SIG %11s %9s %9s %23s %9s %9s", st, by, dst, when, chk, warn) == 6) {
             snprintf(tt.sig, sizeof(tt.sig), "%s", st);
             snprintf(tt.sig_by, sizeof(tt.sig_by), "%s", by);
+            if (strcmp(by, "-"))
+                m17_call(tt.sig_by, by);
             snprintf(tt.sig_chk, sizeof(tt.sig_chk), "%s", chk);
             tt.sig_warn = !strcmp(warn, "signer");
             fprintf(stderr, "linht-menu: M17 signature %s, signer %s, to %s, %s, %s%s\n", st, by,
@@ -1552,12 +1607,17 @@ static void m17_line(char *l)
     } else if (!strncmp(l, "END", 3)) {
         tt.call = false;
         tt.call_t = now_s();
+        sscanf(l, "END %d", &tt.frames);
     } else if (sscanf(l, "TEXT %15s > %15s %n", a, b, &n) == 2 && n > 0) {
-        msg_store("M17", a, b, l + n, false);
+        char from[10], to[10];
+
+        m17_call(from, a);
+        m17_call(to, b);
+        msg_store("M17", from, to, l + n, false);
         {
             char pv[48];
             utf8_cut(pv, sizeof(pv), l + n, 15);
-            snprintf(tt.info[3], sizeof(tt.info[3]), "%.9s: %s", a, pv);
+            snprintf(tt.info[3], sizeof(tt.info[3]), "%.9s: %s", from, pv);
         }
         say("message received");
     } else if (!strncmp(l, "SENT ", 5)) {
@@ -1634,6 +1694,8 @@ static void tetra_line(char *l)
         tt.tx = false;
     } else if (!strncmp(l, "SYNC ", 5)) {
         tt.locked = l[5] == '1';
+    } else if (!strncmp(l, "VOICE ", 6)) {
+        tt.voice = l[6] == '1';
     } else if (!strncmp(l, "CELL ", 5)) {
         snprintf(tt.info[0], sizeof(tt.info[0]), "%.18s", l + 5);
     } else if (!strncmp(l, "CHANNEL ", 8)) {
@@ -1722,7 +1784,7 @@ static void tetra_stop(void)
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET, S_REMOTE,
-              S_FART, S_FARTSET, S_DEMO };
+              S_FART, S_FARTSET, S_DEMO, S_LSD };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -2216,13 +2278,14 @@ static void draw_spec(void)
  * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
  * setting at its start.
  */
-enum { SU_CALL, SU_DMR, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ,
+enum { SU_CALL, SU_DMR, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_RXL, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ,
        SU_QTH, SU_ALT, SU_CAL, SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
 static const int su_bright[] = { 32, 64, 128, 192, 255 };
 
 static struct {
     bool gnss, kbd, agc;
+    bool rxl, rxl0;              /* light on reception */
     int disp, bright; /* indices into su_disp, su_bright */
     bool gnss0, kbd0, agc0;
     int disp0, bright0;
@@ -2320,6 +2383,7 @@ static void setup_open(void)
     }
     su.agc = agc.enabled;
     su.agc0 = su.agc;
+    su.rxl = su.rxl0 = cfg.rx_light;
     su.gnss0 = su.gnss;
     su.disp0 = su.disp;
     su.kbd0 = su.kbd;
@@ -2387,6 +2451,11 @@ static void setup_save(void)
         ok &= yaml_set_sub("display", "timeout", v, "#seconds before auto-off") == 0;
         cfg.disp_timeout = su_disp[su.disp];
     }
+    if (su.rxl != su.rxl0) {
+        ok &= yaml_set_sub("display", "on_rx", su.rxl ? "true" : "false",
+                           "#light on while receiving, display and keypad as enabled") == 0;
+        cfg.rx_light = su.rxl;
+    }
     if (su.kbd != su.kbd0)
         ok &= yaml_set_sub("keyboard", "backlight", su.kbd ? "true" : "false", "#keypad light") == 0;
     if (su.bright != su.bright0) {
@@ -2439,7 +2508,7 @@ static void setup_save(void)
     lcd_backlight_config(su_bright[su.dbright]);
     lcd_backlight(true);
     if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0 ||
-        su.agc != su.agc0 || su.tsync != su.tsync0 || strcmp(su.loc, su.loc0) ||
+        su.agc != su.agc0 || su.rxl != su.rxl0 || su.tsync != su.tsync0 || strcmp(su.loc, su.loc0) ||
         strcmp(su.call, su.call0) || su.dmr != su.dmr0 ||
         su.dbright != su.dbright0 || su.alt != su.alt0 || su.tz != su.tz0)
         say(ok ? "saved" : "saving failed");
@@ -2526,6 +2595,7 @@ static void keys_setup(enum key k)
             lcd_backlight(true);
             break;
         case SU_AGC: su.agc = !su.agc; break;
+        case SU_RXL: su.rxl = !su.rxl; break;
         case SU_DISP: su.disp = su.disp + d < 0 ? 0 : su.disp + d > 6 ? 6 : su.disp + d; break;
         case SU_BRIGHT: su.bright = su.bright + d < 0 ? 0 : su.bright + d > 4 ? 4 : su.bright + d;
             kbd_backlight_config(su.kbd, su_bright[su.bright]); /* seen at once */
@@ -2579,6 +2649,7 @@ static void draw_setup(void)
     su_row(SU_DBRIGHT, "Display brightness", C_VAL, "%d%%", su_bright[su.dbright] * 100 / 255);
     su_row(SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "%s", su.kbd ? "on" : "off");
     su_row(SU_BRIGHT, "Keypad brightness", C_VAL, "%d%%", su_bright[su.bright] * 100 / 255);
+    su_row(SU_RXL, "Light on RX", su.rxl ? C_OK : C_DIM, "%s", su.rxl ? "on" : "off");
     su_row(SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "%s", su.agc ? "on" : "off");
     if (su.gnss)
         su_row(SU_TSYNC, "Time from GNSS", su.tsync ? C_OK : C_DIM, "%s", su.tsync ? "on" : "off");
@@ -4551,6 +4622,139 @@ static void keys_modes(enum key k)
     }
 }
 
+/* who talks in an M17 call: behind a reflector or a repeater SRC is the
+ * gateway, and the station is Callsign Field 1 of Extended Callsign Data */
+static const char *m17_talker(void)
+{
+    return !strcmp(tt.meta, "ecd") && tt.cf1[0] ? tt.cf1 : tt.heard;
+}
+
+/* a callsign for the screen: M17 pads it with spaces in front of the module
+ * ("WK9Z    D"), one is enough. Good for two in one line. */
+static const char *m17_show(const char *call)
+{
+    static char b[2][10];
+    static int i;
+    char *d = b[i ^= 1];
+
+    *d = '\0';
+    for (int k = 0; *call && k < 9; call++)
+        if (*call != ' ' || (k && d[k - 1] != ' '))
+            d[k++] = *call, d[k] = '\0';
+    return d;
+}
+
+static void m17_pos(char *s, size_t n)
+{
+    snprintf(s, n, "%.4f%c %.4f%c", fabs((double)tt.pos.lat), tt.pos.lat < 0 ? 'S' : 'N',
+             fabs((double)tt.pos.lon), tt.pos.lon < 0 ? 'W' : 'E');
+}
+
+/* rows 4 to 6 of the M17 screen: who, over what, to whom, the META */
+static void draw_lsd_short(void)
+{
+    char m[64] = "no META";
+    Color c = C_VAL;
+
+    kv(4, false, "From", tt.call ? C_OK : C_VAL, "%s", m17_show(m17_talker()));
+    if (!strcmp(tt.meta, "ecd")) {
+        kv(5, false, "Via", C_VAL, "%s%s%s", m17_show(tt.heard), tt.cf2[0] ? " " : "",
+           m17_show(tt.cf2));
+        kv(6, false, "To", C_VAL, "%s  CAN %d", m17_show(tt.to), tt.heard_can);
+        return;
+    }
+    kv(5, false, "To", C_VAL, "%s  CAN %d", m17_show(tt.to), tt.heard_can);
+    if (!strcmp(tt.meta, "text"))
+        utf8_cut(m, sizeof(m), tt.mtext, 26);
+    else if (!strcmp(tt.meta, "pos") && (tt.pos.flags & 8))
+        m17_pos(m, sizeof(m));
+    else if (!strcmp(tt.meta, "pos"))
+        snprintf(m, sizeof(m), "position: no fix");
+    else if (!strcmp(tt.meta, "enc"))
+        snprintf(m, sizeof(m), "encrypted"), c = C_WARN;
+    else if (!strcmp(tt.meta, "raw"))
+        snprintf(m, sizeof(m), "META not known: ENT");
+    else
+        c = C_DIM;
+    text(2, 14 + 12 * 6, c, m);
+}
+
+/* all of the Link Setup Data of the last call, ENT in the M17 mode */
+static void draw_lsd(void)
+{
+    static const char *const data[] = { "reserved", "data", "voice", "voice+data" };
+    static const char *const enc[] = { "", "scrambled", "AES", "encrypted" };
+    static const char *const sta[] = { "fixed", "mobile", "handheld" };
+    unsigned e = tt.type >> 3 & 3;
+    long t = (long)(now_s() - tt.call_t);
+    char a[64];
+
+    header("LSD");
+    if (!tt.heard[0]) {
+        text(2, 26, C_DIM, "nothing heard yet");
+        footer("ESC back", NULL);
+        return;
+    }
+    kv(0, false, "Source", tt.call ? C_OK : C_VAL, "%s", m17_show(tt.heard));
+    kv(1, false, "Dest", C_VAL, "%s", m17_show(tt.to));
+    kv(2, false, "Type", C_VAL, "%04X  CAN %d", tt.type, tt.heard_can);
+    kv(3, false, "Payload", e ? C_WARN : C_VAL, "%s%s%s%s", data[tt.type >> 1 & 3], e ? ", " : "", enc[e],
+       tt.type & 0x800 ? ", signed" : "");
+    if (!strcmp(tt.meta, "ecd")) {
+        kv(4, false, "META", C_DIM, "ext. callsign data");
+        kv(5, false, "Talker", C_OK, "%s", tt.cf1[0] ? m17_show(tt.cf1) : "--");
+        kv(6, false, "Reflector", C_VAL, "%s", tt.cf2[0] ? m17_show(tt.cf2) : "--");
+    } else if (!strcmp(tt.meta, "text")) {
+        size_t n;
+
+        kv(4, false, "META", C_DIM, "text");
+        utf8_cut(a, sizeof(a), tt.mtext, 26);
+        n = strlen(a);
+        text(2, 14 + 12 * 5, C_VAL, a);
+        utf8_cut(a, sizeof(a), tt.mtext + n, 26);
+        text(2, 14 + 12 * 6, C_VAL, a);
+    } else if (!strcmp(tt.meta, "pos")) {
+        kv(4, false, "META", C_DIM, "position, %s",
+           tt.pos.station >= 0 && tt.pos.station < 3 ? sta[tt.pos.station] : "?");
+        m17_pos(a, sizeof(a));
+        text(2, 14 + 12 * 5, tt.pos.flags & 8 ? C_VAL : C_DIM, tt.pos.flags & 8 ? a : "no position");
+        a[0] = '\0';
+        if (tt.pos.flags & 4)
+            snprintf(a, sizeof(a), "%.0f m  ", (double)tt.pos.alt);
+        if (tt.pos.flags & 2)
+            snprintf(a + strlen(a), sizeof(a) - strlen(a), "%.0f km/h  %d\u00B0", (double)tt.pos.speed,
+                     tt.pos.course);
+        text(2, 14 + 12 * 6, C_VAL, a);
+    } else if (!strcmp(tt.meta, "raw")) {
+        kv(4, false, "META", C_DIM, "not known");
+        snprintf(a, sizeof(a), "%.14s", tt.mtext);
+        text(2, 14 + 12 * 5, C_VAL, a);
+        text(2, 14 + 12 * 6, C_VAL, strlen(tt.mtext) > 14 ? tt.mtext + 14 : "");
+    } else {
+        kv(4, false, "META", C_DIM, "%s", !strcmp(tt.meta, "enc") ? "nonce" : "none");
+    }
+    if (tt.call)
+        kv(7, false, "Call", C_OK, "now, %ld s", t);
+    else if (t < 7200)
+        kv(7, false, "Call", C_DIM, "%.0f s, %ld %s ago", tt.frames * 0.04, t < 120 ? t : t / 60,
+           t < 120 ? "s" : "min");
+    else
+        kv(7, false, "Call", C_DIM, "%.0f s, %ld h ago", tt.frames * 0.04, t / 3600);
+    footer("ESC back", NULL);
+}
+
+static void keys_rx(enum key k);
+
+static void keys_lsd(enum key k)
+{
+    if (k == K_ESC || k == K_ENT) {
+        scr = S_RX;
+    } else if (k == K_PTT || k == K_PTT_UP) { /* PTT works here too */
+        scr = S_RX;
+        keys_rx(k);
+    }
+}
+
 /* the receiver screen of FM, SSB and TETRA */
 static void draw_rx(void)
 {
@@ -4581,7 +4785,10 @@ static void draw_rx(void)
         snprintf(s, sizeof(s), "%.1f kHz", sp / 1000.0);
     else
         snprintf(s, sizeof(s), "%ld kHz", sp / 1000);
-    kv(3, false, "Step", C_VAL, "%s", s);
+    /* M17 with a call: its Link Setup Data needs the row */
+    bool lsd = st.mode == M_M17 && tt.heard[0] && !tt.tx && tt.pid > 0;
+    if (!lsd)
+        kv(3, false, "Step", C_VAL, "%s", s);
     if (st.mode == M_M17) {
         if (tt.tx) {
             rect(0, 14 + 12 * 4 - 1, W, 12, C_BAD);
@@ -4592,7 +4799,7 @@ static void draw_rx(void)
                 text(2, 14 + 12 * 4, C_TXT, b);
             }
         } else if (tt.pid > 0) {
-            kv(4, false, "Level", tt.call ? C_OK : C_DIM, "%.0f dBFS", tt.level);
+            kv(lsd ? 3 : 4, false, "Level", tt.call ? C_OK : C_DIM, "%.0f dBFS", tt.level);
         } else {
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
         }
@@ -4600,8 +4807,12 @@ static void draw_rx(void)
             long age = (long)(now_s() - tt.call_t);
             char a[32];
 
-            kv(5, false, "Heard", tt.call ? C_OK : C_VAL, "%s", tt.heard);
-            kv(6, false, "To", C_VAL, "%s  CAN %d", tt.to, tt.heard_can);
+            if (lsd) {
+                draw_lsd_short();
+            } else {
+                kv(5, false, "Heard", C_VAL, "%s", m17_show(m17_talker()));
+                kv(6, false, "To", C_VAL, "%s  CAN %d", tt.to, tt.heard_can);
+            }
             if (tt.call)
                 snprintf(a, sizeof(a), "now");
             else if (age < 120)
@@ -4704,7 +4915,8 @@ static void draw_rx(void)
             return;
         }
     }
-    footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? "PTT  # sms  * set  0-9 freq" :
+    footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? (tt.heard[0] ? "ENT LSD  # sms  * set" :
+                                                             "PTT  # sms  * set  0-9 freq") :
            is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" :
            is_ssb(st.mode) && ssbf_sel == 2 ? "</> level  * done  ESC undo" :
            is_ssb(st.mode) && ssbf_sel >= 0 ? "</> 20 Hz  * next  ESC undo" :
@@ -5258,7 +5470,7 @@ static void keys_medit(enum key k)
     else if (medit_for == ME_TO)
         snprintf(m17_to, sizeof(m17_to), "%.9s", medit.text);
     else
-        snprintf(mset.text, sizeof(mset.text), "%s", medit.text);
+        snprintf(mset.text, sizeof(mset.text), "%.*s", M17_META_MAX, medit.text);
     scr = medit_for == ME_TO ? S_TSEND : S_MSET;
 }
 
@@ -5566,6 +5778,8 @@ static void keys_rx(enum key k)
         if (k == K_ENT && !n) {
             if (tt.pid <= 0)
                 tetra_start(st.mode);
+            else if (st.mode == M_M17 && tt.heard[0] && !tt.tx)
+                scr = S_LSD;
             return;
         }
         if (k == K_ESC && !n) {
@@ -5867,6 +6081,7 @@ int main(void)
             case S_REMOTE: keys_remote(k); break;
             case S_FART: keys_fart(k); break;
             case S_FARTSET: keys_fartset(k); break;
+            case S_LSD: keys_lsd(k); break;
             case S_TWRITE: keys_twrite(k); break;
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
@@ -5889,6 +6104,14 @@ int main(void)
                 break;
             }
         }
+        if (cfg.rx_light && rx_active()) { /* the light as after a key */
+            last_key = now_s();
+            if (!lit) {
+                backlight(true);
+                lit = true;
+                need_draw = true;
+            }
+        }
         if (lit && scr != S_DEMO && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
             backlight(false);
             lit = false;
@@ -5909,6 +6132,7 @@ int main(void)
         }
         rx_poll();
         tetra_poll();
+        rx_led();
         sats_tick();
         if (fart.on && now_s() >= fart_next) {
             fart_poll();
@@ -5968,6 +6192,7 @@ int main(void)
         case S_REMOTE: draw_remote(); break;
         case S_FART: draw_fart(); break;
         case S_FARTSET: draw_fartset(); break;
+        case S_LSD: draw_lsd(); break;
         case S_TWRITE: draw_twrite(); break;
         case S_TSEND: draw_tsend(); break;
         case S_TSET: draw_tset(); break;
@@ -6009,6 +6234,7 @@ int main(void)
     rx_stop();
     if (tt.pid > 0)
         tetra_stop();
+    rx_led();
     fart_stop(true);
     /* dark before the display is released, the next program lights it */
     backlight(false);
