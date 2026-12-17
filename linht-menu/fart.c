@@ -40,7 +40,7 @@ const struct fart_prof fart_prof[FART_PROFILES + 1] = {
     { "64QAM", 25, 60 }, { "256QAM", 25, 88 },
     { "QPSK 1/2", 110, 73 }, { "QPSK", 110, 114 }, { "16QAM 1/2", 110, 142 },
     { "16QAM", 110, 231 }, { "64QAM", 110, 314 }, { "64QAM 5/6", 110, 349 }, { "256QAM", 110, 400 },
-    { "64QAM", 350, 1000 }, { "64QAM 5/6", 350, 1100 },
+    { "64QAM", 350, 1010 }, { "64QAM 5/6", 350, 1080 },
 };
 
 struct fart_state fart;
@@ -180,6 +180,9 @@ static bool write_ini(const char *call, double ppm, const struct fart_set *s)
     ok = write_ctl_cmd(f, rate / 1000);
     fprintf(f, "[txpower]\npa_allow = yes\nindex = %d\n"
                "[phy]\nprofile = %d\n"
+               "# a spur of the radio itself, 15 to 24 dB, is no foreign carrier:\n"
+               "# with the default of FART it stopped the transmitter for up to 10 s\n"
+               "[busy]\ncarrier_db = 30\nshare_pct = 60\nclear_pct = 40\n"
                "# the menu switches the transmitter on\n"
                "[safety]\ntx_enable = no\n",
             fart_level[s->level].index, s->profile);
