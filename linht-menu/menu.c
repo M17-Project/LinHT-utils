@@ -61,6 +61,7 @@
 #include "spectrum.h"
 #include "sats.h"
 #include "fart.h"
+#include "demo.h"
 #include "../rxagc/rx_agc.h"
 
 #define W 160
@@ -1721,7 +1722,7 @@ static void tetra_stop(void)
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET, S_REMOTE,
-              S_FART, S_FARTSET };
+              S_FART, S_FARTSET, S_DEMO };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -5836,7 +5837,26 @@ int main(void)
                 backlight(true);
                 lit = true;
             }
+            if (scr == S_DEMO) { /* any key press ends it */
+                if (k != K_PTT_UP && k != K_SIDE_UP) {
+                    demo_stop();
+                    SetTargetFPS(10);
+                    scr = S_MAIN;
+                }
+                continue;
+            }
+            if (scr == S_MAIN) { /* the hidden demo, see demo.h */
+                const int d = demo_konami(k);
+                if (d == 2) {
+                    demo_start();
+                    SetTargetFPS(30);
+                    scr = S_DEMO;
+                }
+                if (d)
+                    continue;
+            }
             switch (scr) {
+            case S_DEMO: break;
             case S_MAIN: keys_main(k); break;
             case S_MODES: keys_modes(k); break;
             case S_RX: keys_rx(k); break;
@@ -5867,7 +5887,7 @@ int main(void)
                 break;
             }
         }
-        if (lit && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
+        if (lit && scr != S_DEMO && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
             backlight(false);
             lit = false;
         }
@@ -5924,7 +5944,7 @@ int main(void)
          * clock, the battery, a toast running out). The spectrum moves all
          * the time. Fewer frames: less CPU and less SPI to the panel. */
         static double last_draw;
-        if (!first_frame && !need_draw && scr != S_SPEC && now_s() - last_draw < 1.0) {
+        if (!first_frame && !need_draw && scr != S_SPEC && scr != S_DEMO && now_s() - last_draw < 1.0) {
             usleep(100000); /* not WaitTime: raylib may busy-wait the end of it */
             continue;
         }
@@ -5956,6 +5976,7 @@ int main(void)
         case S_SETUP: draw_setup(); break;
         case S_SPEC: draw_spec(); break;
         case S_GNSS: draw_gnss(); break;
+        case S_DEMO: demo_draw(); break;
         }
         if (shot) {
             rlDrawRenderBatchActive(); /* raylib draws its batch in EndDrawing */
@@ -5976,6 +5997,8 @@ int main(void)
      * which cannot open the sound card while the spectrum holds it */
     if (scr == S_SPEC)
         spec_close();
+    if (scr == S_DEMO)
+        demo_stop();
     rx_stop();
     if (tt.pid > 0)
         tetra_stop();
