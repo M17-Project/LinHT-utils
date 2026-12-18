@@ -22,7 +22,10 @@
 
 #define POLL_US 1000000ULL
 // The first results: one round of all ADC channels takes 290 ms (measured).
-#define FIRST_POLL_US 400000
+#define FIRST_POLL_US 350000
+// The first charge level, for linht-menu: at boot it is on the screen
+// before D-Bus is there. Written once, "PERCENT VOLTS".
+#define EARLY_FILE "/run/linht-chargerd/battery"
 
 static struct core core;
 
@@ -80,6 +83,24 @@ static int on_timer(sd_event_source *s, uint64_t usec, void *userdata)
     return r < 0 ? r : sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
 }
 
+// The first results without D-Bus, which at boot is not ready yet: ADC on,
+// wait for one round, read it.
+static void first_level(void)
+{
+    core_poll(&core, core_now(), (double)time(NULL));
+    usleep(FIRST_POLL_US);
+    core_poll(&core, core_now(), (double)time(NULL));
+    if (isnan(core.tel.soc))
+        return;
+    core_log(6, "battery %.2f V, %.0f %%", core.m.vbat, core.tel.soc);
+    FILE *f = fopen(EARLY_FILE ".tmp", "w");
+    if (!f)
+        return; // started by hand, without the folder
+    fprintf(f, "%.1f %.3f\n", core.tel.soc, core.m.vbat);
+    if (fclose(f) == 0)
+        rename(EARLY_FILE ".tmp", EARLY_FILE);
+}
+
 static int daemon_run(void)
 {
     sd_event *ev = NULL;
@@ -104,6 +125,7 @@ static int daemon_run(void)
     sigaddset(&ss, SIGINT);
     sigprocmask(SIG_BLOCK, &ss, NULL);
 
+    first_level();
     r = sd_event_default(&ev);
     if (r >= 0)
         r = sd_event_add_signal(ev, NULL, SIGTERM, NULL, NULL);
@@ -119,14 +141,9 @@ static int daemon_run(void)
         r = sd_bus_open_system(&bus);
     if (r >= 0)
         r = sd_bus_attach_event(bus, ev, SD_EVENT_PRIORITY_NORMAL);
-    // The first poll before the name is claimed, so clients see real values.
+    // Clients see real values from the start, see first_level().
     if (r >= 0)
     {
-        core_poll(&core, core_now(), (double)time(NULL));
-        // This poll has switched the ADC on.
-        uint64_t t1;
-        sd_event_now(ev, CLOCK_MONOTONIC, &t1);
-        sd_event_source_set_time(timer, t1 + FIRST_POLL_US);
         r = dbus_start(bus, &core);
         if (r < 0)
             core_log(3, "cannot own %s: %s", CHARGER_BUS_NAME, strerror(-r));

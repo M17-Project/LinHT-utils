@@ -1,8 +1,10 @@
 [Unit]
 Description=LinHT charger daemon (BQ25792 on I2C bus 2)
-After=dbus.service systemd-remount-fs.service
+After=dbus.socket systemd-remount-fs.service
 # Early, for the menu's header: without the default dependencies (they wait
-# for sysinit.target), D-Bus is early too (meta-linht-software, dbus)
+# for sysinit.target), D-Bus is early too (meta-linht-software, dbus). Only
+# after its socket: the first measurement runs while the bus still starts,
+# and is in /run/linht-chargerd/battery until the bus answers
 DefaultDependencies=no
 Conflicts=shutdown.target
 Before=shutdown.target
@@ -18,6 +20,7 @@ ExecStopPost=/usr/bin/linht-chargerd --restore
 Restart=always
 RestartSec=2
 StateDirectory=linht-chargerd
+RuntimeDirectory=linht-chargerd
 # /tmp and /var/tmp are read only too (strict). No PrivateTmp, it waits for
 # systemd-tmpfiles-setup
 ProtectSystem=strict

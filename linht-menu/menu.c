@@ -711,6 +711,8 @@ out:
     return ok;
 }
 
+static double menu_start; /* when the menu was started, now_s() */
+
 #define CHG "org.m17project.linht.Charger1", "/org/m17project/linht/Charger1", "org.m17project.linht.Charger1"
 #define GNS "org.m17project.linht.Gnss1", "/org/m17project/linht/Gnss1", "org.m17project.linht.Gnss1"
 
@@ -718,7 +720,23 @@ static struct {
     bool ok, usb;
     double soc, bv, bi, bp, uv, ui, up, runtime, ttf;
     char state[24];
+    bool early; /* soc is the first level of linht-chargerd, from its file */
 } chg;
+
+/* At boot the first picture comes before D-Bus answers: until then the level
+ * that linht-chargerd measured at its start. True when it is new. */
+static bool early_level(void)
+{
+    char t[32];
+    double v;
+
+    if (chg.early || (chg.ok && !isnan(chg.soc)) ||
+        !read_line("/run/linht-chargerd/battery", t, sizeof(t)) || sscanf(t, "%lf", &v) != 1)
+        return false;
+    chg.soc = v;
+    chg.early = true;
+    return true;
+}
 
 static struct {
     bool ok;
@@ -764,7 +782,12 @@ static void refresh_live(void)
     if (!bus && sd_bus_open_system(&bus) < 0)
         bus = NULL;
 
+    const double before = chg.soc;
     chg.ok = prop(CHG, "StateOfChargePercent", &chg.soc, NULL, 0);
+    if (chg.ok && !isnan(chg.soc))
+        chg.early = false;
+    else if (chg.early)
+        chg.soc = now_s() - menu_start < 10 ? before : NAN; /* the service is gone */
     if (chg.ok) {
         prop(CHG, "BatteryVoltage", &chg.bv, NULL, 0);
         prop(CHG, "BatteryCurrent", &chg.bi, NULL, 0);
@@ -1841,7 +1864,7 @@ static void header(const char *title)
 
     int bx = 158;
     /* chargerd has no estimate yet (NaN) right after its start */
-    if (chg.ok && !isnan(chg.soc)) {
+    if ((chg.ok || chg.early) && !isnan(chg.soc)) {
         snprintf(b, sizeof(b), "%.0f%%", chg.soc);
         rtext(bx, 0, batt_col(chg.soc), b);
         bx -= FW * (int)strlen(b);
@@ -1947,7 +1970,7 @@ static void cell_status(int i, char *s, size_t n, Color *c)
         *c = C_VAL;
         break;
     case 8:
-        if (chg.ok && !isnan(chg.soc)) {
+        if ((chg.ok || chg.early) && !isnan(chg.soc)) {
             snprintf(s, n, "%.0f%%", chg.soc);
             *c = batt_col(chg.soc);
         } else {
@@ -5950,7 +5973,7 @@ int main(void)
 
     double next_refresh = 0; /* right after the first frame */
     double last_key = now_s();
-    const double menu_start = now_s();
+    menu_start = now_s();
     bool lit = true;
 
     while (!quit && !WindowShouldClose()) {
@@ -6032,6 +6055,8 @@ int main(void)
             state_flush();
         /* not before the first frame: at boot D-Bus is just starting, and the
          * first question waits for it */
+        if (now_s() - menu_start < 10 && early_level())
+            need_draw = true;
         if (!first_frame && now_s() >= next_refresh) {
             bool was = chg.ok && !isnan(chg.soc) && gns.ok;
 
