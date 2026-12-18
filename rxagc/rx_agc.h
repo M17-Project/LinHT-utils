@@ -26,8 +26,10 @@
  * at -7.5 dBFS and looked fine. So the AGC leaves the PGA at 24 dB, and with
  * a lower setting its levels below go down with the PGA.
  *
- * At full scale it takes 12 dB at once, above -6 dBFS 6 dB, above -12 dBFS
- * 2 dB, then it waits 300 ms for the buffered samples to pass. After 1 s below
+ * At full scale it takes 12 dB at once, and 24 dB if the next level is still at
+ * full scale, above -6 dBFS 6 dB, above -12 dBFS 2 dB. It uses the next level
+ * that has only samples from after the change, about 100 ms later (measured:
+ * a change is in the samples within one period of 50 ms). After 1 s below
  * -30 dBFS it gives back as much as brings the largest level of that second to
  * -20 dBFS, at least one step: one step at a time left the receiver deaf for
  * more than a minute after a strong signal. Without fresh levels (nothing
@@ -58,7 +60,8 @@
 #define RX_AGC_BACK -20.0f  /* dBFS: the level after giving gain back */
 #define RX_AGC_PGA 24       /* dB: below it the levels above go down with the PGA */
 #define RX_AGC_RELEASE_S 1.0
-#define RX_AGC_SETTLE_S 0.3 /* after a change: the buffered samples pass */
+#define RX_AGC_SETTLE_S 0.08 /* after a change: one period of rx_level.h and 30 ms */
+#define RX_AGC_HOLD_S 0.3    /* after a transmission: the buffered samples pass */
 
 struct rx_agc_gain {
     int lna, pga;       /* dB as libsx1255 takes them */
@@ -68,6 +71,7 @@ struct rx_agc_gain {
 
 struct rx_agc {
     bool enabled, hold, applied;
+    bool clipped;             /* the last level was at full scale */
     struct rx_agc_gain step[RX_AGC_MAX_STEPS];
     int n, i;                 /* steps, the current one */
     const struct rx_level *lvl;
@@ -155,7 +159,7 @@ static inline void rx_agc_reapply(struct rx_agc *a)
 static inline void rx_agc_hold(struct rx_agc *a, bool hold)
 {
     if (a->hold && !hold)
-        a->settle = rx_level_now() + RX_AGC_SETTLE_S;
+        a->settle = rx_level_now() + RX_AGC_HOLD_S;
     a->hold = hold;
 }
 
@@ -204,7 +208,7 @@ static inline bool rx_agc_poll(struct rx_agc *a)
     if (rx_level_read(a->lvl, &l) != 0 || l.seq == a->seen)
         return false;
     a->seen = l.seq;
-    if (a->hold || now - l.mono > 0.5 || now < a->settle) {
+    if (a->hold || now - l.mono > 0.5 || l.mono < a->settle) {
         a->low_since = 0;
         return false;
     }
@@ -215,11 +219,15 @@ static inline bool rx_agc_poll(struct rx_agc *a)
     if (a->step[i].pga < RX_AGC_PGA)
         peak += (float)(RX_AGC_PGA - a->step[i].pga);
     if (peak > RX_AGC_TOP) {
-        float want = a->step[i].red + (peak > RX_AGC_CLIP ? 12 : peak > RX_AGC_HIGH ? 6 : 2);
+        bool clip = peak > RX_AGC_CLIP;
+        float want = a->step[i].red +
+                     (clip ? (a->clipped ? 24 : 12) : peak > RX_AGC_HIGH ? 6 : 2);
+        a->clipped = clip;
         while (i < a->n - 1 && a->step[i].red < want)
             i++;
         a->low_since = 0;
     } else if (peak < RX_AGC_LOW) {
+        a->clipped = false;
         if (!a->low_since) {
             a->low_since = now;
             a->low_peak = peak;
@@ -233,6 +241,7 @@ static inline bool rx_agc_poll(struct rx_agc *a)
             a->low_since = 0;
         }
     } else {
+        a->clipped = false;
         a->low_since = 0;
     }
     if (i == a->i)
