@@ -17,11 +17,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -31,6 +34,7 @@
 #define DH 128
 #define SCORES "/var/lib/linht/extra-scores"
 #define COREMARK "/usr/bin/linht-coremark"
+#define EMMC "/dev/mmcblk0" /* only read */
 
 typedef struct r3_rgb rgb;
 static rgb fb[DH][DW];
@@ -666,11 +670,199 @@ static void cpu_draw(void)
     str(2, 116, 1, DIM, C.stage < 2 ? "ESC stop" : "ENT again  ESC back");
 }
 
+/* ---- RAM and eMMC ------------------------------------------------------ */
+
+#define MB (1 << 20)
+#define RAM_BUF (64 * MB)   /* far more than the caches */
+#define CHASE (32 * MB)
+#define TEST_S 1.5
+#define IO_BUF (1 * MB)
+
+enum { M_READ, M_WRITE, M_COPY, M_LAT, M_SEQ, M_RAND, M_N };
+static struct {
+    pthread_t thr;
+    bool on;             /* the thread has to be joined */
+    atomic_bool stop;
+    atomic_int at;       /* the test that runs, M_N: done */
+    double v[M_N];       /* MB/s, ns for M_LAT. Written before at goes on */
+    const char *why;     /* the eMMC could not be read */
+} M;
+
+typedef uint64_t u64x2 __attribute__((vector_size(16)));
+
+/* sums the whole buffer, so that nothing can be left out */
+static uint64_t read_all(const void *p, size_t n)
+{
+    const u64x2 *a = p;
+    u64x2 s = { 0 }, t = { 0 }, u = { 0 }, v = { 0 };
+
+    for (size_t i = 0; i < n / sizeof(*a); i += 4) {
+        s += a[i];
+        t += a[i + 1];
+        u += a[i + 2];
+        v += a[i + 3];
+    }
+    s += t + u + v;
+    return s[0] + s[1];
+}
+
+static double ram_speed(int test, char *a, char *b)
+{
+    volatile uint64_t sink = 0;
+    double t0 = mono_s(), t;
+    size_t done = 0;
+
+    do {
+        for (size_t i = 0; i < RAM_BUF && !atomic_load(&M.stop); i += 4 * MB) {
+            if (test == M_READ)
+                sink += read_all(a + i, 4 * MB);
+            else if (test == M_WRITE)
+                memset(b + i, (int)(done >> 20) | 1, 4 * MB); /* not 0, that has a short cut */
+            else
+                memcpy(b + i, a + i, 4 * MB);
+            done += 4 * MB;
+        }
+        t = mono_s() - t0;
+    } while (t < TEST_S && !atomic_load(&M.stop));
+    (void)sink;
+    return (double)done / 1e6 / t;
+}
+
+/* every read waits for the one before it and goes to another place */
+static double ram_latency(void **p)
+{
+    const size_t n = CHASE / 64, step = 64 / sizeof(void *);
+    uint32_t *order = malloc(n * sizeof(*order));
+    double t0;
+    size_t k = 0;
+
+    if (!order)
+        return 0;
+    for (size_t i = 0; i < n; i++)
+        order[i] = (uint32_t)i;
+    for (size_t i = n - 1; i > 0; i--) { /* one ring through all of them */
+        size_t j = (size_t)(((uint64_t)rnd(1u << 31) * i) >> 31);
+        uint32_t x = order[i];
+        order[i] = order[j];
+        order[j] = x;
+    }
+    for (size_t i = 0; i < n; i++)
+        p[order[i] * step] = &p[order[(i + 1) % n] * step];
+    free(order);
+    void **q = p;
+    t0 = mono_s();
+    while (mono_s() - t0 < TEST_S && !atomic_load(&M.stop))
+        for (int i = 0; i < 10000; i++, k++)
+            q = *q;
+    double t = mono_s() - t0;
+    return q && k ? t * 1e9 / (double)k : 0;
+}
+
+static double emmc_speed(int test, char *buf)
+{
+    int fd = open(EMMC, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    off_t size = fd < 0 ? 0 : lseek(fd, 0, SEEK_END), at = 512 * (off_t)MB;
+    const size_t n = test == M_SEQ ? IO_BUF : 4096;
+    double t0 = mono_s(), done = 0;
+
+    if (fd < 0 || size < 2048 * (off_t)MB) {
+        M.why = "cannot read the eMMC";
+        if (fd >= 0)
+            close(fd);
+        return 0;
+    }
+    while (mono_s() - t0 < 2 && !atomic_load(&M.stop)) {
+        if (test == M_RAND)
+            at = (off_t)rnd((unsigned)(size / 4096)) * 4096;
+        if (pread(fd, buf, n, at) != (ssize_t)n) {
+            M.why = strerror(errno);
+            break;
+        }
+        at += (off_t)n;
+        if (at + (off_t)n > size)
+            at = 0;
+        done += (double)n;
+    }
+    close(fd);
+    return done / 1e6 / (mono_s() - t0);
+}
+
+static void *mem_run(void *arg)
+{
+    char *a = mmap(NULL, 2 * RAM_BUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+
+    (void)arg;
+    if (a == MAP_FAILED) {
+        M.why = "not enough memory";
+        atomic_store(&M.at, M_N);
+        return NULL;
+    }
+    memset(a, 0x5a, 2 * RAM_BUF);
+    for (int i = 0; i < M_N && !atomic_load(&M.stop); i++) {
+        M.v[i] = i < M_LAT ? ram_speed(i, a, a + RAM_BUF) : i == M_LAT ? ram_latency((void **)a) : emmc_speed(i, a);
+        atomic_store(&M.at, i + 1);
+    }
+    munmap(a, 2 * RAM_BUF);
+    return NULL;
+}
+
+static void mem_stop(void)
+{
+    if (!M.on)
+        return;
+    atomic_store(&M.stop, true);
+    pthread_join(M.thr, NULL);
+    M.on = false;
+}
+
+static void mem_start(void)
+{
+    mem_stop();
+    M.why = NULL;
+    atomic_store(&M.stop, false);
+    atomic_store(&M.at, 0);
+    M.on = pthread_create(&M.thr, NULL, mem_run, NULL) == 0;
+    if (!M.on) {
+        M.why = "no thread";
+        atomic_store(&M.at, M_N);
+    }
+}
+
+static void mem_draw(void)
+{
+    static const char *const name[M_N] = { "read", "write", "copy", "access", "in a row", "4 KB, random" };
+    const int at = atomic_load(&M.at);
+    char s[24];
+
+    box(0, 0, DW, DH, BLACK3);
+    box(0, 0, DW, 12, BAR);
+    str(2, 0, 1, TXT, "RAM AND eMMC");
+    str(2, 14, 1, WARN, "RAM, 1 core");
+    str(2, 78, 1, WARN, "eMMC, reading");
+    for (int i = 0; i < M_N; i++) {
+        int y = i < M_SEQ ? 26 + 12 * i : 90 + 12 * (i - M_SEQ);
+        str(8, y, 1, i == at ? TXT : DIM, name[i]);
+        if (i == at) {
+            snprintf(s, sizeof(s), "%.*s", 1 + (int)(mono_s() * 3) % 3, "...");
+            str(110, y, 1, WARN, s);
+        } else if (i < at && (i < M_SEQ || !M.why)) {
+            snprintf(s, sizeof(s), i == M_LAT ? "%.0f ns" : M.v[i] < 100 ? "%.1f MB/s" : "%.0f MB/s", M.v[i]);
+            rstr(158, y, VAL, s);
+        }
+    }
+    box(0, 116, DW, 12, BAR);
+    if (M.why && at == M_N)
+        str(2, 116, 1, BAD, M.why);
+    else
+        str(2, 116, 1, DIM, at < M_N ? "ESC stop" : "ENT again  ESC back");
+}
+
 /* ---- stress test: both cores busy, with 3D pictures ------------------- */
 
 #define HOT 90.0      /* C: it stops, the kernel itself acts at 95 */
 #define SOC_MIN 10.0  /* %, without USB power the battery goes down quickly */
 #define SCENE_S 12.0
+#define SCENES (2 * R3_SCENES) /* all of them, then again with antialiasing */
 #define VH R3_H       /* the 3D picture */
 #define HIST DW
 
@@ -752,11 +944,11 @@ static void stress_draw(void)
 
     if (T.on) {
         if (!T.fixed && t - T.scene_t > SCENE_S) {
-            T.scene = (T.scene + 1) % R3_SCENES;
+            T.scene = (T.scene + 1) % SCENES;
             T.scene_t = t;
             T.ms = 0;
         }
-        double ms = r3_draw(T.scene, t - T.t0, &fb[12][0]);
+        double ms = r3_draw(T.scene % R3_SCENES, T.scene >= R3_SCENES, t - T.t0, &fb[12][0]);
         T.ms = T.ms > 0 ? 0.9 * T.ms + 0.1 * ms : ms;
         T.frames++;
         if (t - T.fps_t >= 1) {
@@ -766,9 +958,10 @@ static void stress_draw(void)
         }
     }
     box(0, 0, DW, 12, BAR);
-    snprintf(s, sizeof(s), "%d %s", T.scene + 1, r3_name(T.scene));
+    snprintf(s, sizeof(s), "%d %s%s", T.scene % R3_SCENES + 1, r3_name(T.scene % R3_SCENES),
+             T.scene >= R3_SCENES ? " AA" : "");
     str(2, 0, 1, TXT, s);
-    snprintf(s, sizeof(s), "%.1fms %.0ffps", T.ms, T.fps);
+    snprintf(s, sizeof(s), "%.*fms %.0ffps", T.ms < 100, T.ms, T.fps);
     rstr(158, 0, VAL, s);
     box(0, 12 + VH, DW, DH - 12 - VH, BLACK3);
     box(0, 12 + VH, DW, 1, LINE);
@@ -799,6 +992,7 @@ void extra_start(enum extra_app a)
     case X_BLOCKS: blocks_start(); break;
     case X_SNAKE: snake_start(); break;
     case X_CPU: cpu_start(); break;
+    case X_MEM: mem_start(); break;
     case X_STRESS: stress_start(); break;
     }
 }
@@ -810,6 +1004,7 @@ void extra_stop(void)
     if (app == X_SNAKE && game != G_OVER)
         score_save(1, N.score);
     cm_kill();
+    mem_stop();
     stress_end(NULL);
 }
 
@@ -840,16 +1035,23 @@ bool extra_key(enum key k)
             cpu_start();
         return true;
     }
+    if (app == X_MEM) {
+        if (k == K_ENT && atomic_load(&M.at) == M_N)
+            mem_start();
+        return true;
+    }
     if (!T.on) {
         if (k == K_ENT)
             stress_start();
         return true;
     }
-    int go = k == K_RIGHT || k == K_DOWN ? 1 : k == K_LEFT || k == K_UP ? R3_SCENES - 1 : 0;
+    int go = k == K_RIGHT || k == K_DOWN ? 1 : k == K_LEFT || k == K_UP ? SCENES - 1 : 0;
     if (go)
-        T.scene = (T.scene + go) % R3_SCENES;
+        T.scene = (T.scene + go) % SCENES;
     else if (k >= K_1 && k < K_1 + R3_SCENES)
-        T.scene = k - K_1;
+        T.scene = (T.scene >= R3_SCENES ? R3_SCENES : 0) + (int)(k - K_1);
+    else if (k == K_HASH) /* with and without antialiasing */
+        T.scene = (T.scene + R3_SCENES) % SCENES;
     else if (k != K_ENT)
         return true;
     T.fixed = k != K_ENT; /* ENT: all of them in turn again */
@@ -864,6 +1066,7 @@ const void *extra_frame(void)
     case X_BLOCKS: blocks_draw(); break;
     case X_SNAKE: snake_draw(); break;
     case X_CPU: cpu_draw(); break;
+    case X_MEM: mem_draw(); break;
     case X_STRESS: stress_draw(); break;
     }
     return fb;
@@ -871,10 +1074,10 @@ const void *extra_frame(void)
 
 int extra_fps(void)
 {
-    return app == X_CPU ? 4 : app == X_STRESS ? 60 : 30;
+    return app == X_CPU || app == X_MEM ? 4 : app == X_STRESS ? 60 : 30;
 }
 
 bool extra_awake(void)
 {
-    return app == X_CPU ? C.stage < 2 : app == X_STRESS ? T.on : game == G_RUN;
+    return app == X_CPU ? C.stage < 2 : app == X_MEM ? atomic_load(&M.at) < M_N : app == X_STRESS ? T.on : game == G_RUN;
 }

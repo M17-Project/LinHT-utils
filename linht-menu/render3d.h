@@ -22,7 +22,8 @@ struct r3_rgb {
 bool r3_start(void);
 void r3_stop(void);
 const char *r3_name(int scene);
-/* one picture of R3_W x R3_H at t seconds, returns the ms it took */
-double r3_draw(int scene, double t, struct r3_rgb *out);
+/* one picture of R3_W x R3_H at t seconds, smooth: with antialiasing (4 points
+ * a pixel), returns the ms it took */
+double r3_draw(int scene, bool smooth, double t, struct r3_rgb *out);
 
 #endif

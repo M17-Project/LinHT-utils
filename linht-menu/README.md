@@ -118,12 +118,16 @@ picture, so they can be tested on a PC without raylib.
 - Blocks and Snake: the arrows, or 2 4 6 8 as a joypad. In Blocks up or 5
   turns, down is faster, ENT, 0 or PTT drops. ESC pauses, ESC again leaves.
   The best scores are in `/var/lib/linht/extra-scores`.
+- Doom: `linht-doom` (`../doom`), it takes over the display as FART does.
+- Memory: RAM (one core) and eMMC speed, the eMMC is only read. About 4.2 GB/s
+  reading, 5 GB/s writing, 150 ns for an access, eMMC 330 MB/s.
 - CPU A55: [CoreMark](https://github.com/eembc/coremark) (submodule
   `coremark`, `linht-coremark`) on one core, then on both, about 40 s. About
   6300 and 11400 on the LinHT.
 - Stress: both cores at full load with a small software renderer
-  (`render3d.c`), seven scenes from a wireframe to ray marching, 12 s each. 1
-  to 7 or the arrows hold one scene, ENT goes on. The header shows the time
+  (`render3d.c`), seven scenes from a wireframe to ray marching, 12 s each,
+  then again with antialiasing (AA, four points a pixel). 1 to 7 or the arrows
+  hold one scene, `#` switches AA, ENT goes on. The header shows the time
   to render a frame and the frames per second (the display makes about 24),
   below are the temperature and the power that the radio uses. It stops at
   90 degrees C or below 10 % battery.

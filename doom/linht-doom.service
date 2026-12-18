@@ -1,0 +1,14 @@
+# Doom, started by linht-menu. Two programs cannot share the display: the
+# start of this unit ends the menu, its end starts the menu again.
+[Unit]
+Description=Doom
+Conflicts=linht-menu.service linht-gui-test.service
+After=linht-menu.service linht-gui-test.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/linht-doom
+ExecStopPost=-/usr/bin/systemctl start --no-block linht-menu.service
+TimeoutStopSec=10
+Restart=no

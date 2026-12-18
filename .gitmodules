@@ -14,3 +14,6 @@
 [submodule "coremark"]
 	path = coremark
 	url = https://github.com/eembc/coremark
+[submodule "doom/doomgeneric"]
+	path = doom/doomgeneric
+	url = https://github.com/ozkl/doomgeneric

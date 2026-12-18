@@ -4507,6 +4507,7 @@ static bool call_set(void)
  * settings.yaml is for the first start, then the UI keeps its settings.
  */
 static double fart_since;
+static const char *handed = "FART"; /* who gets the display */
 
 static void fart_open(void)
 {
@@ -4533,13 +4534,14 @@ static void fart_open(void)
         say(why);
         return;
     }
+    handed = "FART";
     fart_since = now_s();
     scr = S_FART;
 }
 
 static void draw_fart(void)
 {
-    header("FART");
+    header(handed);
     text(2, 14 + 12 * 2, C_DIM, "starting...");
     footer("", NULL);
 }
@@ -5032,7 +5034,7 @@ static void keys_pics(enum key k)
 }
 
 /* EXTRA: the generators above and what extra.c has, a page for each kind */
-enum { X_SIG = 100, X_TONE, X_PICS };
+enum { X_SIG = 100, X_TONE, X_PICS, X_DOOM };
 static const struct {
     const char *name;
     int n;
@@ -5044,8 +5046,10 @@ static const struct {
     /* not yet, linht-siggen has not been measured on air (then 3 items):
      * { X_SIG, "Signal", "420-450 MHz" }, */
     { "APPS", 2, { { X_TONE, "Tone", "speaker" }, { X_PICS, "Pictures", "screenshots" } } },
-    { "TESTS", 2, { { X_CPU, "CPU A55", "CoreMark" }, { X_STRESS, "Stress", "full load, 3D" } } },
-    { "GAMES", 2, { { X_BLOCKS, "Blocks", "fill the rows" }, { X_SNAKE, "Snake", "eat and grow" } } },
+    { "TESTS", 3, { { X_CPU, "CPU A55", "CoreMark" }, { X_MEM, "Memory", "RAM and eMMC" },
+                    { X_STRESS, "Stress", "full load, 3D" } } },
+    { "GAMES", 3, { { X_BLOCKS, "Blocks", "fill the rows" }, { X_SNAKE, "Snake", "eat and grow" },
+                    { X_DOOM, "Doom", "3D" } } },
 };
 #define XPAGES (int)(sizeof(xpage) / sizeof(xpage[0]))
 static int xp, xsel[XPAGES];
@@ -5103,6 +5107,18 @@ static void keys_extra(enum key k)
         }
         if (tt.pid > 0)
             tetra_stop(); /* the speaker and the cores for this */
+        if (app == X_DOOM) { /* as FART: systemd ends the menu, and starts it again after it */
+            if (access("/usr/bin/linht-doom", X_OK) != 0) {
+                say("not in this image");
+            } else if (system("systemctl start --no-block linht-doom.service") != 0) {
+                say("Doom did not start");
+            } else {
+                handed = "DOOM";
+                fart_since = now_s();
+                scr = S_FART;
+            }
+            return;
+        }
         if (app == X_TONE) {
             tonegen_set((enum tone_wave)tone.wave, tone.hz);
             scr = S_TONE;
@@ -6810,7 +6826,7 @@ int main(void)
         rx_led();
         sats_tick();
         if (scr == S_FART && now_s() - fart_since > 15) {
-            say("FART did not start");
+            say("it did not start");
             scr = S_MAIN;
         }
         if (scr == S_CAL)

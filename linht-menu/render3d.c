@@ -12,11 +12,9 @@
 #include <string.h>
 #include <time.h>
 
-#define W R3_W
-#define H R3_H
+#define AA 2 /* antialiasing: AA x AA points for a pixel, then their mean */
 #define NV 2600 /* corners and triangles of the biggest scene */
 #define NT 3900
-#define FOCAL 110.0f
 
 typedef struct {
     float x, y, z;
@@ -52,8 +50,12 @@ static struct {
 } Tri[NT];
 static int n_v, n_t;
 
-static struct r3_rgb *out;
-static float zbuf[H][W];
+static int W = R3_W, H = R3_H;  /* the picture that is drawn, AA times as big with antialiasing */
+static float focal = 110;
+static bool aa;
+static struct r3_rgb *out, *shown; /* shown: what the caller gets */
+static struct r3_rgb big[AA * R3_H * AA * R3_W];
+static float zbuf[AA * R3_H][AA * R3_W];
 static enum mode { M_WIRE, M_FLAT, M_GOURAUD, M_TEX, M_PHONG, M_MARCH } mode;
 static float now; /* seconds */
 
@@ -151,8 +153,8 @@ static void put(const struct mesh *m, const struct turn *r, float size, v3 at, i
         V[n_v].p = p;
         V[n_v].n = n;
         V[n_v].iz = 1 / p.z;
-        V[n_v].x = W / 2 + FOCAL * p.x / p.z;
-        V[n_v].y = H / 2 - FOCAL * p.y / p.z;
+        V[n_v].x = W / 2 + focal * p.x / p.z;
+        V[n_v].y = H / 2 - focal * p.y / p.z;
         V[n_v].u = m->u[i];
         V[n_v].v = m->v[i];
         float l = dot(n, sun);
@@ -246,8 +248,12 @@ static void line(int a, int b, v3 c, int y0, int y1)
     for (int i = 0; i <= (int)n; i++) {
         float f = n > 0 ? (float)i / n : 0;
         int x = (int)(V[a].x + dx * f), y = (int)(V[a].y + dy * f);
-        if (x >= 0 && x < W && y >= y0 && y < y1)
-            dot_at(x, y, c);
+        const int wide = aa ? AA : 1; /* else the mean makes it dark */
+        for (int k = 0; k < wide * wide; k++) {
+            const int px = x + k % wide, py = y + k / wide;
+            if (px >= 0 && px < W && py >= y0 && py < y1)
+                dot_at(px, py, c);
+        }
     }
 }
 
@@ -314,7 +320,7 @@ static void march_row(int y)
     const v3 eye = { 0, 0.25f, -4.0f };
 
     for (int x = 0; x < W; x++) {
-        v3 dir = unit((v3){ ((float)x - W / 2 + 0.5f) / FOCAL, (H / 2 - (float)y - 0.5f) / FOCAL, 1 });
+        v3 dir = unit((v3){ ((float)x - W / 2 + 0.5f) / focal, (H / 2 - (float)y - 0.5f) / focal, 1 });
         v3 c = sky(dir), n;
         float m, t = march(eye, dir, 14);
         if (t > 0) {
@@ -335,7 +341,7 @@ static void march_row(int y)
 
 /* ---- one half of the picture -------------------------------------------- */
 
-static void half(int y0, int y1)
+static void draw_rows(int y0, int y1)
 {
     if (mode == M_MARCH) {
         for (int y = y0; y < y1; y++)
@@ -344,7 +350,7 @@ static void half(int y0, int y1)
     }
     for (int y = y0; y < y1; y++)
         for (int x = 0; x < W; x++) {
-            out[y * W + x] = (struct r3_rgb){ 6, (uint8_t)(8 + y / 8), (uint8_t)(22 + y / 3), 255 };
+            out[y * W + x] = (struct r3_rgb){ 6, (uint8_t)(8 + 12 * y / H), (uint8_t)(22 + 31 * y / H), 255 };
             zbuf[y][x] = 0;
         }
     if (mode == M_WIRE) {
@@ -361,6 +367,29 @@ static void half(int y0, int y1)
         triangle(i, y0, y1);
 }
 
+/* lines y0 to y1 of the picture that is shown */
+static void half(int y0, int y1)
+{
+    if (!aa) {
+        draw_rows(y0, y1);
+        return;
+    }
+    draw_rows(AA * y0, AA * y1);
+    for (int y = y0; y < y1; y++)
+        for (int x = 0; x < R3_W; x++) {
+            unsigned a[3] = { 0, 0, 0 };
+            for (int j = 0; j < AA; j++)
+                for (int i = 0; i < AA; i++) {
+                    const struct r3_rgb *q = &big[(AA * y + j) * AA * R3_W + AA * x + i];
+                    a[0] += q->r;
+                    a[1] += q->g;
+                    a[2] += q->b;
+                }
+            shown[y * R3_W + x] = (struct r3_rgb){ (uint8_t)(a[0] / (AA * AA)), (uint8_t)(a[1] / (AA * AA)),
+                                                   (uint8_t)(a[2] / (AA * AA)), 255 };
+        }
+}
+
 /* ---- threads ------------------------------------------------------------- */
 
 static pthread_t thr[3];
@@ -375,7 +404,7 @@ static void *second_half(void *arg)
         pthread_barrier_wait(&go);
         if (!atomic_load(&run))
             return NULL;
-        half(H / 2, H);
+        half(R3_H / 2, R3_H);
         pthread_barrier_wait(&ready);
     }
 }
@@ -438,13 +467,18 @@ const char *r3_name(int scene)
     return n[scene];
 }
 
-double r3_draw(int scene, double t, struct r3_rgb *o)
+double r3_draw(int scene, bool smooth, double t, struct r3_rgb *o)
 {
     struct timespec a, b;
 
     clock_gettime(CLOCK_MONOTONIC, &a);
     now = (float)fmod(t, 3600);
-    out = o;
+    aa = smooth;
+    W = (aa ? AA : 1) * R3_W;
+    H = (aa ? AA : 1) * R3_H;
+    focal = aa ? AA * 110.0f : 110;
+    shown = o;
+    out = aa ? big : o;
     n_v = n_t = 0;
     const struct turn r = turned(now * 0.9f, now * 0.6f);
     const v3 mid = { 0, 0, 4.6f };
@@ -470,7 +504,7 @@ double r3_draw(int scene, double t, struct r3_rgb *o)
         break;
     }
     pthread_barrier_wait(&go);
-    half(0, H / 2);
+    half(0, R3_H / 2);
     pthread_barrier_wait(&ready);
     clock_gettime(CLOCK_MONOTONIC, &b);
     return (double)(b.tv_sec - a.tv_sec) * 1e3 + (double)(b.tv_nsec - a.tv_nsec) * 1e-6;
