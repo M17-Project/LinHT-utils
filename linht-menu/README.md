@@ -24,7 +24,7 @@ T9 (`#` switches the mode).
 | 2 FART | the IP packet network FART: opens receiving only, ENT switches the transmitter, `*` the settings |
 | 3 MSG | the M17 SMS and TETRA SDS received and sent, `/var/lib/linht/messages.db` |
 | 4 GNSS | the receiver, fix, position and altitude, from linht-gnssd |
-| 5 SPECTR | a spectrum and waterfall over 500, 250 or 125 kHz |
+| 5 SPECTR | a spectrum and waterfall over 500, 250 or 125 kHz, 10 dB per division, 15 while a signal needs it |
 | 6 APRS | not yet |
 | 7 SETUP | the settings below |
 | 8 SYSTEM | image version, kernel, uptime, CPU, free memory and storage, USB network |

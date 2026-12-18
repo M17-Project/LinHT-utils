@@ -2061,13 +2061,18 @@ static const struct {
 #define SP_Y 26  /* the drawing area, below line 1 */
 #define SP_H 88
 #define WF_ROWS SP_H /* waterfall history, the full height */
-#define SPEC_RANGE 50.0f /* dB from the bottom to the top of the scale */
+#define SPEC_DIVS 5 /* divisions of the scale, 10 dB each */
+#define SPEC_RANGE (10.0f * SPEC_DIVS) /* dB of the waterfall's colours */
+#define SPEC_BACK_S 2.0 /* that long without a strong signal: back to 10 dB */
 static int span_idx;
 static float spec_db[SPEC_W], spec_floor;
 /* the bottom of the scale, a multiple of 10 dB: it moves in whole steps and
  * only when the noise floor leaves its band, so that the grid stays still */
 static float spec_lo;
 static bool spec_have;
+/* the curve's dB per division: 15 while a signal is higher than 10 shows */
+static int spec_div = 10;
+static double spec_div_t; /* the last time 15 was needed */
 static uint8_t wf[WF_ROWS][SPEC_W];
 static int spec_view; /* # key: 0 both, 1 the curve only, 2 the waterfall only */
 static char spec_entry[16];
@@ -2197,6 +2202,13 @@ static void draw_spec(void)
         if (!spec_have || spec_floor < spec_lo + 1 || spec_floor > spec_lo + 16)
             spec_lo = want;
         spec_have = true;
+        float top = sorted[SPEC_W - 1] - spec_lo;
+        if (top > SPEC_RANGE || (spec_div > 10 && top > SPEC_RANGE - 3)) {
+            spec_div = 15;
+            spec_div_t = GetTime();
+        } else if (GetTime() - spec_div_t > SPEC_BACK_S) {
+            spec_div = 10;
+        }
         memmove(wf[1], wf[0], sizeof(wf) - sizeof(wf[0]));
         for (int c = 0; c < SPEC_W; c++) {
             float v = (spec_db[c] - spec_lo) / SPEC_RANGE * 255;
@@ -2210,24 +2222,25 @@ static void draw_spec(void)
         snprintf(t, sizeof(t), "%ld.%04ld %s", st.f_spec / 1000000, st.f_spec / 100 % 10000,
                  spans[span_idx].name);
         text(2, 14, C_VAL, t);
-        /* the grid lines of the curve: 10 dB apart */
-        rtext(158, 14, C_DIM, "10dB/");
+        /* the grid lines of the curve: 10 or 15 dB apart */
+        snprintf(t, sizeof(t), "%ddB/", spec_div);
+        rtext(158, 14, spec_div > 10 ? C_WARN : C_DIM, t);
         if (rx_agc_reduction(&agc) > 0) {
             snprintf(t, sizeof(t), "AGC-%.0f", rx_agc_reduction(&agc));
             rtext(158 - 6 * FW, 14, C_WARN, t);
         }
     }
     if (spec_have) {
-        /* grid: every 10 dB of the scale, dotted */
-        for (int v = 10; gr_h && v < SPEC_RANGE; v += 10) {
-            int y = gr_y + gr_h - (int)(v / SPEC_RANGE * gr_h);
+        /* grid: every division of the scale, dotted */
+        for (int v = 1; gr_h && v < SPEC_DIVS; v++) {
+            int y = gr_y + gr_h - v * gr_h / SPEC_DIVS;
             for (int x = 0; x < SPEC_W; x += 3)
                 DrawPixel(x, y, C_GRID);
         }
         /* the curve, column to column */
         int prev = 0;
         for (int c = 0; gr_h && c < SPEC_W; c++) {
-            float h = (spec_db[c] - spec_lo) / SPEC_RANGE * gr_h;
+            float h = (spec_db[c] - spec_lo) / (spec_div * SPEC_DIVS) * gr_h;
             int y = gr_y + gr_h - (h < 0 ? 0 : h > gr_h ? gr_h : (int)h);
             if (c)
                 DrawLine(c - 1, prev, c, y, C_VAL);
