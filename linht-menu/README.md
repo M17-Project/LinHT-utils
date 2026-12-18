@@ -21,7 +21,7 @@ T9 (`#` switches the mode).
 | Cell | |
 |---|---|
 | 1 RADIO | the radio modes, see below |
-| 2 FART | the IP packet network FART: opens receiving only, ENT switches the transmitter, `*` the settings |
+| 2 FART | the IP packet network FART, with its own screen |
 | 3 MSG | the M17 SMS and TETRA SDS received and sent, `/var/lib/linht/messages.db` |
 | 4 GNSS | the receiver, fix, position and altitude, from linht-gnssd |
 | 5 SPECTR | a spectrum and waterfall over 500, 250 or 125 kHz, 10 dB per division, 15 while a signal needs it |
@@ -61,9 +61,6 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   on or off, New key (ENT twice: a new key replaces the one others trust).
 - TETRA SET: MCC, MNC, colour code, own ISSI (0: the DMR ID of Setup),
   group, TMO timeslot, TX power.
-- FART SET: frequency (430 to 440 MHz), profile 1 to 13, TX power. Two
-  stations hear each other on the same frequency with profiles 1 to 6, or
-  7 to 13.
 - USB and LSB have no window: `*` steps through the low and high edge of
   the audio filter and the TX power, left and right change it, ESC undoes.
 
@@ -72,20 +69,24 @@ The M17 screen shows the result of a signed call in its last row.
 
 ## FART
 
-`fart.c` runs [FART](https://github.com/M17-Project/FART) as
-`linht-fart.service` (meta-linht-software, recipe `fart`) while its screen
-is open. It shows the own address, the stations heard with the last two
-numbers of their address and their SNR, and the traffic on `radio0`.
+[FART](https://github.com/M17-Project/FART) has its own screen, the field
+UI (`fart-field-ui`, see its manual). Two programs cannot share the
+display, so `fart.c` writes the configuration and starts
+`linht-fart-ui.service` (meta-linht-software, recipe `fart`). systemd then
+ends the menu, and starts it again when the UI ends, also after a crash.
+`fartd` (`linht-fart.service`) runs only as long as the UI does.
 
-FART sends the callsign every 10 s while its transmitter is on. So it
-starts with the transmitter off, the receiver runs, and ENT switches it
-on, not with the callsign of a fresh image. ESC stops FART, it says goodbye
-on the air for up to 3 s. It also ends with the menu.
+ESC on one of the four tabs of the UI goes back to the menu after a
+question. The PTT held for 1.5 s switches the link on, and with it the
+transmitter, which is off at the start. FART does not open with the
+callsign of a fresh image.
 
-The settings are in `settings: fart` (`freq`, `profile`, `tx_level`). The
-menu writes them, the callsign and the frequency correction to
-`/var/lib/linht-fart/radio.ini`. The folder also holds the secret key of
-the station (`station.key`).
+At every start the menu puts in the callsign and the frequency correction
+of the LinHT, so a change of these two in the UI lasts until the next
+start. Frequency, profile and power are those of the UI. Only before its
+first start they come from `settings: fart` (`freq`, `profile`,
+`tx_level`). The files are in `/var/lib/linht-fart`, with the secret key
+of the station (`station.key`).
 
 ## Setup
 
