@@ -5930,6 +5930,7 @@ int main(void)
     load_settings();
     load_state();
 
+    key_open(); /* a key pressed while the menu appears counts */
     SetTraceLogLevel(LOG_WARNING);
     wait_display();
     InitWindow(W, H, "linht-menu");
@@ -6032,14 +6033,16 @@ int main(void)
         /* not before the first frame: at boot D-Bus is just starting, and the
          * first question waits for it */
         if (!first_frame && now_s() >= next_refresh) {
-            bool was = chg.ok && gns.ok;
+            bool was = chg.ok && !isnan(chg.soc) && gns.ok;
 
             refresh_live();
-            /* at boot the charger and GNSS services come after the menu: ask
-             * more often for the first 10 s, and show them at once */
+            /* at boot the charger and GNSS services come after the menu, the
+             * first charge level after the service: ask more often for the
+             * first 10 s, and show them at once */
+            bool all = chg.ok && !isnan(chg.soc) && gns.ok;
             if (!was && (chg.ok || gns.ok))
                 need_draw = true;
-            next_refresh = now_s() + (!(chg.ok && gns.ok) && now_s() - menu_start < 10 ? 0.2 : 1.0);
+            next_refresh = now_s() + (!all && now_s() - menu_start < 10 ? 0.2 : 1.0);
         }
         rx_poll();
         tetra_poll();

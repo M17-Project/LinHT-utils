@@ -21,6 +21,8 @@
 #include "dbus.h"
 
 #define POLL_US 1000000ULL
+// The first results: one round of all ADC channels takes 290 ms (measured).
+#define FIRST_POLL_US 400000
 
 static struct core core;
 
@@ -121,6 +123,10 @@ static int daemon_run(void)
     if (r >= 0)
     {
         core_poll(&core, core_now(), (double)time(NULL));
+        // This poll has switched the ADC on.
+        uint64_t t1;
+        sd_event_now(ev, CLOCK_MONOTONIC, &t1);
+        sd_event_source_set_time(timer, t1 + FIRST_POLL_US);
         r = dbus_start(bus, &core);
         if (r < 0)
             core_log(3, "cannot own %s: %s", CHARGER_BUS_NAME, strerror(-r));

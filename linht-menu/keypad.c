@@ -5,12 +5,15 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "keypad.h"
 
-#define KEYPAD "/dev/input/keypad"
+#define KEYPAD_NAME "matrix-keypad"
 
 static double now_s(void)
 {
@@ -46,19 +49,38 @@ static enum key arrow(int code)
     }
 }
 
+/* By the name of the device, not by /dev/input/keypad: at boot udev makes
+ * that link about 1.2 s after the driver is there, and the menu is on the
+ * screen before it. */
+bool key_open(void)
+{
+    if (kfd >= 0)
+        return true;
+    if (now_s() < kfd_retry)
+        return false;
+    kfd_retry = now_s() + 0.1;
+    for (int i = 0; i < 16; i++) {
+        char p[32], name[64] = "";
+
+        snprintf(p, sizeof(p), "/dev/input/event%d", i);
+        int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) > 0 && !strcmp(name, KEYPAD_NAME)) {
+            kfd = fd;
+            return true;
+        }
+        close(fd);
+    }
+    return false;
+}
+
 enum key key_read(void)
 {
     struct input_event ev;
 
-    if (kfd < 0) {
-        if (now_s() < kfd_retry)
-            return K_NONE;
-        kfd = open(KEYPAD, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (kfd < 0) {
-            kfd_retry = now_s() + 1.0;
-            return K_NONE;
-        }
-    }
+    if (!key_open())
+        return K_NONE;
     while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type != EV_KEY)
             continue;
