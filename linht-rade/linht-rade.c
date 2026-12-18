@@ -17,6 +17,11 @@
  * drift is measured against the processor's crystal and taken out, see
  * drift.h.
  *
+ * The SX1255 is tuned to the middle of the signal, not to the dial: what is
+ * left of its LO (35 to 45 dB below the signal, it changes with the
+ * temperature) and the mirror image are inside the signal then, and not a
+ * carrier next to it.
+ *
  * The callsign is not sent: the library has a channel for it (1 bit in each
  * block), but the format that FreeDV puts into it is not published. Say it.
  */
@@ -62,6 +67,9 @@
 #define RATE 125000
 #define BLOCK_MAX 12      /* frames of 10 ms that a modem block can have */
 #define MODEM_MAX 2000    /* samples of one, the end of an over included */
+#define LEAD 8750         /* silence before the first block, 70 ms */
+#define TAIL 2500         /* and after the last, 20 ms */
+#define CENTRE 1500       /* Hz, the middle of the signal, see above */
 #define AMP_NOCAL 0.33f   /* without tx_cal.yaml: backed off, no DPD */
 
 static struct {
@@ -193,7 +201,7 @@ static void enc_close(struct enc *e)
     memset(e, 0, sizeof(*e));
 }
 
-/* the modem's samples to the DAC, returns how many (125 / 8 of n) */
+/* the modem's samples to the DAC, hz lower, returns how many (125 / 8 of n) */
 static int enc_up(struct enc *e, const RADE_COMP *m, int n, double hz, int32_t *iq)
 {
     int k = 0;
@@ -341,12 +349,13 @@ static void rf_off(void)
     atomic_store(&tx_on, false);
 }
 
-static int rf_on(uint32_t f, float mix)
+/* the SX1255 transmits, its output stage and the board PA are still off */
+static int rf_start(uint32_t f, float mix)
 {
     sx1255_enable_rx(false);
     sx1255_reset(); /* without it all but the first transmission are noise */
     sx1255_set_rate(SX1255_RATE_125K);
-    sx1255_set_tx_freq(corrected(f));
+    sx1255_set_tx_freq(corrected(f + CENTRE));
     sx1255_set_dac_gain((int8_t)dac);
     sx1255_set_mixer_gain(mix);
     sx1255_set_tx_pll_bw(75);
@@ -355,13 +364,17 @@ static int rf_on(uint32_t f, float mix)
         sx1255_enable_tx(false);
         return -1;
     }
+    return 0;
+}
+
+static void rf_on(void)
+{
     atomic_store(&tx_since, now_s());
     atomic_store(&tx_on, true);
     sx1255_enable_tx_pa(true);
     linht_ctrl_tx_rx_switch_set(true);
     linht_ctrl_pa_enable_set(true); /* board PA last */
     linht_ctrl_red_led_set(true);
-    return 0;
 }
 
 static snd_pcm_t *rf_pcm(void)
@@ -388,8 +401,8 @@ static snd_pcm_t *rf_pcm(void)
         return NULL;
     }
     snd_pcm_sw_params_current(p, sw);
-    /* a block and a half ahead: the blocks come from the microphone's clock */
-    snd_pcm_sw_params_set_start_threshold(p, sw, 7500);
+    /* LEAD is written first, so it starts at once */
+    snd_pcm_sw_params_set_start_threshold(p, sw, LEAD / 2);
     snd_pcm_sw_params(p, sw);
     snd_pcm_prepare(p);
     return p;
@@ -417,7 +430,7 @@ static void *transmit(void *arg)
 {
     static RADE_COMP m[MODEM_MAX];
     static int32_t iq[2 * (MODEM_MAX * 125 / 8 + 16)];
-    static const int32_t quiet[2 * 2500];
+    static int32_t quiet[2 * LEAD]; /* silence with the LO correction in it */
     unsigned under = 0;
     uint32_t f;
     float watt, db;
@@ -442,10 +455,19 @@ static void *transmit(void *arg)
         enc_set(&e, watt, db);
         e.cor.iq = cal_tx_iq(&ctab, f, e.mix);
         e.cor.dc = cal_tx_dc(&ctab, e.mix, e.cor.dc);
+        const float complex z = txcor_apply(&e.cor, 0);
+        for (int i = 0; i < LEAD; i++) {
+            quiet[2 * i] = full(crealf(z));
+            quiet[2 * i + 1] = full(cimagf(z));
+        }
         p = rf_pcm();
-        ok = p && rf_on(f, e.mix) == 0;
+        ok = p && rf_start(f, e.mix) == 0 && play(p, quiet, LEAD, &under);
     }
     if (ok) {
+        /* without samples there is no LO correction and the carrier is
+         * nearly as strong as the signal: the PA only when they run */
+        usleep(8000);
+        rf_on();
         drift_on(&drift, mono(), watt);
         ev("TX on %u", f);
     } else {
@@ -481,7 +503,7 @@ static void *transmit(void *arg)
             snd_pcm_sframes_t left = 0;
             if (snd_pcm_state(p) == SND_PCM_STATE_RUNNING && snd_pcm_delay(p, &left) == 0 && left < 1500) {
                 under++;
-                ok = play(p, quiet, 2500, &under);
+                ok = play(p, quiet, TAIL, &under);
             }
             usleep(3000);
             continue;
@@ -492,20 +514,20 @@ static void *transmit(void *arg)
                 snd_pcm_sframes_t wait = 0;
                 if (snd_pcm_delay(p, &wait) != 0 || wait < 0)
                     wait = 0;
-                const double hz = no_drift ? 0 : drift_hz(&drift, mono() + (double)wait / RATE, f);
+                const double hz = CENTRE + (no_drift ? 0 : drift_hz(&drift, mono() + (double)wait / RATE, f));
                 ok = play(p, iq, enc_up(&e, m, enc_block(&e, m), hz, iq), &under);
             }
     }
     if (ok && !quit) { /* the end of the over, then 20 ms of nothing */
-        const double hz = no_drift ? 0 : drift_hz(&drift, mono() + 0.1, f);
+        const double hz = CENTRE + (no_drift ? 0 : drift_hz(&drift, mono() + 0.1, f));
         int n = enc_up(&e, m, rade_tx_eoo(e.r, m), hz, iq);
         if (play(p, iq, n, &under))
-            play(p, quiet, 2500, &under);
+            play(p, quiet, TAIL, &under);
         for (int i = 0; i < 200 && !quit; i++) {
             snd_pcm_sframes_t left;
             atomic_store(&beat_tx, now_s());
-            if (snd_pcm_state(p) != SND_PCM_STATE_RUNNING || snd_pcm_delay(p, &left) < 0 || left < 300)
-                break;
+            if (snd_pcm_state(p) != SND_PCM_STATE_RUNNING || snd_pcm_delay(p, &left) < 0 || left < TAIL / 2)
+                break; /* the PA off before the samples end */
             usleep(3000);
         }
     }

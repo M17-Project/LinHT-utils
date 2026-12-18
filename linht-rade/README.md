@@ -12,6 +12,10 @@ levels are those of SSB (2.5 W PEP at most).
 
 - **Frequency**: the dial of an SSB radio in USB, as for every FreeDV station.
   The signal is 1.1 to 1.9 kHz above it.
+- **Carrier**: the SX1255 is tuned to the middle of the signal, 1.5 kHz above
+  the dial, and the samples are shifted down by as much. What is left of its
+  LO (35 to 45 dB below the signal) is inside the signal then, not a carrier on
+  the dial frequency. The PA is on only while corrected samples run.
 - **Callsign**: not sent. RADE V2 has a data channel of 25 bit/s, but the
   format FreeDV puts into it is not published yet. Say your callsign.
 - **Limit**: 180 s for one transmission, 420 to 450 MHz.
