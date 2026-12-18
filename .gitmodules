@@ -11,3 +11,6 @@
 [submodule "linht-m17/codec2-mod-neural"]
 	path = linht-m17/codec2-mod-neural
 	url = https://github.com/M17-Project/Codec2-mod-neural
+[submodule "coremark"]
+	path = coremark
+	url = https://github.com/eembc/coremark
