@@ -8,21 +8,31 @@
  * chip).
  *
  * The gains of settings.yaml are the most sensitive setting. The AGC takes
- * gain away in this order: LNA down to 24 dB, PGA in 2 dB steps, the rest of
- * the LNA, then the first and the second attenuator in 2 dB steps up to
- * 31.5 dB, and gives it back in the reverse order.
+ * gain away in this order: PGA down to 24 dB (if it is set higher), LNA down
+ * to 24 dB, the first and the second attenuator in 2 dB steps up to 31.5 dB,
+ * then the rest of the LNA, and gives it back in the reverse order.
  *
  * Why (measured with a B210 at 433.4 MHz, 2026-12-17): with the LNA at 48 dB
- * the stages after it compress by 1 dB at about -37 dBm, whatever the PGA,
- * so the PGA alone cannot protect them. The LNA comes first because it costs
- * less sensitivity than the attenuators for the same protection: 1.3 against
- * 5.6 dB for the first 6 dB, 5.0 against 11.2 dB for 12 dB. The attenuators
- * are for what overloads the LNA itself.
+ * the stages after it compress by 1 dB at about -37 dBm, whatever the PGA
+ * (a rough level, the source was not calibrated, it may be 10 dB less).
+ * The LNA comes first because it costs less sensitivity than the attenuators
+ * for the same protection: 1.3 against 5.6 dB for the first 6 dB, 5.0 against
+ * 11.2 dB for 12 dB. The attenuators are for what overloads the LNA itself.
  *
- * Above -3 dBFS it takes 6 dB at once, above -6 dBFS 2 dB, then it waits
- * 300 ms for the buffered samples to pass. After 2 s below -30 dBFS it gives
- * one step back. Without fresh levels (nothing reads, a transmission) it
- * holds. Its state is in /run/linht/rx-agc for the screens.
+ * The stage in front of the PGA clips at a fixed level, which the samples
+ * show as about -23 dBFS plus the PGA gain. With 24 dB that is full scale, so
+ * an overload of it is seen as clipping. Less PGA gain does not help against
+ * it and hides it: with 16 dB a signal of 5 W next to the antenna was clipped
+ * at -7.5 dBFS and looked fine. So the AGC leaves the PGA at 24 dB, and with
+ * a lower setting its levels below go down with the PGA.
+ *
+ * At full scale it takes 12 dB at once, above -6 dBFS 6 dB, above -12 dBFS
+ * 2 dB, then it waits 300 ms for the buffered samples to pass. After 1 s below
+ * -30 dBFS it gives back as much as brings the largest level of that second to
+ * -20 dBFS, at least one step: one step at a time left the receiver deaf for
+ * more than a minute after a strong signal. Without fresh levels (nothing
+ * reads, a transmission) it holds. Its state is in /run/linht/rx-agc for the
+ * screens.
  *
  * Header only: include it in one source file of the program, link
  * libsx1255 and liblinht-ctrl (the program does already).
@@ -41,10 +51,13 @@
 
 #define RX_AGC_STATE RX_LEVEL_DIR "/rx-agc"
 #define RX_AGC_MAX_STEPS 80
-#define RX_AGC_HIGH -3.0f   /* dBFS: take 6 dB */
-#define RX_AGC_TOP -6.0f    /* dBFS: take 2 dB */
-#define RX_AGC_LOW -30.0f   /* dBFS: below it for RX_AGC_RELEASE_S, give a step */
-#define RX_AGC_RELEASE_S 2.0
+#define RX_AGC_CLIP -1.0f   /* dBFS: take 12 dB */
+#define RX_AGC_HIGH -6.0f   /* dBFS: take 6 dB */
+#define RX_AGC_TOP -12.0f   /* dBFS: take 2 dB */
+#define RX_AGC_LOW -30.0f   /* dBFS: below it for RX_AGC_RELEASE_S, give gain back */
+#define RX_AGC_BACK -20.0f  /* dBFS: the level after giving gain back */
+#define RX_AGC_PGA 24       /* dB: below it the levels above go down with the PGA */
+#define RX_AGC_RELEASE_S 1.0
 #define RX_AGC_SETTLE_S 0.3 /* after a change: the buffered samples pass */
 
 struct rx_agc_gain {
@@ -61,6 +74,7 @@ struct rx_agc {
     uint32_t seen;            /* sequence of the last level used */
     double settle, low_since, written;
     float peak;
+    float low_peak;           /* the largest level since low_since */
     char who[16];
 };
 
@@ -86,18 +100,21 @@ static inline void rx_agc_init(struct rx_agc *a, bool enabled, int lna, int pga,
     a->step[a->n++] = g;
     while (a->n < RX_AGC_MAX_STEPS) {
         float d;
-        if (g.lna > 24 || (g.pga < 2 && g.lna > 0)) {
-            d = (float)(g.lna - rx_agc_lna[l + 1]);
-            g.lna = rx_agc_lna[++l];
-        } else if (g.pga >= 2) {
+        if (g.pga >= RX_AGC_PGA + 2) {
             g.pga -= 2;
             d = 2;
+        } else if (g.lna > 24) {
+            d = (float)(g.lna - rx_agc_lna[l + 1]);
+            g.lna = rx_agc_lna[++l];
         } else if (g.att0 <= 29.5) {
             g.att0 += 2;
             d = 2;
         } else if (g.att1 <= 29.5) {
             g.att1 += 2;
             d = 2;
+        } else if (g.lna > 0) {
+            d = (float)(g.lna - rx_agc_lna[l + 1]);
+            g.lna = rx_agc_lna[++l];
         } else {
             break;
         }
@@ -193,17 +210,27 @@ static inline bool rx_agc_poll(struct rx_agc *a)
     }
     a->peak = l.peak_dbfs;
     snprintf(a->who, sizeof(a->who), "%s", l.who);
-    if (l.peak_dbfs > RX_AGC_TOP) {
-        float want = a->step[i].red + (l.peak_dbfs > RX_AGC_HIGH ? 6 : 2);
+    /* the level as it would be with 24 dB of PGA gain */
+    float peak = l.peak_dbfs;
+    if (a->step[i].pga < RX_AGC_PGA)
+        peak += (float)(RX_AGC_PGA - a->step[i].pga);
+    if (peak > RX_AGC_TOP) {
+        float want = a->step[i].red + (peak > RX_AGC_CLIP ? 12 : peak > RX_AGC_HIGH ? 6 : 2);
         while (i < a->n - 1 && a->step[i].red < want)
             i++;
         a->low_since = 0;
-    } else if (l.peak_dbfs < RX_AGC_LOW) {
-        if (!a->low_since)
+    } else if (peak < RX_AGC_LOW) {
+        if (!a->low_since) {
             a->low_since = now;
-        else if (now - a->low_since >= RX_AGC_RELEASE_S && i > 0) {
+            a->low_peak = peak;
+        }
+        a->low_peak = fmaxf(a->low_peak, peak);
+        if (now - a->low_since >= RX_AGC_RELEASE_S && i > 0) {
+            float want = a->step[i].red - (RX_AGC_BACK - a->low_peak);
             i--;
-            a->low_since = now;
+            while (i > 0 && a->step[i - 1].red >= want)
+                i--;
+            a->low_since = 0;
         }
     } else {
         a->low_since = 0;
