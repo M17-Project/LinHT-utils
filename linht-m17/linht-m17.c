@@ -49,6 +49,7 @@
 #include "sign.h"
 #include "tx.h"
 #include "../rxagc/rx_agc.h"
+#include "../rxagc/rx_meter.h"
 
 #define SETTINGS "/usr/share/linht/settings.yaml"
 #define META_TEXT "/var/lib/linht/m17-meta-text"
@@ -849,7 +850,7 @@ static void control(const uint8_t *b, int n)
  * program, the menu talks to it over stdin and stdout, one line each.
  *
  *   commands  ptt 1 | ptt 0 | sms DST TEXT | freq HZ | quit
- *   events    RX m17 HZ | STAT level DBFS | CALL SRC > DST CAN N TYPE HEX
+ *   events    RX m17 HZ | LEV DBFS (the channel, 10 a second) | STAT level DBFS | CALL SRC > DST CAN N TYPE HEX
  *             META none | META text TEXT | META ecd CF1 CF2 | META enc
  *             META pos LAT LON FLAGS ALT SPEED COURSE STATION | META raw HEX
  *             END FRAMES
@@ -1260,8 +1261,10 @@ static void *radio_rx(void *arg)
     long last = now_s();
     double pw = 0;
     long pn = 0;
+    struct rx_meter meter;
 
     (void)arg;
+    rx_meter_init(&meter, 125000, 9000);
     rx_agc_reapply(&agc); /* a transmission resets the chip */
     if (p)
         snd_pcm_start(p);
@@ -1286,6 +1289,8 @@ static void *radio_rx(void *arg)
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
             double a = raw[2 * i] / 2147483648.0, b = raw[2 * i + 1] / 2147483648.0;
             pw += a * a + b * b;
+            if (rx_meter_push(&meter, (float)a + I * (float)b - rx.cal_dc))
+                ev("LEV %.1f", (double)(meter.db + rx_agc_reduction(&agc)));
         }
         pn += n;
         m17_rx_iq(&rx, raw, (unsigned)n);

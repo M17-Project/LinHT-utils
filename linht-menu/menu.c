@@ -67,6 +67,7 @@
 #include "demo.h"
 #include "extra.h"
 #include "tonegen.h"
+#include "../volume_ctrl/knob.h"
 #include "../rxagc/rx_agc.h"
 
 #define W 160
@@ -1108,6 +1109,7 @@ static struct {
     char sig[12], sig_by[10], sig_chk[10];
     bool sig_warn;           /* the signer is not the originator */
     char sending_to[10];     /* M17 SMS on its way, its destination */
+    bool has_lev;  /* level is the channel (LEV, 10 a second), not STAT's */
 } tt = { .in = -1, .out = -1 };
 
 static void say(const char *s);
@@ -1505,6 +1507,7 @@ static void tetra_start(int mode)
     tt.heard[0] = '\0';
     tt.mode = mode;
     tt.locked = false;
+    tt.has_lev = false;
     tt.pid = fork();
     if (tt.pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -1602,6 +1605,113 @@ static void rx_led(void)
         lit = on;
 }
 
+/* ---- the bars below the frequency: S-meter, squelch, volume ------------ */
+
+/*
+ * The panel's SPI traffic is heard by the receiver, so a new frame comes only
+ * when a bar looks different: the values move a block only when they are
+ * clearly beyond its edge.
+ */
+#define BAR_N 20          /* blocks of the S-meter, BAR_DB each */
+#define BAR_DB 3.0f
+/* dBFS, empty: the noise of the receiver alone reads -67 (12.5 kHz channel)
+ * and -62 (TETRA) with the LNA at 48 and the PGA at 24 dB (2026-12-18) */
+#define BAR_FLOOR (is_tetra(tt.mode) ? -61.0f : -66.0f)
+#define VOL_N 8
+static struct {
+    int s, vol; /* blocks lit */
+    double next;
+} bars = { .vol = -1 };
+
+/* v in blocks, n is lit now */
+static int bar_step(float v, int n, int top)
+{
+    int x = (int)lroundf(v);
+
+    x = x < 0 ? 0 : x > top ? top : x;
+    return fabsf(v - (float)n) > 0.7f ? x : n;
+}
+
+static void bars_level(float db)
+{
+    int n = bar_step((db - BAR_FLOOR) / BAR_DB, bars.s, BAR_N);
+
+    if (n != bars.s)
+        need_draw = true;
+    bars.s = n;
+}
+
+static void bars_knob(void)
+{
+    char t[16];
+
+    if (now_s() < bars.next)
+        return;
+    bars.next = now_s() + 0.2;
+    if (!read_line(KNOB, t, sizeof(t)))
+        return;
+    double a = knob_angle(atoi(t));
+    /* 0 only where the volume service is silent too */
+    int n = a < 0.03 ? 0 : bar_step((float)(a * VOL_N + 0.3), bars.vol, VOL_N);
+    n = a >= 0.03 && n < 1 ? 1 : n;
+    if (n != bars.vol)
+        need_draw = true;
+    bars.vol = n;
+}
+
+static void draw_bars(void)
+{
+    static const char *const spk[7] = { "...#..", "..##.#", "####.#", "####.#", "####.#", "..##.#", "...#.." };
+    static const Color off = { 45, 45, 45, 255 };
+
+    if (!tt.tx && tt.has_lev)
+        for (int i = 0; i < BAR_N; i++)
+            rect(2 + 6 * i, 41, 5, 7, i >= bars.s ? off : i >= 16 ? C_WARN : C_OK);
+    if (!tt.tx && tt.has_lev && st.mode == M_FM && cfg.fm_sq) {
+        int x = 2 + 12 * cfg.fm_sq; /* the setting, 0 to 10 over the bar */
+        for (int k = 0; k < 4; k++)
+            rect(x - 3 + k, 37 + k, 7 - 2 * k, 1, C_TXT);
+        rect(x, 40, 1, 9, C_TXT);
+    }
+    if (bars.vol < 0)
+        return;
+    for (int y = 0; y < 7; y++)
+        for (int x = 0; x < 6; x++)
+            if (spk[y][x] == '#')
+                rect(126 + x, 41 + y, 1, 1, bars.vol ? C_DIM : C_BAD);
+    for (int i = 0; i < VOL_N; i++)
+        rect(135 + 3 * i, 47 - i, 2, i + 1, i < bars.vol ? C_VAL : off);
+}
+
+/*
+ * # in FM: 1750 Hz while it is held (3 s at most), to open a repeater. It
+ * keys the transmitter when PTT is not held.
+ */
+static struct {
+    bool ptt;    /* PTT is held */
+    bool on, tx; /* the tone is on, it has keyed the transmitter */
+} burst;
+
+static void burst_start(void)
+{
+    if (!burst.ptt) {
+        tetra_cmd("ptt 1\n");
+        burst.tx = true;
+    }
+    tetra_cmd("burst 3000\n");
+    burst.on = true;
+}
+
+static void burst_end(void)
+{
+    if (!burst.on)
+        return;
+    tetra_cmd("burst 0\n");
+    if (burst.tx && !burst.ptt)
+        tetra_cmd("ptt 0\n");
+    burst.on = burst.tx = false;
+}
+
 /* what linht-m17 says, see its radio mode */
 static void m17_line(char *l)
 {
@@ -1609,7 +1719,7 @@ static void m17_line(char *l)
     int can = 0, n = 0;
     unsigned type = 0;
 
-    if (sscanf(l, "STAT level %f", &tt.level) == 1 || !strncmp(l, "STAT", 4))
+    if (!strncmp(l, "STAT", 4))
         return;
     if (!strncmp(l, "TX on", 5)) {
         tt.tx = true;
@@ -1681,7 +1791,7 @@ static void m17_line(char *l)
 /* linht-analog: the level, the squelch (tt.locked: open), TX, errors */
 static void analog_line(char *l)
 {
-    if (sscanf(l, "STAT level %f", &tt.level) == 1) {
+    if (!strncmp(l, "STAT level", 10)) {
         tt.locked = strstr(l, " sq open") != NULL;
         return;
     }
@@ -1717,7 +1827,15 @@ static void remote_line(char *l)
 
 static void tetra_line(char *l)
 {
+    float v;
+
     tt.seen = now_s();
+    if (sscanf(l, "LEV %f", &v) == 1) {
+        tt.level = v;
+        tt.has_lev = true;
+        bars_level(v);
+        return;
+    }
     need_draw = true; /* a call, a level, a message: show it */
     if (tt.mode == M_REMOTE) {
         remote_line(l);
@@ -1731,7 +1849,7 @@ static void tetra_line(char *l)
         analog_line(l);
         return;
     }
-    if (sscanf(l, "STAT level %f offset %f", &tt.level, &tt.offset) >= 1 || !strncmp(l, "STAT", 4))
+    if (sscanf(l, "STAT level %*f offset %f", &tt.offset) == 1 || !strncmp(l, "STAT", 4))
         return;
     if (!strncmp(l, "TX on", 5)) {
         tt.tx = true;
@@ -5285,6 +5403,8 @@ static void draw_rx(void)
         text_s(2, 14, 2, tt.tx ? C_BAD : C_VAL, f);
     }
     text(136, 26, C_DIM, "MHz");
+    if (tt.pid > 0)
+        draw_bars();
 
     char s[24];
     long sp = steps[step_idx];
@@ -5394,12 +5514,16 @@ static void draw_rx(void)
                 text(2, 14 + 12 * 4, C_TXT, b);
             }
         } else if (tt.pid > 0) {
-            kv(4, false, "Level", tt.locked ? C_OK : C_DIM, "%.0f dBFS", tt.level);
+            if (st.mode == M_FM && cfg.fm_sq)
+                kv(4, false, "Squelch", tt.locked ? C_OK : C_DIM, "%d  %s", cfg.fm_sq, tt.locked ? "open" : "closed");
+            else if (st.mode == M_FM)
+                kv(4, false, "Squelch", C_OK, "always open");
+            else
+                kv(4, false, "Level", tt.locked ? C_OK : C_DIM, "%.0f dBFS", tt.level);
         } else {
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
         }
         if (st.mode == M_FM) {
-            kv(5, false, "Squelch", tt.locked ? C_OK : C_DIM, "%s", tt.locked ? "open" : "closed");
             /* a repeater shift: where PTT transmits, a warning colour where
              * it may not (linht-analog refuses outside 420-450 MHz) */
             if (cfg.fm_shift) {
@@ -5432,7 +5556,7 @@ static void draw_rx(void)
            is_ssb(st.mode) && ssbf_sel == 2 ? "</> level  * done  ESC undo" :
            is_ssb(st.mode) && ssbf_sel >= 0 ? "</> 20 Hz  * next  ESC undo" :
            is_ssb(st.mode) ? "PTT  0-9 freq  * filt/pwr" :
-           st.mode == M_FM ? "PTT  * set  0-9 freq" : "0-9 freq  </> step", NULL);
+           st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  </> step", NULL);
 }
 
 /*
@@ -6276,24 +6400,10 @@ static void keys_rx(enum key k)
     if (!n && is_ssb(st.mode) && keys_ssbf(k))
         return;
     if (is_child(st.mode)) {
-        /* FM: the button below PTT sends 1750 Hz while held (3 s at most),
-         * keying the transmitter if PTT is not held */
-        static bool ptt_down, side_tx;
         if (k == K_PTT || k == K_PTT_UP)
-            ptt_down = k == K_PTT;
-        if ((k == K_SIDE || k == K_SIDE_UP) && st.mode == M_FM && tt.pid > 0) {
-            if (k == K_SIDE) {
-                if (!ptt_down) {
-                    tetra_cmd("ptt 1\n");
-                    side_tx = true;
-                }
-                tetra_cmd("burst 3000\n");
-            } else {
-                tetra_cmd("burst 0\n");
-                if (side_tx && !ptt_down)
-                    tetra_cmd("ptt 0\n");
-                side_tx = false;
-            }
+            burst.ptt = k == K_PTT;
+        if (k == K_HASH && !n && st.mode == M_FM && tt.pid > 0) {
+            burst_start();
             return;
         }
         if (k == K_PTT || k == K_PTT_UP) {
@@ -6575,6 +6685,10 @@ int main(void)
     while (!quit && !WindowShouldClose()) {
         enum key k;
         while ((k = key_read()) != K_NONE) {
+            if (k == K_HASH_UP) { /* only the tone of FM wants it */
+                burst_end();
+                continue;
+            }
             last_key = now_s();
             need_draw = true;
             if (!lit && k != K_PTT_UP && k != K_PTT && k != K_SIDE && k != K_SIDE_UP) {
@@ -6687,6 +6801,8 @@ int main(void)
         rx_poll();
         tetra_poll();
         sig_poll();
+        if (scr == S_RX && lit)
+            bars_knob();
         if (sig.on && (int)(now_s() * 2) != (int)(last_blink * 2)) { /* the warning blinks */
             last_blink = now_s();
             need_draw = true;

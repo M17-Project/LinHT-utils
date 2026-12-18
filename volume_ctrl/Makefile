@@ -4,7 +4,7 @@ CC ?= gcc
 CFLAGS ?= -O2 -g -Wall -Wextra
 PREFIX ?= /usr
 
-linht-volume-ctrl: linht-volume-ctrl.c
+linht-volume-ctrl: linht-volume-ctrl.c knob.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -std=gnu11 -o $@ $< -lasound -lm
 
 install: linht-volume-ctrl

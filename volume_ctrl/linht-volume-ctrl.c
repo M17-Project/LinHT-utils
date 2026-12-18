@@ -37,8 +37,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "knob.h"
+
 #define CARD "hw:AUDIO"
-#define KNOB "/sys/bus/iio/devices/iio:device0/in_voltage0_raw"
 #define POLL_US 100000
 #define JITTER 4          /* ADC counts ignored, against flicker */
 #define SILENT_FRAC 0.03
@@ -46,11 +47,6 @@
 #define DB_KNEE -24.0     /* at KNEE_FRAC of the rotation */
 #define KNEE_FRAC 0.15
 #define DB_MAX 24.0       /* the top of the hardware, clean with speech */
-
-/* ADC counts at 0, 10, ... 100 % of the rotation, the top lowered from 2915
- * to 2880 so that it stays reachable on any unit */
-static const int taper[] = { 8, 106, 195, 283, 356, 429, 586, 1166, 1710, 2295, 2880 };
-#define TAPER_N (int)(sizeof(taper) / sizeof(taper[0]))
 
 static volatile sig_atomic_t quit;
 
@@ -60,22 +56,10 @@ static void on_signal(int s)
     quit = 1;
 }
 
-static double angle(int raw)
-{
-    if (raw <= taper[0])
-        return 0;
-    if (raw >= taper[TAPER_N - 1])
-        return 1;
-    for (int i = 0; i < TAPER_N - 1; i++)
-        if (raw < taper[i + 1])
-            return (i + (double)(raw - taper[i]) / (taper[i + 1] - taper[i])) / (TAPER_N - 1);
-    return 1;
-}
-
 /* the driver step, the analog value, false at the silent bottom */
 static bool level(int raw, int *drv, int *analog)
 {
-    double p = angle(raw), db;
+    double p = knob_angle(raw), db;
 
     *drv = 0;
     *analog = 0;

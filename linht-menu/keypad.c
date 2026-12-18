@@ -100,6 +100,8 @@ enum key key_read(void)
         }
         if (ev.value == 0 && ev.code == held)
             held = -1;
+        if (ev.value == 0 && ev.code == KEY_BACKSLASH)
+            return K_HASH_UP;
         if (ev.value != 1)
             continue;
         if (arrow(ev.code) != K_NONE) {

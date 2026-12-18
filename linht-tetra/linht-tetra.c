@@ -51,6 +51,7 @@
 static struct cal_tables ctab;
 #include "slots.h"
 #include "../rxagc/rx_agc.h"
+#include "../rxagc/rx_meter.h"
 
 #define SPI_DEV "/dev/spidev0.0"
 #define GPIO_CHIP "/dev/gpiochip0"
@@ -445,6 +446,8 @@ static void *rx_thread(void *arg)
     rx_agc_reapply(&agc);
     if (p)
         snd_pcm_start(p);
+    struct rx_meter meter;
+    rx_meter_init(&meter, 125000, 25000);
     while (p && d && atomic_load(&rx_run)) {
         double pw = 0;
         snd_pcm_sframes_t n;
@@ -473,6 +476,8 @@ static void *rx_thread(void *arg)
             dc += 2e-5f * (v - dc); /* what is left of the SX1255's DC offset */
             x[i] = v - dc;
             pw += crealf(x[i]) * crealf(x[i]) + cimagf(x[i]) * cimagf(x[i]);
+            if (rx_meter_push(&meter, x[i]))
+                say("LEV %.1f", (double)(meter.db + rx_agc_reduction(&agc)));
         }
         dem_push(d, x, (unsigned)n);
         if (voice_at && mono_ms() - voice_at > 400) { /* 7 TDMA frames */

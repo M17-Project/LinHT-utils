@@ -55,8 +55,8 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
 420 to 450 MHz). `*` opens the settings window of the mode:
 
 - FM SET: width, squelch, repeater shift, RX and TX tone (CTCSS, DCS),
-  TX power, pre- and de-emphasis, microphone gain. The side button sends
-  1750 Hz.
+  TX power, pre- and de-emphasis, microphone gain. `#` held sends
+  1750 Hz (3 s at most), also without PTT.
 - M17 SET: CAN, destination, META (none, text, GNSS), META text, TX
   power, FARGAN (the neural voice for received speech) on or off, signing
   on or off, New key (ENT twice: a new key replaces the one others trust).
@@ -64,6 +64,14 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   group, TMO timeslot, TX power.
 - USB and LSB have no window: `*` steps through the low and high edge of
   the audio filter and the TX power, left and right change it, ESC undoes.
+
+The line below the frequency: the level of the received channel, 3 dB a
+block from the noise of the receiver on, not calibrated in S units, the AGC
+does not change it. In FM the white mark is the squelch setting (0 to 9,
+the squelch itself listens to the noise, not to the level). On the right the
+position of the volume knob, the loudspeaker is red when it is off. The
+programs say the level 10 times a second, the display is drawn only when a
+block changes.
 
 Each mode keeps its own TX power level (see linht-cal and `caltab.h`).
 The M17 screen shows the result of a signed call in its last row.

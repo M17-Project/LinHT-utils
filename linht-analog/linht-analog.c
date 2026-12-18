@@ -59,6 +59,7 @@
 #include "../linht-cal/caltab.h"
 #include "../linht-tetra/mod.h"
 #include "../rxagc/rx_agc.h"
+#include "../rxagc/rx_meter.h"
 
 #define SPI_DEV "/dev/spidev0.0"
 #define GPIO_CHIP "/dev/gpiochip0"
@@ -621,12 +622,14 @@ static void *radio_rx(void *arg)
     long last = now_s();
     double pw = 0;
     long pcnt = 0;
+    struct rx_meter meter;
     const float sq_thr[10] = { 9, 0.80f, 0.60f, 0.45f, 0.33f, 0.25f, 0.18f, 0.13f, 0.09f, 0.06f };
 
     (void)arg;
     rx_agc_reapply(&agc);
     if (p)
         snd_pcm_start(p);
+    rx_meter_init(&meter, IF_RATE, 0); /* behind the channel filter */
     while (p && atomic_load(&rx_run)) {
         int w = snd_pcm_wait(p, 200);
         snd_pcm_sframes_t n;
@@ -679,6 +682,8 @@ static void *radio_rx(void *arg)
             d.dc += 2e-4f * (z - d.dc); /* about 4 Hz, what is left of the DC */
             if (!dsp_cdec_push(&d.chan, z - d.dc, &y))
                 continue;
+            if (rx_meter_push(&meter, y))
+                ev("LEV %.1f", meter.db + rx_agc_reduction(&agc));
             if (d.mode != A_FM) {
                 nb_sample(&d, y, pcm, &pn);
                 continue;
@@ -1567,6 +1572,7 @@ static void usage(const char *p)
             "       transmitting, in SSB a tune tone at 0.6 of the peak), quit\n"
             "stdout: RX MODE HZ, SET ..., STAT level DB noise N sq open|closed tone ok|no|-\n"
             "        audio DB,\n"
+            "        LEV DB (the channel at the input, 10 a second),\n"
             "        SQ open|closed, TONE ok|no, TX on HZ, STAT tx N s, TX off, ERR ...\n",
             p);
 }
