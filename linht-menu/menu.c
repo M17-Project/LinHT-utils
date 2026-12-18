@@ -845,6 +845,22 @@ static Color batt_col(double soc)
 
 /* ---- the receiver: SX1255 and the flowgraph -------------------------- */
 
+/* At boot the menu is on the screen about 4 s before the sound cards of the
+ * SX1255 and of the speaker are there. */
+static bool sound_ready(void)
+{
+    return access("/proc/asound/SX1255", F_OK) == 0 && access("/proc/asound/AUDIO", F_OK) == 0;
+}
+
+/* in a child, before its program starts: wait for them, 10 s at most */
+static void sound_wait(void)
+{
+    signal(SIGTERM, SIG_DFL); /* the menu's handler would not end it */
+    signal(SIGINT, SIG_DFL);
+    for (int i = 0; i < 200 && !sound_ready(); i++)
+        usleep(50000);
+}
+
 static bool rf_open;
 static pid_t rx_pid;
 static int rx_in = -1; /* stdin of som_rx_ctl: "lo HZ", "hi HZ" */
@@ -973,6 +989,7 @@ static void rx_spawn(int mode)
             dup2(fd, STDOUT_FILENO);
             dup2(fd, STDERR_FILENO);
         }
+        sound_wait();
         execvp(argv[0], (char *const *)argv);
         _exit(127);
     }
@@ -1461,8 +1478,11 @@ static void tetra_start(int mode)
     tt.mode = mode;
     tt.locked = false;
     tt.pid = fork();
-    if (tt.pid == 0 && mode == M_REMOTE) {
+    if (tt.pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
+        sound_wait();
+    }
+    if (tt.pid == 0 && mode == M_REMOTE) {
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
         /* it reads the calibration tables from settings.yaml itself */
@@ -1484,7 +1504,6 @@ static void tetra_start(int mode)
         snprintf(sh, sizeof(sh), "%d", cfg.fm_shift);
         snprintf(em, sizeof(em), "%d", (cfg.fm_pre ? 1 : 0) | (cfg.fm_de ? 2 : 0));
         snprintf(mic, sizeof(mic), "%d", cfg.fm_mic);
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
         char pw[16];
@@ -1497,7 +1516,6 @@ static void tetra_start(int mode)
         _exit(127);
     }
     if (tt.pid == 0 && mode == M_M17) {
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
         char pw[16];
@@ -1508,7 +1526,6 @@ static void tetra_start(int mode)
         _exit(127);
     }
     if (tt.pid == 0) {
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
         char pw[16];
@@ -1748,6 +1765,8 @@ static void tetra_poll(void)
         if (tt.len == sizeof(tt.buf) - 1)
             tt.len = 0;
     }
+    if (!sound_ready())
+        tt.seen = now_s(); /* it waits in sound_wait */
     if (waitpid(tt.pid, &s, WNOHANG) == tt.pid) {
         rx_status = WIFEXITED(s) ? WEXITSTATUS(s) : 128 + WTERMSIG(s);
         tetra_gone();
@@ -2076,6 +2095,14 @@ static double spec_div_t; /* the last time 15 was needed */
 static uint8_t wf[WF_ROWS][SPEC_W];
 static int spec_view; /* # key: 0 both, 1 the curve only, 2 the waterfall only */
 static char spec_entry[16];
+static bool spec_on;       /* the samples are being read */
+static double spec_try;    /* the next attempt while they are not */
+
+static void spec_begin(void)
+{
+    spec_on = sound_ready() && spec_start(span_idx) == 0;
+    spec_try = now_s() + 0.2;
+}
 
 static void spec_restart(void)
 {
@@ -2083,8 +2110,7 @@ static void spec_restart(void)
     rf_rx_config(st.f_spec, spans[span_idx].rate);
     rx_agc_reapply(&agc);
     spec_have = false;
-    if (spec_start(span_idx) != 0)
-        say("receiver busy");
+    spec_begin();
 }
 
 static void spec_open(void)
@@ -2189,6 +2215,8 @@ static void draw_spec(void)
     int gr_y = SP_Y, wf_y = SP_Y + (gr_h ? gr_h + 1 : 0), wf_h = SP_Y + SP_H - wf_y;
 
     header("SPECTRUM");
+    if (!spec_on)
+        text(2, SP_Y + SP_H / 2 - 6, C_WARN, sound_ready() ? "receiver busy" : "receiver starting...");
     if (spec_take(spec_db)) {
         float sorted[SPEC_W];
         /* the level at the input: the AGC's reduction added back */
@@ -2782,6 +2810,7 @@ static void cal_spawn(int what, long limit, char *const argv[])
     cal.pid = fork();
     if (cal.pid == 0) {
         dup2(p[1], STDOUT_FILENO);
+        sound_wait();
         execv(argv[0], argv);
         _exit(127);
     }
@@ -6176,6 +6205,8 @@ int main(void)
         }
         if (scr == S_CAL)
             cal_tick();
+        if (scr == S_SPEC && !spec_on && now_s() >= spec_try)
+            spec_begin();
         if (rf_open && rx_agc_poll(&agc))
             spec_cal_at(cal_f); /* a new PGA gain, a new IQ correction */
         if (scr == S_TWRITE)
