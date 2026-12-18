@@ -11,6 +11,7 @@
  *   M17         linht-m17 -R, PTT transmits, # writes an SMS, * settings.
  *   FM, AM,     linht-analog. PTT transmits in FM, USB and LSB (the SSB
  *   USB, LSB    filter of the RX screen also on transmit), AM receives only.
+ *   RADE        linht-rade, RADE V2 of FreeDV. Transmit only for now.
  *   TETRA       TMO and DMO: linht-tetra, PTT transmits.
  *   CARI (0)    linht-cari, the radio as a CARI 2.1 slave for a master on
  *               the network (the I/Q streams over ZeroMQ), its status lines.
@@ -82,6 +83,7 @@
 #define TETRA_BIN "/usr/bin/linht-tetra"
 #define M17_BIN "/usr/bin/linht-m17"
 #define ANALOG_BIN "/usr/bin/linht-analog"
+#define RADE_BIN "/usr/bin/linht-rade"
 #define CARI_BIN "/usr/bin/linht-cari"
 #define CAL_BIN "/usr/bin/linht-cal"
 #define CAL_LNA "20" /* the calibrations were checked with it, not cfg.lna */
@@ -588,7 +590,7 @@ static void load_settings(void)
 }
 
 /* in the order of the RADIO list, kept in menu-state by key[] */
-enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_COUNT };
+enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_COUNT };
 #define M_REMOTE M_COUNT /* linht-cari, not a RADIO mode */
 
 static const struct {
@@ -599,6 +601,7 @@ static const struct {
     [M_AM] = { "AM", "AM", "receive", "am", 12500 },
     [M_USB] = { "USB", "USB", "SSB receive", "usb", 500 },
     [M_LSB] = { "LSB", "LSB", "SSB receive", "lsb", 500 },
+    [M_RADE] = { "RADE V2", "RADE", "transmit only", "rade", 500 },
     [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
     [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
     [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
@@ -610,7 +613,8 @@ static struct {
     long f_spec; /* centre of the spectrum screen */
 } st = { M_M17,
          { [M_FM] = 433500000, [M_AM] = 433500000, [M_USB] = 432200000, [M_LSB] = 432200000,
-           [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000 },
+           [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000,
+           [M_RADE] = 432200000 },
          433475000 };
 
 /* close a file written to replace another, its data on the flash first: a
@@ -1158,10 +1162,16 @@ static bool is_ssb(int m)
     return m == M_USB || m == M_LSB;
 }
 
+/* the power levels of SSB */
+static bool is_linear(int m)
+{
+    return is_ssb(m) || m == M_RADE;
+}
+
 /* a mode run by its own program over pipes: TETRA and M17 */
 static bool is_analog(int m)
 {
-    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB;
+    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB || m == M_RADE;
 }
 
 /* every mode of the RADIO list runs as a program of its own now */
@@ -1192,12 +1202,12 @@ static void tetra_cmd(const char *fmt, ...)
  */
 static float *txp_of(int m)
 {
-    return m == M_M17 ? &cfg.m17_w : is_tetra(m) ? &cfg.tetra_w : is_ssb(m) ? &cfg.ssb_w : &cfg.fm_w;
+    return m == M_M17 ? &cfg.m17_w : is_tetra(m) ? &cfg.tetra_w : is_linear(m) ? &cfg.ssb_w : &cfg.fm_w;
 }
 
 static int txp_index(int m)
 {
-    int i = 0, top = is_tetra(m) || is_ssb(m) ? CAL_TXLEV_N - 2 : CAL_TXLEV_N - 1;
+    int i = 0, top = is_tetra(m) || is_linear(m) ? CAL_TXLEV_N - 2 : CAL_TXLEV_N - 1;
     float w = *txp_of(m);
 
     for (int j = 0; j <= top; j++)
@@ -1211,7 +1221,7 @@ static void txp_label(int m, char *b, size_t n)
     static const float pep[] = { 0.2f, 0.4f, 1.0f, 2.0f, 2.5f }; /* SSB, measured */
     int i = txp_index(m);
 
-    if (is_ssb(m))
+    if (is_linear(m))
         snprintf(b, n, "%g W PEP", (double)pep[i]);
     else if (is_tetra(m))
         snprintf(b, n, "%g W", (double)(cal_txlev_w[i] > CAL_TXLEV_LIN_MAX_W ? CAL_TXLEV_LIN_MAX_W
@@ -1223,7 +1233,7 @@ static void txp_label(int m, char *b, size_t n)
 /* one step up or down, to the running program at once (from its next PTT) */
 static void txp_step(int m, int d)
 {
-    int i = txp_index(m) + d, top = is_tetra(m) || is_ssb(m) ? CAL_TXLEV_N - 2 : CAL_TXLEV_N - 1;
+    int i = txp_index(m) + d, top = is_tetra(m) || is_linear(m) ? CAL_TXLEV_N - 2 : CAL_TXLEV_N - 1;
 
     i = i < 0 ? 0 : i > top ? top : i;
     *txp_of(m) = cal_txlev_w[i];
@@ -1526,6 +1536,17 @@ static void tetra_start(int mode)
             av[n++] = (char *)fixed[i];
         av[n] = NULL;
         execv(CARI_BIN, av);
+        _exit(127);
+    }
+    if (tt.pid == 0 && mode == M_RADE) {
+        char pw[16], mic[8];
+
+        dup2(a[0], STDIN_FILENO);
+        dup2(b[1], STDOUT_FILENO);
+        snprintf(pw, sizeof(pw), "%g", (double)*txp_of(mode));
+        snprintf(mic, sizeof(mic), "%d", cfg.fm_mic);
+        execl(RADE_BIN, "linht-rade", "-P", pw, "-f", f, "-x", ppm, "-M", mix, "-d", dac, "-o", dc,
+              "-g", mic, (char *)NULL);
         _exit(127);
     }
     if (tt.pid == 0 && is_analog(mode)) {
@@ -5228,10 +5249,10 @@ static void draw_modes(void)
         snprintf(f, sizeof(f), "%ld.%06ld", hz / 1000000, hz % 1000000);
         kv(i, i == sel_mode, modes[i].name, i == st.mode ? C_OK : C_VAL, "%s", f);
     }
+    /* the list fills the screen: what the mode does is in the footer */
     char h[27];
-    snprintf(h, sizeof(h), "%s", modes[sel_mode].hint);
-    text(2, 14 + 12 * M_COUNT, C_DIM, h);
-    footer("ENT start  ESC back", NULL);
+    snprintf(h, sizeof(h), "ENT %s", modes[sel_mode].hint);
+    footer(h, NULL);
 }
 
 static void start_mode(int m)
@@ -5534,6 +5555,8 @@ static void draw_rx(void)
                 kv(4, false, "Squelch", tt.locked ? C_OK : C_DIM, "%d  %s", cfg.fm_sq, tt.locked ? "open" : "closed");
             else if (st.mode == M_FM)
                 kv(4, false, "Squelch", C_OK, "always open");
+            else if (st.mode == M_RADE)
+                kv(4, false, "State", C_VAL, "transmit only");
             else
                 kv(4, false, "Level", tt.locked ? C_OK : C_DIM, "%.0f dBFS", tt.level);
         } else {
@@ -5555,7 +5578,7 @@ static void draw_rx(void)
         }
         if (tt.info[3][0] && ssbf_sel != 2) {
             text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
-        } else if (st.mode == M_FM || is_ssb(st.mode)) {
+        } else if (st.mode == M_FM || is_linear(st.mode)) {
             char w[24];
             txp_label(st.mode, w, sizeof(w));
             kv(7, ssbf_sel == 2, "TX power", C_VAL, "%s", w); /* FM SET, SSB: * */
@@ -5569,9 +5592,10 @@ static void draw_rx(void)
     footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? (tt.heard[0] ? "ENT LSD  # sms  * set" :
                                                              "PTT  # sms  * set  0-9 freq") :
            is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" :
-           is_ssb(st.mode) && ssbf_sel == 2 ? "</> level  * done  ESC undo" :
+           is_linear(st.mode) && ssbf_sel == 2 ? "</> level  * done  ESC undo" :
            is_ssb(st.mode) && ssbf_sel >= 0 ? "</> 20 Hz  * next  ESC undo" :
            is_ssb(st.mode) ? "PTT  0-9 freq  * filt/pwr" :
+           st.mode == M_RADE ? "PTT  0-9 freq  * power" :
            st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  </> step", NULL);
 }
 
@@ -6198,6 +6222,8 @@ static bool keys_ssbf(enum key k)
             ssbf_lo0 = cfg.ssb_lo;
             ssbf_hi0 = cfg.ssb_hi;
             ssbf_w0 = cfg.ssb_w;
+            if (st.mode == M_RADE) /* it has no filter: the power only */
+                ssbf_sel = 1;
         }
         if (++ssbf_sel > 2) {
             ssbf_sel = -1;
@@ -6210,7 +6236,8 @@ static bool keys_ssbf(enum key k)
     if (k == K_ESC) {
         cfg.ssb_lo = ssbf_lo0;
         cfg.ssb_hi = ssbf_hi0;
-        rx_filter(cfg.ssb_lo, cfg.ssb_hi);
+        if (st.mode != M_RADE)
+            rx_filter(cfg.ssb_lo, cfg.ssb_hi);
         if (cfg.ssb_w != ssbf_w0) {
             cfg.ssb_w = ssbf_w0;
             if (tt.pid > 0)
@@ -6413,7 +6440,7 @@ static void keys_rx(enum key k)
     size_t n = strlen(entry);
 
     /* SSB: * walks the filter edges, ESC undoes while one is picked */
-    if (!n && is_ssb(st.mode) && keys_ssbf(k))
+    if (!n && is_linear(st.mode) && keys_ssbf(k))
         return;
     if (is_child(st.mode)) {
         if (k == K_PTT || k == K_PTT_UP)
