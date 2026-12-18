@@ -880,7 +880,16 @@ static void rf_off(void)
     atomic_store(&tx_on, false);
 }
 
-static int rf_on(uint32_t f, float mix)
+/* the PA on, after rf_on(..., false) */
+static void pa_on(void)
+{
+    sx1255_enable_tx_pa(true);
+    linht_ctrl_tx_rx_switch_set(true);
+    linht_ctrl_pa_enable_set(true); /* board PA last */
+    linht_ctrl_red_led_set(true);
+}
+
+static int rf_on(uint32_t f, float mix, bool pa)
 {
     sx1255_enable_rx(false);
     sx_setup(f, mix); /* without the reset all but the first transmission are noise */
@@ -891,16 +900,15 @@ static int rf_on(uint32_t f, float mix)
     }
     atomic_store(&tx_since, now_s());
     atomic_store(&tx_on, true);
-    sx1255_enable_tx_pa(true);
     if (loop_test) { /* the chip's driver into its receiver, the board PA off */
+        sx1255_enable_tx_pa(true);
         sx1255_set_rx_freq((uint32_t)llround((f + LOOP_OFS) * (1.0 + rad.ppm * 1e-6)));
         sx1255_enable_rx(true);
         sx1255_enable_rf_loopback(true);
         return 0;
     }
-    linht_ctrl_tx_rx_switch_set(true);
-    linht_ctrl_pa_enable_set(true); /* board PA last */
-    linht_ctrl_red_led_set(true);
+    if (pa)
+        pa_on();
     return 0;
 }
 
@@ -1083,9 +1091,26 @@ static void *radio_tx(void *arg)
     atomic_store(&mic_run, true);
     have_mic = pthread_create(&mt, NULL, mic_thread, NULL) == 0;
     p = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 4096);
-    if (!p || rf_on(tx_freq, mix) != 0) {
+    if (!p || rf_on(tx_freq, mix, !ssb) != 0) {
         ev("ERR transmitter");
         ok = false;
+    }
+    if (ok && ssb && !loop_test) {
+        /* without samples there is no LO correction, and the carrier is
+         * nearly as strong as the signal: first silence with the correction
+         * in it, then the PA */
+        static int32_t lead[2 * 4096];
+        const float complex z = txcor_apply(&sx.cor, 0);
+        for (int i = 0; i < 4096; i++) {
+            lead[2 * i] = full(crealf(z));
+            lead[2 * i + 1] = full(cimagf(z));
+        }
+        ok = snd_pcm_writei(p, lead, 4096) == 4096;
+        usleep(8000);
+        if (ok)
+            pa_on();
+        else
+            ev("ERR transmitter");
     }
     if (ok)
         ev("TX on %u", tx_freq);
