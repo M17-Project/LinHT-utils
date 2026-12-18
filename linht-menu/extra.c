@@ -1,0 +1,880 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * extra.c: see extra.h. No raylib in here: everything is drawn into fb, the
+ * menu shows it as one texture, as the demo does it. The games keep their
+ * best scores in SCORES.
+ *
+ * Keys of both games: the arrows, or the digits like a joypad (2 up, 4 left,
+ * 6 right, 8 down, 5 turn). ESC pauses, ESC again leaves.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "extra.h"
+#include "font6x12.h"
+#include "render3d.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DW R3_W
+#define DH 128
+#define SCORES "/var/lib/linht/extra-scores"
+#define COREMARK "/usr/bin/linht-coremark"
+
+typedef struct r3_rgb rgb;
+static rgb fb[DH][DW];
+
+static const rgb BLACK3 = { 0, 0, 0, 255 }, BAR = { 0, 30, 90, 255 }, TXT = { 255, 255, 255, 255 },
+                 DIM = { 180, 180, 180, 255 }, VAL = { 80, 230, 255, 255 }, OK = { 60, 255, 60, 255 },
+                 WARN = { 255, 200, 0, 255 }, BAD = { 255, 60, 50, 255 }, LINE = { 70, 70, 70, 255 };
+
+static enum extra_app app;
+
+static double mono_s(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void box(int x, int y, int w, int h, rgb c)
+{
+    for (int j = y < 0 ? 0 : y; j < y + h && j < DH; j++)
+        for (int i = x < 0 ? 0 : x; i < x + w && i < DW; i++)
+            fb[j][i] = c;
+}
+
+static void str(int x, int y, int scale, rgb c, const char *s)
+{
+    for (; *s; s++, x += FU_FONT_W * scale) {
+        int ch = (unsigned char)*s;
+        if (ch < FU_FONT_FIRST || ch >= FU_FONT_FIRST + FU_FONT_COUNT)
+            ch = '?';
+        for (int r = 0; r < FU_FONT_H; r++)
+            for (int col = 0; col < FU_FONT_W; col++)
+                if (fu_font6x12[ch - FU_FONT_FIRST][r] & (0x80 >> col))
+                    box(x + col * scale, y + r * scale, scale, scale, c);
+    }
+}
+
+static void rstr(int xr, int y, rgb c, const char *s)
+{
+    str(xr - FU_FONT_W * (int)strlen(s), y, 1, c, s);
+}
+
+static void cstr(int y, int scale, rgb c, const char *s)
+{
+    str((DW - FU_FONT_W * scale * (int)strlen(s)) / 2, y, scale, c, s);
+}
+
+static rgb mix(rgb a, rgb b, float f)
+{
+    return (rgb){ (uint8_t)(a.r + (b.r - a.r) * f), (uint8_t)(a.g + (b.g - a.g) * f),
+                  (uint8_t)(a.b + (b.b - a.b) * f), 255 };
+}
+
+/* a block with a light and a dark edge */
+static void tile(int x, int y, int s, rgb c)
+{
+    box(x, y, s, s, mix(c, BLACK3, 0.45f));
+    box(x, y, s - 1, s - 1, mix(c, TXT, 0.45f));
+    box(x + 1, y + 1, s - 2, s - 2, c);
+}
+
+/* ---- scores and the frame around both games --------------------------- */
+
+static uint32_t rnd_state = 1;
+
+static unsigned rnd(unsigned n)
+{
+    rnd_state ^= rnd_state << 13;
+    rnd_state ^= rnd_state >> 17;
+    rnd_state ^= rnd_state << 5;
+    return rnd_state % n;
+}
+
+static int best[2]; /* Blocks, Snake */
+
+static void scores_load(void)
+{
+    FILE *f = fopen(SCORES, "r");
+
+    best[0] = best[1] = 0;
+    if (!f)
+        return;
+    if (fscanf(f, "blocks %d snake %d", &best[0], &best[1]) != 2)
+        best[0] = best[1] = 0;
+    fclose(f);
+}
+
+static void score_save(int game, int v)
+{
+    if (v <= best[game])
+        return;
+    best[game] = v;
+    FILE *f = fopen(SCORES ".tmp", "w");
+    if (!f)
+        return;
+    bool ok = fprintf(f, "blocks %d\nsnake %d\n", best[0], best[1]) > 0;
+    if (fclose(f) == 0 && ok)
+        rename(SCORES ".tmp", SCORES);
+}
+
+static enum { G_RUN, G_PAUSE, G_OVER } game;
+static double next_t;
+static bool new_best;
+
+static void game_over(int which, int score)
+{
+    game = G_OVER;
+    new_best = score > best[which] && score > 0;
+    score_save(which, score);
+}
+
+static void banner(void)
+{
+    if (game == G_RUN)
+        return;
+    box(14, 40, 132, 50, BLACK3);
+    box(14, 40, 132, 1, WARN);
+    box(14, 89, 132, 1, WARN);
+    cstr(43, 2, game == G_OVER ? BAD : WARN, game == G_OVER ? "GAME OVER" : "PAUSE");
+    if (game == G_OVER)
+        cstr(66, 1, OK, new_best ? "new best score" : "");
+    cstr(77, 1, DIM, game == G_OVER ? "ENT again   ESC leave" : "ENT go on   ESC leave");
+}
+
+/* the digits as a joypad */
+static enum key pad(enum key k)
+{
+    switch (k) {
+    case K_2: return K_UP;
+    case K_4: return K_LEFT;
+    case K_6: return K_RIGHT;
+    case K_8: return K_DOWN;
+    default: return k;
+    }
+}
+
+/* ---- Blocks ----------------------------------------------------------- */
+
+#define BW 10
+#define BH 20
+#define BS 6  /* pixels of a block */
+#define BX 4
+#define BY 4
+
+static const rgb bcol[8] = { { 0, 0, 0, 255 },     { 0, 220, 230, 255 }, { 240, 210, 0, 255 }, { 170, 60, 230, 255 },
+                             { 40, 210, 60, 255 }, { 235, 50, 50, 255 }, { 50, 90, 250, 255 }, { 245, 140, 20, 255 } };
+/* four turns of seven pieces, 4 x 4 bits each, the top row in the high bits */
+static const uint16_t piece[7][4] = {
+    { 0x0f00, 0x2222, 0x00f0, 0x4444 }, { 0x6600, 0x6600, 0x6600, 0x6600 }, { 0x4e00, 0x4640, 0x0e40, 0x4c40 },
+    { 0x6c00, 0x4620, 0x06c0, 0x8c40 }, { 0xc600, 0x2640, 0x0c60, 0x4c80 }, { 0x8e00, 0x6440, 0x0e20, 0x44c0 },
+    { 0x2e00, 0x4460, 0x0e80, 0xc440 },
+};
+static struct {
+    uint8_t well[BH][BW];
+    int p, turn, x, y, next;
+    uint8_t bag[7];
+    int left; /* in the bag */
+    int score, lines;
+    double flash_until;
+    uint32_t full; /* rows that go away, bit per row */
+} B;
+
+static bool bit(int p, int turn, int x, int y)
+{
+    return piece[p][turn] & (0x8000 >> (y * 4 + x));
+}
+
+static bool fits(int p, int turn, int px, int py)
+{
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            if (!bit(p, turn, x, y))
+                continue;
+            int wx = px + x, wy = py + y;
+            if (wx < 0 || wx >= BW || wy >= BH || (wy >= 0 && B.well[wy][wx]))
+                return false;
+        }
+    return true;
+}
+
+/* every piece once before one comes again */
+static int from_bag(void)
+{
+    if (!B.left) {
+        for (int i = 0; i < 7; i++)
+            B.bag[i] = (uint8_t)i;
+        B.left = 7;
+    }
+    int i = (int)rnd((unsigned)B.left), p = B.bag[i];
+    B.bag[i] = B.bag[--B.left];
+    return p;
+}
+
+static double fall_s(void)
+{
+    int level = B.lines / 10;
+    return level > 12 ? 0.05 : 0.8 * pow(0.79, level);
+}
+
+static void new_piece(void)
+{
+    B.p = B.next;
+    B.next = from_bag();
+    B.turn = 0;
+    B.x = 3;
+    B.y = B.p == 0 ? -1 : 0;
+    next_t = mono_s() + fall_s();
+    if (!fits(B.p, B.turn, B.x, B.y))
+        game_over(0, B.score);
+}
+
+static void blocks_start(void)
+{
+    memset(&B, 0, sizeof(B));
+    B.next = from_bag();
+    game = G_RUN;
+    new_piece();
+}
+
+static void land(void)
+{
+    static const int worth[5] = { 0, 40, 100, 300, 1200 };
+    int n = 0;
+
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++)
+            if (bit(B.p, B.turn, x, y) && B.y + y >= 0)
+                B.well[B.y + y][B.x + x] = (uint8_t)(B.p + 1);
+    B.full = 0;
+    for (int y = 0; y < BH; y++) {
+        bool all = true;
+        for (int x = 0; x < BW; x++)
+            all &= B.well[y][x] != 0;
+        if (all) {
+            B.full |= 1u << y;
+            n++;
+        }
+    }
+    B.score += worth[n] * (B.lines / 10 + 1);
+    B.lines += n;
+    if (n)
+        B.flash_until = mono_s() + 0.25;
+    else
+        new_piece();
+}
+
+static void blocks_step(void)
+{
+    double t = mono_s();
+
+    if (game != G_RUN)
+        return;
+    if (B.full) {
+        if (t < B.flash_until)
+            return;
+        for (int y = 0; y < BH; y++)
+            if (B.full >> y & 1) {
+                memmove(B.well[1], B.well[0], (size_t)y * BW);
+                memset(B.well[0], 0, BW);
+            }
+        B.full = 0;
+        new_piece();
+        return;
+    }
+    if (t < next_t)
+        return;
+    next_t = t + fall_s();
+    if (fits(B.p, B.turn, B.x, B.y + 1))
+        B.y++;
+    else
+        land();
+}
+
+static void blocks_key(enum key k)
+{
+    static const int8_t kick[4][2] = { { 0, 0 }, { -1, 0 }, { 1, 0 }, { 0, -1 } };
+
+    if (B.full)
+        return;
+    switch (pad(k)) {
+    case K_LEFT:
+        if (fits(B.p, B.turn, B.x - 1, B.y))
+            B.x--;
+        break;
+    case K_RIGHT:
+        if (fits(B.p, B.turn, B.x + 1, B.y))
+            B.x++;
+        break;
+    case K_DOWN:
+        if (fits(B.p, B.turn, B.x, B.y + 1)) {
+            B.y++;
+            B.score++;
+            next_t = mono_s() + fall_s();
+        } else {
+            land();
+        }
+        break;
+    case K_UP:
+    case K_5:
+        for (int i = 0; i < 4; i++) /* next to a wall it moves aside */
+            if (fits(B.p, (B.turn + 1) % 4, B.x + kick[i][0], B.y + kick[i][1])) {
+                B.turn = (B.turn + 1) % 4;
+                B.x += kick[i][0];
+                B.y += kick[i][1];
+                break;
+            }
+        break;
+    case K_ENT:
+    case K_0:
+    case K_PTT:
+        while (fits(B.p, B.turn, B.x, B.y + 1)) {
+            B.y++;
+            B.score += 2;
+        }
+        land();
+        break;
+    default:
+        break;
+    }
+}
+
+static void side(int y, const char *label, int v)
+{
+    char s[16];
+
+    str(74, y, 1, DIM, label);
+    snprintf(s, sizeof(s), "%d", v);
+    rstr(156, y, VAL, s);
+}
+
+static void blocks_draw(void)
+{
+    const bool flash = B.full && (int)(mono_s() * 16) % 2;
+
+    blocks_step();
+    box(0, 0, DW, DH, BLACK3);
+    box(BX - 2, BY - 2, BW * BS + 4, BH * BS + 4, LINE);
+    box(BX - 1, BY - 1, BW * BS + 2, BH * BS + 2, BLACK3);
+    for (int y = 0; y < BH; y++)
+        for (int x = 0; x < BW; x++) {
+            if (B.well[y][x])
+                tile(BX + x * BS, BY + y * BS, BS, flash && (B.full >> y & 1) ? TXT : bcol[B.well[y][x]]);
+            else
+                box(BX + x * BS + BS / 2, BY + y * BS + BS / 2, 1, 1, (rgb){ 35, 35, 35, 255 });
+        }
+    if (!B.full) {
+        int gy = B.y;
+        while (game != G_OVER && fits(B.p, B.turn, B.x, gy + 1))
+            gy++;
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++) {
+                if (!bit(B.p, B.turn, x, y))
+                    continue;
+                if (gy != B.y && gy + y >= 0) /* where it lands */
+                    box(BX + (B.x + x) * BS + 1, BY + (gy + y) * BS + 1, BS - 2, BS - 2,
+                        mix(bcol[B.p + 1], BLACK3, 0.7f));
+            }
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++)
+                if (bit(B.p, B.turn, x, y) && B.y + y >= 0)
+                    tile(BX + (B.x + x) * BS, BY + (B.y + y) * BS, BS, bcol[B.p + 1]);
+    }
+    str(74, 4, 1, DIM, "NEXT");
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++)
+            if (bit(B.next, 0, x, y))
+                tile(112 + x * 8, 6 + y * 8, 8, bcol[B.next + 1]);
+    side(40, "SCORE", B.score);
+    side(54, "LINES", B.lines);
+    side(68, "LEVEL", B.lines / 10 + 1);
+    side(82, "BEST", B.score > best[0] ? B.score : best[0]);
+    str(74, 102, 1, LINE, "^ turn");
+    str(74, 114, 1, LINE, "ENT drop");
+    banner();
+}
+
+/* ---- Snake ------------------------------------------------------------ */
+
+#define SW 20
+#define SH 14
+#define SS 8
+#define SY 14
+
+static struct {
+    int16_t at[SW * SH]; /* cells, the head first */
+    int len, grow, score;
+    int dx, dy;
+    int8_t want[3][2]; /* turns pressed ahead */
+    int n_want, food;
+} N;
+
+static bool on_snake(int c)
+{
+    for (int i = 0; i < N.len; i++)
+        if (N.at[i] == c)
+            return true;
+    return false;
+}
+
+static void feed(void)
+{
+    if (N.len >= SW * SH)
+        return;
+    do
+        N.food = (int)rnd(SW * SH);
+    while (on_snake(N.food));
+}
+
+static void snake_start(void)
+{
+    memset(&N, 0, sizeof(N));
+    N.len = 4;
+    for (int i = 0; i < N.len; i++)
+        N.at[i] = (int16_t)(SH / 2 * SW + 6 - i);
+    N.dx = 1;
+    feed();
+    game = G_RUN;
+    next_t = mono_s() + 0.6;
+}
+
+static void snake_key(enum key k)
+{
+    int dx = 0, dy = 0, lx = N.dx, ly = N.dy;
+
+    switch (pad(k)) {
+    case K_UP: dy = -1; break;
+    case K_DOWN: dy = 1; break;
+    case K_LEFT: dx = -1; break;
+    case K_RIGHT: dx = 1; break;
+    default: return;
+    }
+    if (N.n_want) {
+        lx = N.want[N.n_want - 1][0];
+        ly = N.want[N.n_want - 1][1];
+    }
+    if (N.n_want == 3 || (dx != 0) == (lx != 0) || (dy != 0) == (ly != 0))
+        return; /* straight on or back */
+    N.want[N.n_want][0] = (int8_t)dx;
+    N.want[N.n_want++][1] = (int8_t)dy;
+}
+
+static void snake_step(void)
+{
+    double t = mono_s();
+
+    if (game != G_RUN || t < next_t)
+        return;
+    next_t = t + fmax(0.07, 0.2 - 0.004 * N.score);
+    if (N.n_want) {
+        N.dx = N.want[0][0];
+        N.dy = N.want[0][1];
+        memmove(N.want[0], N.want[1], sizeof(N.want) - sizeof(N.want[0]));
+        N.n_want--;
+    }
+    int x = N.at[0] % SW + N.dx, y = N.at[0] / SW + N.dy, c = y * SW + x;
+    int tail = N.at[N.len - 1];
+    if (x < 0 || x >= SW || y < 0 || y >= SH || (on_snake(c) && (c != tail || N.grow))) {
+        game_over(1, N.score);
+        return;
+    }
+    if (N.grow) {
+        N.grow--;
+        N.len++;
+    }
+    memmove(&N.at[1], &N.at[0], (size_t)(N.len - 1) * sizeof(N.at[0]));
+    N.at[0] = (int16_t)c;
+    if (c == N.food) {
+        N.score++;
+        N.grow += 2;
+        if (N.len + N.grow > SW * SH)
+            N.grow = SW * SH - N.len;
+        feed();
+    }
+}
+
+static void snake_draw(void)
+{
+    char s[24];
+
+    snake_step();
+    box(0, 0, DW, DH, BLACK3);
+    box(0, 0, DW, 12, BAR);
+    snprintf(s, sizeof(s), "SNAKE  %d", N.score);
+    str(2, 0, 1, TXT, s);
+    snprintf(s, sizeof(s), "best %d", N.score > best[1] ? N.score : best[1]);
+    rstr(158, 0, DIM, s);
+    for (int y = 0; y < SH; y++)
+        for (int x = 0; x < SW; x++)
+            if ((x + y) % 2)
+                box(x * SS, SY + y * SS, SS, SS, (rgb){ 12, 22, 12, 255 });
+    box(0, SY - 1, DW, 1, LINE);
+    box(0, SY + SH * SS, DW, 1, LINE);
+    tile(N.food % SW * SS + 1, SY + N.food / SW * SS + 1, SS - 2, BAD);
+    for (int i = N.len - 1; i >= 0; i--) {
+        int x = N.at[i] % SW * SS, y = SY + N.at[i] / SW * SS;
+        rgb c = i ? mix((rgb){ 60, 230, 70, 255 }, (rgb){ 0, 110, 60, 255 }, (float)i / (float)N.len) : WARN;
+        tile(x, y, SS, c);
+        if (!i) {
+            box(x + 2 + N.dx, y + 2 + N.dy, 1, 2, BLACK3);
+            box(x + 5 + N.dx, y + 2 + N.dy, 1, 2, BLACK3);
+        }
+    }
+    banner();
+}
+
+/* ---- CPU: CoreMark in a program of its own ---------------------------- */
+
+#define CM_S 22.0 /* about that long for one run */
+
+static struct {
+    int stage; /* 0 and 1: running on 1 and on 2 cores, 2: done, 3: failed */
+    pid_t pid;
+    int out;
+    double t0, res[2];
+    char buf[4096];
+    size_t len;
+} C = { .pid = 0, .out = -1 };
+
+static void cm_kill(void)
+{
+    if (C.pid > 0) {
+        kill(C.pid, SIGKILL);
+        waitpid(C.pid, NULL, 0);
+        C.pid = 0;
+    }
+    if (C.out >= 0)
+        close(C.out);
+    C.out = -1;
+}
+
+static void cm_run(int stage)
+{
+    int p[2];
+
+    cm_kill();
+    C.stage = stage;
+    C.len = 0;
+    C.t0 = mono_s();
+    if (access(COREMARK, X_OK) != 0 || pipe2(p, O_CLOEXEC) != 0) {
+        C.stage = 3;
+        return;
+    }
+    C.pid = fork();
+    if (C.pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        dup2(p[1], STDOUT_FILENO);
+        /* the seeds of a performance run, 0: it finds the iterations for
+         * 10 s by itself, 7: all of its three algorithms */
+        execl(COREMARK, "linht-coremark", stage ? "M2" : "M1", "0x0", "0x0", "0x66", "0", "7", "1", "2000",
+              (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    C.out = p[0];
+    fcntl(C.out, F_SETFL, O_NONBLOCK);
+    if (C.pid < 0) {
+        C.pid = 0;
+        cm_kill();
+        C.stage = 3;
+    }
+}
+
+static void cm_poll(void)
+{
+    ssize_t n;
+
+    if (C.stage > 1)
+        return;
+    for (;;) {
+        char t[256];
+        n = read(C.out, t, sizeof(t));
+        if (n <= 0)
+            break;
+        if (C.len + (size_t)n < sizeof(C.buf)) { /* it writes about 1 KB */
+            memcpy(C.buf + C.len, t, (size_t)n);
+            C.len += (size_t)n;
+        }
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR))
+        return;
+    C.buf[C.len] = '\0';
+    /* "CoreMark 1.0 : 12345.678901 / GCC..." only when the run was valid */
+    const char *r = strstr(C.buf, "CoreMark 1.0 : ");
+    int stage = C.stage;
+    cm_kill();
+    if (!r || sscanf(r + 15, "%lf", &C.res[stage]) != 1)
+        C.stage = 3;
+    else if (stage == 0)
+        cm_run(1);
+    else
+        C.stage = 2;
+}
+
+static void cpu_start(void)
+{
+    C.res[0] = C.res[1] = 0;
+    cm_run(0);
+}
+
+static void cpu_draw(void)
+{
+    char s[32];
+
+    cm_poll();
+    box(0, 0, DW, DH, BLACK3);
+    box(0, 0, DW, 12, BAR);
+    str(2, 0, 1, TXT, "CPU A55");
+    rstr(158, 0, DIM, "CoreMark");
+    for (int i = 0; i < 2; i++) {
+        int y = 18 + 40 * i;
+        str(4, y, 1, DIM, i ? "both cores" : "1 core");
+        if (C.res[i] > 0) {
+            snprintf(s, sizeof(s), "%.0f", C.res[i]);
+            str(4, y + 11, 2, VAL, s);
+        } else if (C.stage == i) {
+            double f = (mono_s() - C.t0) / CM_S;
+            box(4, y + 15, 152, 12, LINE);
+            box(5, y + 16, (int)(150 * (f > 1 ? 1 : f)), 10, WARN);
+        } else {
+            str(4, y + 11, 2, LINE, "--");
+        }
+    }
+    if (C.stage == 2) {
+        snprintf(s, sizeof(s), "2nd core: +%.0f %%", (C.res[1] / C.res[0] - 1) * 100);
+        str(4, 98, 1, TXT, s);
+    } else if (C.stage == 3) {
+        str(4, 98, 1, BAD, access(COREMARK, X_OK) ? "CoreMark is missing" : "the test failed");
+    } else {
+        str(4, 98, 1, DIM, "each run 15 to 25 s");
+    }
+    box(0, 116, DW, 12, BAR);
+    str(2, 116, 1, DIM, C.stage < 2 ? "ESC stop" : "ENT again  ESC back");
+}
+
+/* ---- stress test: both cores busy, with 3D pictures ------------------- */
+
+#define HOT 90.0      /* C: it stops, the kernel itself acts at 95 */
+#define SOC_MIN 10.0  /* %, without USB power the battery goes down quickly */
+#define SCENE_S 12.0
+#define VH R3_H       /* the 3D picture */
+#define HIST DW
+
+static struct {
+    bool on, fixed; /* fixed: the scene was chosen, it does not go on */
+    int scene;
+    double t0, scene_t, temp, watt, soc;
+    double ms;      /* to render one frame, a running mean */
+    double fps, fps_t;
+    int frames;
+    float ht[HIST], hw[HIST]; /* a value a second */
+    int n;
+    const char *why;
+} T;
+
+static void stress_start(void)
+{
+    const double temp = T.temp, watt = T.watt, soc = T.soc;
+
+    memset(&T, 0, sizeof(T));
+    T.temp = temp;
+    T.watt = watt;
+    T.soc = soc;
+    T.t0 = T.scene_t = T.fps_t = mono_s();
+    T.on = r3_start();
+    if (!T.on)
+        T.why = "no threads";
+}
+
+static void stress_end(const char *why)
+{
+    if (T.on)
+        r3_stop();
+    T.on = false;
+    T.why = why;
+}
+
+void extra_power(double temp, double watt, double soc)
+{
+    T.temp = temp;
+    T.watt = watt;
+    T.soc = soc;
+    if (app != X_STRESS || !T.on)
+        return;
+    if (T.n == HIST) {
+        memmove(T.ht, T.ht + 1, sizeof(T.ht) - sizeof(T.ht[0]));
+        memmove(T.hw, T.hw + 1, sizeof(T.hw) - sizeof(T.hw[0]));
+        T.n--;
+    }
+    T.ht[T.n] = (float)temp;
+    T.hw[T.n++] = (float)watt;
+    if (temp >= HOT)
+        stress_end("too hot, stopped");
+    else if (soc < SOC_MIN)
+        stress_end("battery low, stopped");
+}
+
+static void curve(const float *h, float lo, float hi, rgb c)
+{
+    int prev = -1;
+
+    for (int i = 0; i < T.n; i++) {
+        if (isnan(h[i])) {
+            prev = -1;
+            continue;
+        }
+        float f = (h[i] - lo) / (hi - lo);
+        int y = 127 - (int)(19 * (f < 0 ? 0 : f > 1 ? 1 : f));
+        int a = prev < 0 ? y : prev < y ? prev : y, b = prev < 0 ? y : prev > y ? prev : y;
+        box(i, a, 1, b - a + 1, c);
+        prev = y;
+    }
+}
+
+static void stress_draw(void)
+{
+    char s[40];
+    double t = mono_s();
+
+    if (T.on) {
+        if (!T.fixed && t - T.scene_t > SCENE_S) {
+            T.scene = (T.scene + 1) % R3_SCENES;
+            T.scene_t = t;
+            T.ms = 0;
+        }
+        double ms = r3_draw(T.scene, t - T.t0, &fb[12][0]);
+        T.ms = T.ms > 0 ? 0.9 * T.ms + 0.1 * ms : ms;
+        T.frames++;
+        if (t - T.fps_t >= 1) {
+            T.fps = T.frames / (t - T.fps_t);
+            T.frames = 0;
+            T.fps_t = t;
+        }
+    }
+    box(0, 0, DW, 12, BAR);
+    snprintf(s, sizeof(s), "%d %s", T.scene + 1, r3_name(T.scene));
+    str(2, 0, 1, TXT, s);
+    snprintf(s, sizeof(s), "%.1fms %.0ffps", T.ms, T.fps);
+    rstr(158, 0, VAL, s);
+    box(0, 12 + VH, DW, DH - 12 - VH, BLACK3);
+    box(0, 12 + VH, DW, 1, LINE);
+    curve(T.ht, 30, 95, (rgb){ 120, 60, 0, 255 });
+    curve(T.hw, 0, 8, (rgb){ 0, 60, 120, 255 });
+    snprintf(s, sizeof(s), "%.0f C", T.temp);
+    str(2, 13 + VH, 1, T.temp > 80 ? BAD : T.temp > 65 ? WARN : (rgb){ 255, 150, 60, 255 }, isnan(T.temp) ? "-- C" : s);
+    snprintf(s, sizeof(s), "%.1f W", T.watt);
+    str(50, 13 + VH, 1, VAL, isnan(T.watt) ? "-- W" : s);
+    snprintf(s, sizeof(s), "%d:%02d", (int)(t - T.t0) / 60, (int)(t - T.t0) % 60);
+    if (T.on)
+        rstr(158, 13 + VH, DIM, s);
+    if (!T.on) {
+        box(6, 44, 148, 34, BLACK3);
+        cstr(48, 1, BAD, T.why ? T.why : "stopped");
+        cstr(62, 1, DIM, "ENT again  ESC back");
+    }
+}
+
+/* ---- the outside ------------------------------------------------------- */
+
+void extra_start(enum extra_app a)
+{
+    app = a;
+    rnd_state = (uint32_t)(mono_s() * 1e6) | 1;
+    scores_load();
+    switch (a) {
+    case X_BLOCKS: blocks_start(); break;
+    case X_SNAKE: snake_start(); break;
+    case X_CPU: cpu_start(); break;
+    case X_STRESS: stress_start(); break;
+    }
+}
+
+void extra_stop(void)
+{
+    if (app == X_BLOCKS && game != G_OVER)
+        score_save(0, B.score);
+    if (app == X_SNAKE && game != G_OVER)
+        score_save(1, N.score);
+    cm_kill();
+    stress_end(NULL);
+}
+
+bool extra_key(enum key k)
+{
+    if (app == X_BLOCKS || app == X_SNAKE) {
+        if (game == G_RUN) {
+            if (k == K_ESC)
+                game = G_PAUSE;
+            else if (app == X_BLOCKS)
+                blocks_key(k);
+            else
+                snake_key(k);
+        } else if (k == K_ESC) {
+            return false;
+        } else if (k == K_ENT && game == G_PAUSE) {
+            game = G_RUN;
+            next_t = mono_s() + 0.5;
+        } else if (k == K_ENT) {
+            extra_start(app);
+        }
+        return true;
+    }
+    if (k == K_ESC)
+        return false;
+    if (app == X_CPU) {
+        if (k == K_ENT && C.stage > 1)
+            cpu_start();
+        return true;
+    }
+    if (!T.on) {
+        if (k == K_ENT)
+            stress_start();
+        return true;
+    }
+    int go = k == K_RIGHT || k == K_DOWN ? 1 : k == K_LEFT || k == K_UP ? R3_SCENES - 1 : 0;
+    if (go)
+        T.scene = (T.scene + go) % R3_SCENES;
+    else if (k >= K_1 && k < K_1 + R3_SCENES)
+        T.scene = k - K_1;
+    else if (k != K_ENT)
+        return true;
+    T.fixed = k != K_ENT; /* ENT: all of them in turn again */
+    T.scene_t = mono_s();
+    T.ms = 0;
+    return true;
+}
+
+const void *extra_frame(void)
+{
+    switch (app) {
+    case X_BLOCKS: blocks_draw(); break;
+    case X_SNAKE: snake_draw(); break;
+    case X_CPU: cpu_draw(); break;
+    case X_STRESS: stress_draw(); break;
+    }
+    return fb;
+}
+
+int extra_fps(void)
+{
+    return app == X_CPU ? 4 : app == X_STRESS ? 60 : 30;
+}
+
+bool extra_awake(void)
+{
+    return app == X_CPU ? C.stage < 2 : app == X_STRESS ? T.on : game == G_RUN;
+}

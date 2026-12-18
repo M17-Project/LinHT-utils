@@ -16,6 +16,8 @@
  *               the network (the I/Q streams over ZeroMQ), its status lines.
  * FART (2)      an IP network over the radio. Its own screen takes over
  *               the display, the menu comes back after it (fart.c).
+ * EXTRA (#)     a signal generator (linht-siggen) and a tone generator
+ *               (tonegen.c), tests and games (extra.c, render3d.c).
  *   All of them open hw:SX1255 themselves, so linht-zmq-proxy is stopped
  *   while they run.
  *
@@ -23,6 +25,7 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -62,6 +65,8 @@
 #include "sats.h"
 #include "fart.h"
 #include "demo.h"
+#include "extra.h"
+#include "tonegen.h"
 #include "../rxagc/rx_agc.h"
 
 #define W 160
@@ -1826,7 +1831,7 @@ static void tetra_stop(void)
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET, S_REMOTE,
-              S_FART, S_DEMO, S_LSD };
+              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -1985,6 +1990,9 @@ static void cell_status(int i, char *s, size_t n, Color *c)
         snprintf(s, n, "enable");
         *c = C_VAL;
         break;
+    case 11:
+        snprintf(s, n, "apps");
+        break;
     default:
         break;
     }
@@ -1993,7 +2001,7 @@ static void cell_status(int i, char *s, size_t n, Color *c)
 #define CELLS 12
 static const char *cell_name[CELLS] = { "RADIO", "FART", "MSG", "GNSS", "SPECTR",
                                         "APRS", "SETUP", "SYSTEM", "POWER",
-                                        "SATS", "CARI", "" };
+                                        "SATS", "CARI", "EXTRA" };
 static const char *const cell_key[CELLS] = { "1", "2", "3", "4", "5", "6", "7", "8", "9",
                                              "*", "0", "#" };
 
@@ -4418,6 +4426,590 @@ static void draw_fart(void)
     footer("", NULL);
 }
 
+/*
+ * EXTRA > Signal: linht-siggen, controlled over pipes. Its output stays on
+ * until ENT, ESC or the end of the menu, without a time limit: the display
+ * stays lit and says so in red.
+ */
+#define SIG_BIN "/usr/bin/linht-siggen"
+static const char *const sig_kind[] = { "cw", "fm", "sweep" }, *const sig_label[] = { "carrier", "FM tone", "sweep" };
+static const int sig_tone[] = { 100, 400, 700, 1000, 1750, 2000, 3000 }, sig_dev[] = { 500, 1000, 1500, 2500, 3000, 5000 },
+                 sig_span[] = { 5000, 10000, 25000, 50000, 100000 };
+static const float sig_time[] = { 0.1f, 0.2f, 0.5f, 1, 2, 5, 10 };
+#define COUNT(a) (int)(sizeof(a) / sizeof((a)[0]))
+static struct {
+    pid_t pid;
+    int in, out;
+    char buf[512], err[28];
+    size_t len;
+    double seen, since; /* its last line, the output on since */
+    bool on, want;      /* on the air, ENT has switched it on */
+    /* what is set, it stays while the menu runs */
+    int sel, kind, power, tone, dev, span, time;
+    long hz;
+    char typed[12];
+} sig = { .in = -1, .out = -1, .tone = 3, .dev = 3, .span = 2, .time = 3, .hz = 433500000 };
+
+static void sig_cmd(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void sig_cmd(const char *fmt, ...)
+{
+    char b[128];
+    va_list ap;
+
+    if (sig.in < 0)
+        return;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (write(sig.in, b, (size_t)n) != n)
+        sig.seen = 0; /* ended in sig_poll */
+}
+
+static void sig_send(void)
+{
+    sig_cmd("kind %s\nfreq %ld\npower %g\n", sig_kind[sig.kind], sig.hz, (double)cal_txlev_w[sig.power]);
+    sig_cmd("tone %d\ndev %d\nspan %d\ntime %g\n", sig_tone[sig.tone], sig_dev[sig.dev], sig_span[sig.span],
+            (double)sig_time[sig.time]);
+}
+
+/* it is gone: the transmitter off, whatever happened to it */
+static void sig_gone(void)
+{
+    if (sig.in >= 0)
+        close(sig.in);
+    if (sig.out >= 0)
+        close(sig.out);
+    sig.in = sig.out = -1;
+    sig.pid = 0;
+    sig.on = sig.want = false;
+    sig.len = 0;
+    system(TX_OFF);
+}
+
+static void sig_open(void)
+{
+    int a[2], b[2];
+    char ppm[16], mix[16], dac[8], dc[40];
+
+    if (access(SIG_BIN, X_OK) != 0) {
+        say("not in this image");
+        return;
+    }
+    if (tt.pid > 0)
+        tetra_stop(); /* the radio mode lets go of the chip */
+    system("systemctl stop linht-zmq-proxy.service");
+    sig.err[0] = sig.typed[0] = '\0';
+    sig.on = sig.want = false;
+    if (pipe2(a, O_CLOEXEC) != 0)
+        return;
+    if (pipe2(b, O_CLOEXEC) != 0) {
+        close(a[0]);
+        close(a[1]);
+        return;
+    }
+    snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
+    snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
+    snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
+    snprintf(dc, sizeof(dc), "%.4f%+.4fj", cfg.i_dc, cfg.q_dc);
+    sig.pid = fork();
+    if (sig.pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        sound_wait();
+        dup2(a[0], STDIN_FILENO);
+        dup2(b[1], STDOUT_FILENO);
+        execl(SIG_BIN, "linht-siggen", "-x", ppm, "-M", mix, "-d", dac, "-o", dc, (char *)NULL);
+        _exit(127);
+    }
+    close(a[0]);
+    close(b[1]);
+    sig.in = a[1];
+    sig.out = b[0];
+    fcntl(sig.in, F_SETFL, O_NONBLOCK);
+    fcntl(sig.out, F_SETFL, O_NONBLOCK);
+    sig.seen = now_s();
+    scr = S_SIG;
+    if (sig.pid < 0) {
+        sig_gone();
+        snprintf(sig.err, sizeof(sig.err), "cannot start");
+        return;
+    }
+    sig_send();
+}
+
+static void sig_close(void)
+{
+    if (sig.pid > 0) {
+        sig_cmd("out 0\nquit\n");
+        kill(sig.pid, SIGTERM);
+        for (int i = 0; i < 60 && sig.pid > 0; i++) {
+            if (waitpid(sig.pid, NULL, WNOHANG) == sig.pid)
+                sig.pid = 0;
+            else
+                usleep(50 * 1000);
+        }
+        if (sig.pid > 0) {
+            kill(sig.pid, SIGKILL);
+            waitpid(sig.pid, NULL, 0);
+        }
+    }
+    sig_gone();
+    system("systemctl start linht-zmq-proxy.service");
+}
+
+static void sig_line(const char *l)
+{
+    bool was = sig.on;
+
+    sig.seen = now_s();
+    if (!strncmp(l, "TX on", 5) || !strcmp(l, "STAT on")) {
+        sig.on = true;
+    } else if (!strncmp(l, "TX off", 6)) {
+        sig.on = sig.want = false;
+    } else if (!strcmp(l, "STAT off")) {
+        sig.on = false;
+    } else if (!strncmp(l, "ERR ", 4)) {
+        snprintf(sig.err, sizeof(sig.err), "%.26s", l + 4);
+        if (!sig.on)
+            sig.want = false;
+    }
+    if (sig.on && !was)
+        sig.since = now_s();
+    if (sig.on != was)
+        need_draw = true;
+}
+
+static void sig_poll(void)
+{
+    ssize_t n;
+    char *nl;
+
+    if (sig.pid <= 0)
+        return;
+    while ((n = read(sig.out, sig.buf + sig.len, sizeof(sig.buf) - 1 - sig.len)) > 0) {
+        sig.len += (size_t)n;
+        sig.buf[sig.len] = '\0';
+        while ((nl = strchr(sig.buf, '\n'))) {
+            *nl = '\0';
+            sig_line(sig.buf);
+            sig.len -= (size_t)(nl + 1 - sig.buf);
+            memmove(sig.buf, nl + 1, sig.len + 1);
+        }
+        if (sig.len == sizeof(sig.buf) - 1)
+            sig.len = 0;
+    }
+    if (!sound_ready())
+        sig.seen = now_s(); /* it waits in sound_wait */
+    if (waitpid(sig.pid, NULL, WNOHANG) == sig.pid) {
+        sig_gone();
+        if (!sig.err[0])
+            snprintf(sig.err, sizeof(sig.err), "it has stopped");
+        need_draw = true;
+    } else if (now_s() - sig.seen > 6) {
+        kill(sig.pid, SIGKILL);
+        waitpid(sig.pid, NULL, 0);
+        sig_gone();
+        snprintf(sig.err, sizeof(sig.err), "no answer, stopped");
+        need_draw = true;
+    }
+}
+
+static int sig_rows(void)
+{
+    return sig.kind ? 5 : 3;
+}
+
+static void draw_sig(void)
+{
+    header("SIGNAL");
+    kv(0, sig.sel == 0, "Signal", C_VAL, "< %s >", sig_label[sig.kind]);
+    if (sig.typed[0])
+        kv(1, sig.sel == 1, "Frequency", C_WARN, "%s_", sig.typed);
+    else
+        kv(1, sig.sel == 1, "Frequency", C_VAL, "%ld.%04ld", sig.hz / 1000000, sig.hz % 1000000 / 100);
+    kv(2, sig.sel == 2, "Power", C_VAL, "< %g W >", (double)cal_txlev_w[sig.power]);
+    if (sig.kind == 1) {
+        kv(3, sig.sel == 3, "Tone", C_VAL, "< %d Hz >", sig_tone[sig.tone]);
+        kv(4, sig.sel == 4, "Deviation", C_VAL, "< %g kHz >", sig_dev[sig.dev] / 1e3);
+    } else if (sig.kind == 2) {
+        kv(3, sig.sel == 3, "Span", C_VAL, "< %d kHz >", sig_span[sig.span] / 1000);
+        kv(4, sig.sel == 4, "Time", C_VAL, "< %g s >", (double)sig_time[sig.time]);
+    }
+    if (sig.on) {
+        char t[32];
+        unsigned s = (unsigned)(now_s() - sig.since);
+        /* red all the time, the border blinks */
+        rect(0, 78, W, 34, (int)(now_s() * 2) % 2 ? C_TXT : C_BAD);
+        rect(2, 80, W - 4, 30, (Color){ 190, 0, 0, 255 });
+        ctext(83, C_TXT, "! TRANSMITTING !");
+        snprintf(t, sizeof(t), "no time limit  %u:%02u", s / 60 % 10000, s % 60);
+        ctext(96, C_TXT, t);
+    } else if (sig.err[0]) {
+        text(2, 90, C_BAD, sig.err);
+    } else if (sig.want) {
+        text(2, 90, C_WARN, "starting...");
+    } else {
+        text(2, 84, C_BAD, "ENT transmits until you");
+        text(2, 96, C_BAD, "stop it. Antenna or load!");
+    }
+    footer(sig.typed[0] ? "* .  P1 del  ENT ok  ESC" : sig.on ? "ENT off  </> change  ESC" : "ENT on  </> change  ESC",
+           NULL);
+}
+
+static void keys_sig(enum key k)
+{
+    size_t n = strlen(sig.typed);
+
+    if (n || (k >= K_0 && k <= K_9)) {
+        sig.sel = 1;
+        if (k >= K_0 && k <= K_9 && n < 8) {
+            sig.typed[n] = (char)('0' + (k - K_0));
+            sig.typed[n + 1] = '\0';
+        } else if (k == K_STAR && !strchr(sig.typed, '.') && n < 8) {
+            sig.typed[n] = '.';
+            sig.typed[n + 1] = '\0';
+        } else if (k == K_LEFT) {
+            sig.typed[n - 1] = '\0';
+        } else if (k == K_ESC) {
+            sig.typed[0] = '\0';
+        } else if (k == K_ENT) {
+            long hz = lround(atof(sig.typed) * 1e6);
+            if (hz < 420000000 || hz > 450000000) {
+                say("420-450 MHz only");
+            } else {
+                sig.hz = hz;
+                sig_cmd("freq %ld\n", hz);
+            }
+            sig.typed[0] = '\0';
+        }
+        return;
+    }
+    int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
+    if (k == K_ESC) {
+        sig_close();
+        scr = S_EXTRA;
+    } else if (k == K_ENT) {
+        if (sig.pid <= 0) {
+            sig_open();
+        } else {
+            sig.err[0] = '\0';
+            sig.want = !(sig.on || sig.want);
+            sig_cmd("out %d\n", sig.want);
+        }
+    } else if (k == K_UP || k == K_DOWN) {
+        sig.sel = (sig.sel + (k == K_DOWN ? 1 : sig_rows() - 1)) % sig_rows();
+    } else if (d) {
+#define STEP(v, count) v = v + d < 0 ? 0 : v + d >= (count) ? (count) - 1 : v + d
+        switch (sig.sel) {
+        case 0: sig.kind = (sig.kind + d + 3) % 3; break;
+        case 1:
+            sig.hz += d * 12500;
+            sig.hz = sig.hz < 420000000 ? 420000000 : sig.hz > 450000000 ? 450000000 : sig.hz;
+            break;
+        case 2: STEP(sig.power, CAL_TXLEV_N); break;
+        case 3:
+            if (sig.kind == 1)
+                STEP(sig.tone, COUNT(sig_tone));
+            else
+                STEP(sig.span, COUNT(sig_span));
+            break;
+        case 4:
+            if (sig.kind == 1)
+                STEP(sig.dev, COUNT(sig_dev));
+            else
+                STEP(sig.time, COUNT(sig_time));
+            break;
+        }
+        sig_send();
+    }
+}
+
+/* EXTRA > Tone: tonegen.c, to the speaker */
+static struct {
+    int sel, wave, hz;
+    char typed[8];
+} tone = { .hz = 1000 };
+
+static void draw_tone(void)
+{
+    static const char *const w[TW_N] = { "sine", "square", "sweep" };
+
+    header("TONE");
+    kv(0, tone.sel == 0, "Wave", C_VAL, "< %s >", w[tone.wave]);
+    if (tone.typed[0])
+        kv(1, tone.sel == 1, tone.wave == TW_SWEEP ? "100 Hz to" : "Frequency", C_WARN, "%s_ Hz", tone.typed);
+    else
+        kv(1, tone.sel == 1, tone.wave == TW_SWEEP ? "100 Hz to" : "Frequency", C_VAL, "%d Hz", tone.hz);
+    if (tonegen_on())
+        kv(3, false, "Speaker", C_OK, "on");
+    else
+        kv(3, false, "Speaker", C_DIM, "off");
+    text(2, 14 + 12 * 6, C_DIM, "Volume: the knob");
+    footer(tone.typed[0] ? "P1 del  ENT ok  ESC" : tonegen_on() ? "ENT off  </> change  ESC" : "ENT on  </> change  ESC",
+           NULL);
+}
+
+static void keys_tone(enum key k)
+{
+    size_t n = strlen(tone.typed);
+    int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
+
+    if (n || (k >= K_0 && k <= K_9)) {
+        tone.sel = 1;
+        if (k >= K_0 && k <= K_9 && n < 5) {
+            tone.typed[n] = (char)('0' + (k - K_0));
+            tone.typed[n + 1] = '\0';
+        } else if (k == K_LEFT) {
+            tone.typed[n - 1] = '\0';
+        } else if (k == K_ESC) {
+            tone.typed[0] = '\0';
+        } else if (k == K_ENT) {
+            int hz = atoi(tone.typed);
+            if (hz < TONE_HZ_MIN || hz > TONE_HZ_MAX)
+                say("20 to 20000 Hz");
+            else
+                tone.hz = hz;
+            tone.typed[0] = '\0';
+        }
+    } else if (k == K_ESC) {
+        tonegen_stop();
+        scr = S_EXTRA;
+        return;
+    } else if (k == K_ENT) {
+        if (tonegen_on())
+            tonegen_stop();
+        else if (!tonegen_start())
+            say("no sound card");
+    } else if (k == K_UP || k == K_DOWN) {
+        tone.sel = !tone.sel;
+    } else if (d && tone.sel == 0) {
+        tone.wave = (tone.wave + d + TW_N) % TW_N;
+    } else if (d && tone.sel == 1) {
+        /* in steps of about a tenth: 10 Hz, from 1 kHz on 100 Hz ... */
+        int st = tone.hz + (d < 0 ? -1 : 0) < 1000 ? 10 : tone.hz + (d < 0 ? -1 : 0) < 10000 ? 100 : 1000;
+        tone.hz += d * st;
+        tone.hz = tone.hz < TONE_HZ_MIN ? TONE_HZ_MIN : tone.hz > TONE_HZ_MAX ? TONE_HZ_MAX : tone.hz;
+    }
+    tonegen_set((enum tone_wave)tone.wave, tone.hz);
+}
+
+/*
+ * EXTRA > Pictures: the screenshots (the button below PTT held, then up), the
+ * newest first, and other PNG files copied to PICS.
+ */
+#define PICS "/var/lib/linht/pictures"
+static struct {
+    struct dirent **list;
+    int n, at;
+    bool ask;       /* delete? */
+    double info;    /* the name is shown until then */
+    Texture2D tex;
+    int loaded;     /* which one is in tex, -1 none */
+} pics = { .loaded = -1 };
+
+static int is_png(const struct dirent *d)
+{
+    const char *e = strrchr(d->d_name, '.');
+    return e && !strcasecmp(e, ".png");
+}
+
+static int newest_first(const struct dirent **a, const struct dirent **b)
+{
+    return strcmp((*b)->d_name, (*a)->d_name);
+}
+
+static void pics_free(void)
+{
+    for (int i = 0; i < pics.n; i++)
+        free(pics.list[i]);
+    free(pics.list);
+    pics.list = NULL;
+    pics.n = 0;
+    if (pics.loaded >= 0 && pics.tex.id)
+        UnloadTexture(pics.tex);
+    pics.loaded = -1;
+}
+
+static void pics_open(int at)
+{
+    pics_free();
+    pics.n = scandir(PICS, &pics.list, is_png, newest_first);
+    if (pics.n < 0)
+        pics.n = 0;
+    pics.at = at < pics.n ? at : pics.n ? pics.n - 1 : 0;
+    pics.ask = false;
+    pics.info = now_s() + 2;
+    scr = S_PICS;
+}
+
+static void pics_path(char *b, size_t n)
+{
+    snprintf(b, n, "%s/%s", PICS, pics.list[pics.at]->d_name);
+}
+
+static void draw_pics(void)
+{
+    char p[320];
+
+    if (!pics.n) {
+        header("PICTURES");
+        text(2, 38, C_TXT, "No pictures yet.");
+        text(2, 56, C_DIM, "Hold the button below PTT");
+        text(2, 68, C_DIM, "and press ^ on any screen.");
+        footer("ESC back", NULL);
+        return;
+    }
+    if (pics.loaded != pics.at) {
+        if (pics.loaded >= 0 && pics.tex.id)
+            UnloadTexture(pics.tex);
+        pics_path(p, sizeof(p));
+        pics.tex = LoadTexture(p);
+        pics.loaded = pics.at;
+    }
+    if (pics.tex.id) {
+        float k = fminf(1, fminf((float)W / pics.tex.width, (float)H / pics.tex.height));
+        float w = floorf(pics.tex.width * k), h = floorf(pics.tex.height * k);
+        DrawTexturePro(pics.tex, (Rectangle){ 0, 0, (float)pics.tex.width, (float)pics.tex.height },
+                       (Rectangle){ floorf((W - w) / 2), floorf((H - h) / 2), w, h }, (Vector2){ 0, 0 }, 0, WHITE);
+    } else {
+        ctext(58, C_BAD, "cannot read it");
+    }
+    if (pics.ask) {
+        rect(0, 50, W, 30, C_BAD);
+        ctext(53, C_TXT, "Delete this picture?");
+        ctext(66, C_TXT, "ENT yes  ESC no");
+    } else if (now_s() < pics.info) {
+        rect(0, 104, W, 24, C_BAR);
+        snprintf(p, sizeof(p), "%d/%d %.19s", pics.at + 1, pics.n, pics.list[pics.at]->d_name);
+        text(2, 104, C_TXT, p);
+        text(2, 116, C_DIM, "</> next  # delete  ESC");
+    }
+}
+
+static void keys_pics(enum key k)
+{
+    char p[320];
+
+    if (pics.ask) {
+        pics.ask = false;
+        if (k == K_ENT) {
+            pics_path(p, sizeof(p));
+            if (unlink(p) != 0)
+                fprintf(stderr, "linht-menu: %s: %s\n", p, strerror(errno));
+            pics_open(pics.at);
+        }
+    } else if (k == K_ESC) {
+        pics_free();
+        scr = S_EXTRA;
+    } else if (pics.n && (k == K_RIGHT || k == K_DOWN)) {
+        pics.at = (pics.at + 1) % pics.n;
+        pics.info = now_s() + 2;
+    } else if (pics.n && (k == K_LEFT || k == K_UP)) {
+        pics.at = (pics.at + pics.n - 1) % pics.n;
+        pics.info = now_s() + 2;
+    } else if (pics.n && k == K_HASH) {
+        pics.ask = true;
+    } else {
+        pics.info = now_s() + 2;
+    }
+}
+
+/* EXTRA: the generators above and what extra.c has, a page for each kind */
+enum { X_SIG = 100, X_TONE, X_PICS };
+static const struct {
+    const char *name;
+    int n;
+    struct {
+        int app; /* enum extra_app, or X_SIG ... */
+        const char *name, *about;
+    } item[4];
+} xpage[] = {
+    /* not yet, linht-siggen has not been measured on air (then 3 items):
+     * { X_SIG, "Signal", "420-450 MHz" }, */
+    { "APPS", 2, { { X_TONE, "Tone", "speaker" }, { X_PICS, "Pictures", "screenshots" } } },
+    { "TESTS", 2, { { X_CPU, "CPU A55", "CoreMark" }, { X_STRESS, "Stress", "full load, 3D" } } },
+    { "GAMES", 2, { { X_BLOCKS, "Blocks", "fill the rows" }, { X_SNAKE, "Snake", "eat and grow" } } },
+};
+#define XPAGES (int)(sizeof(xpage) / sizeof(xpage[0]))
+static int xp, xsel[XPAGES];
+
+/* W that the radio uses: from USB without what charges the battery, or from
+ * the battery (its power is negative then) */
+static double used_power(void)
+{
+    return chg.ok ? (chg.usb ? chg.up : 0) - chg.bp : NAN;
+}
+
+static void draw_extra(void)
+{
+    header("EXTRA");
+    for (int i = 0; i < XPAGES; i++) {
+        int x = i * W / XPAGES, w = W / XPAGES;
+        if (i == xp)
+            rect(x, 14, w, 12, C_SEL);
+        text(x + (w - FW * (int)strlen(xpage[i].name)) / 2, 14, i == xp ? C_TXT : C_DIM, xpage[i].name);
+    }
+    for (int i = 0; i < xpage[xp].n; i++) {
+        int y = 32 + 14 * i;
+        char k[4];
+        if (i == xsel[xp])
+            rect(0, y - 1, W, 13, C_SEL);
+        snprintf(k, sizeof(k), "%d", i + 1);
+        text(2, y, C_WARN, k);
+        text(2 + 2 * FW, y, C_TXT, xpage[xp].item[i].name);
+        rtext(158, y, i == xsel[xp] ? C_TXT : C_DIM, xpage[xp].item[i].about);
+    }
+    footer("</> page  ENT start", NULL);
+}
+
+static void keys_extra(enum key k)
+{
+    const int n = xpage[xp].n;
+
+    if (k == K_ESC) {
+        scr = S_MAIN;
+    } else if (k == K_LEFT || k == K_RIGHT) {
+        xp = (xp + (k == K_RIGHT ? 1 : XPAGES - 1)) % XPAGES;
+    } else if (k == K_UP || k == K_DOWN) {
+        xsel[xp] = (xsel[xp] + (k == K_DOWN ? 1 : n - 1)) % n;
+    } else if (k == K_ENT || (k >= K_1 && (int)k < K_1 + n)) {
+        if (k != K_ENT)
+            xsel[xp] = k - K_1;
+        const int app = xpage[xp].item[xsel[xp]].app;
+        if (app == X_SIG) {
+            sig_open();
+            return;
+        }
+        if (app == X_PICS) {
+            pics_open(0);
+            return;
+        }
+        if (tt.pid > 0)
+            tetra_stop(); /* the speaker and the cores for this */
+        if (app == X_TONE) {
+            tonegen_set((enum tone_wave)tone.wave, tone.hz);
+            scr = S_TONE;
+            return;
+        }
+        extra_power(sysd.cpu_temp, used_power(), chg.ok ? chg.soc : NAN);
+        extra_start((enum extra_app)app);
+        scr = S_XRUN;
+    }
+}
+
+static void draw_xrun(void)
+{
+    static Texture2D tex;
+
+    if (!tex.id) {
+        Image im = GenImageColor(W, H, BLACK);
+        tex = LoadTextureFromImage(im);
+        UnloadImage(im);
+        SetTextureFilter(tex, TEXTURE_FILTER_POINT);
+    }
+    UpdateTexture(tex, extra_frame());
+    DrawTexture(tex, 0, 0, WHITE);
+}
+
 static void open_cell(int i)
 {
     switch (i) {
@@ -4454,6 +5046,9 @@ static void open_cell(int i)
         break;
     case 10:
         remote_open();
+        break;
+    case 11:
+        scr = S_EXTRA;
         break;
     default:
         say("not yet");
@@ -5901,6 +6496,7 @@ static void on_signal(int s)
  * (kill -USR1 $(pidof linht-menu)) */
 #define SHOT_FILE "/tmp/linht-menu.png"
 static volatile sig_atomic_t shot;
+static bool shot_keep; /* a picture for PICS, asked for with the keys */
 
 static void on_shot(int s)
 {
@@ -5969,7 +6565,7 @@ int main(void)
     /* the backlight comes on after the first frame (below), so the change
      * from gui_test shows black, not the white of the idle panel */
     bool first_frame = true;
-    double wd_last = 0;
+    double wd_last = 0, last_blink = 0;
 
     double next_refresh = 0; /* right after the first frame */
     double last_key = now_s();
@@ -5990,6 +6586,11 @@ int main(void)
             if (!lit && (k == K_PTT || k == K_SIDE)) {
                 backlight(true);
                 lit = true;
+            }
+            if (k == K_SHOT) {
+                shot_keep = true;
+                need_draw = true;
+                continue;
             }
             if (scr == S_DEMO) { /* any key press ends it */
                 if (k != K_PTT_UP && k != K_SIDE_UP) {
@@ -6017,6 +6618,16 @@ int main(void)
             case S_REMOTE: keys_remote(k); break;
             case S_FART: break; /* the menu ends */
             case S_LSD: keys_lsd(k); break;
+            case S_EXTRA: keys_extra(k); break;
+            case S_SIG: keys_sig(k); break;
+            case S_TONE: keys_tone(k); break;
+            case S_PICS: keys_pics(k); break;
+            case S_XRUN:
+                if (!extra_key(k)) {
+                    extra_stop();
+                    scr = S_EXTRA;
+                }
+                break;
             case S_TWRITE: keys_twrite(k); break;
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
@@ -6047,6 +6658,8 @@ int main(void)
                 need_draw = true;
             }
         }
+        if ((scr == S_XRUN && extra_awake()) || sig.on)
+            last_key = now_s();
         if (lit && scr != S_DEMO && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
             backlight(false);
             lit = false;
@@ -6068,9 +6681,16 @@ int main(void)
             if (!was && (chg.ok || gns.ok))
                 need_draw = true;
             next_refresh = now_s() + (!all && now_s() - menu_start < 10 ? 0.2 : 1.0);
+            if (scr == S_XRUN)
+                extra_power(sysd.cpu_temp, used_power(), chg.ok ? chg.soc : NAN);
         }
         rx_poll();
         tetra_poll();
+        sig_poll();
+        if (sig.on && (int)(now_s() * 2) != (int)(last_blink * 2)) { /* the warning blinks */
+            last_blink = now_s();
+            need_draw = true;
+        }
         rx_led();
         sats_tick();
         if (scr == S_FART && now_s() - fart_since > 15) {
@@ -6108,7 +6728,7 @@ int main(void)
          * clock, the battery, a toast running out). The spectrum moves all
          * the time. Fewer frames: less CPU and less SPI to the panel. */
         static double last_draw;
-        if (!first_frame && !need_draw && scr != S_SPEC && scr != S_DEMO && now_s() - last_draw < 1.0) {
+        if (!first_frame && !need_draw && scr != S_SPEC && scr != S_DEMO && scr != S_XRUN && now_s() - last_draw < 1.0) {
             usleep(100000); /* not WaitTime: raylib may busy-wait the end of it */
             continue;
         }
@@ -6116,7 +6736,7 @@ int main(void)
         last_draw = now_s();
         /* what moves gets more frames than the menus do */
         static int fps = 10;
-        const int want = scr == S_DEMO ? 30 : scr == S_SPEC ? 25 : 10;
+        const int want = scr == S_DEMO ? 30 : scr == S_SPEC ? 25 : scr == S_XRUN ? extra_fps() : 10;
         if (want != fps)
             SetTargetFPS(fps = want);
         BeginDrawing();
@@ -6146,12 +6766,32 @@ int main(void)
         case S_SPEC: draw_spec(); break;
         case S_GNSS: draw_gnss(); break;
         case S_DEMO: demo_draw(); break;
+        case S_EXTRA: draw_extra(); break;
+        case S_SIG: draw_sig(); break;
+        case S_TONE: draw_tone(); break;
+        case S_PICS: draw_pics(); break;
+        case S_XRUN: draw_xrun(); break;
         }
-        if (shot) {
+        if (shot || shot_keep) {
             rlDrawRenderBatchActive(); /* raylib draws its batch in EndDrawing */
             Image im = LoadImageFromScreen();
-            ExportImage(im, SHOT_FILE);
+            if (shot)
+                ExportImage(im, SHOT_FILE);
+            if (shot_keep) {
+                char name[64];
+                time_t t = time(NULL);
+                struct tm tm;
+                localtime_r(&t, &tm);
+                strftime(name, sizeof(name), PICS "/%Y%m%d-%H%M%S.png", &tm);
+                mkdir(PICS, 0755);
+                say(ExportImage(im, name) ? "picture saved" : "saving failed");
+                need_draw = true;
+                backlight(false); /* a blink, as a shutter: games have no line for text */
+                usleep(80000);
+                backlight(true);
+            }
             UnloadImage(im);
+            shot_keep = false;
             shot = 0;
         }
         EndDrawing();
@@ -6168,6 +6808,11 @@ int main(void)
         spec_close();
     if (scr == S_DEMO)
         demo_stop();
+    if (scr == S_XRUN)
+        extra_stop();
+    tonegen_stop();
+    if (sig.pid > 0)
+        sig_close();
     rx_stop();
     if (tt.pid > 0)
         tetra_stop();

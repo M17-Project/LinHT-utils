@@ -6,7 +6,8 @@
 
 enum key { K_NONE, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_ENT, K_ESC, K_STAR, K_HASH,
            K_0, K_1, K_2, K_3, K_4, K_5, K_6, K_7, K_8, K_9, K_PTT, K_PTT_UP,
-           K_SIDE, K_SIDE_UP /* the button below PTT, pressed and released */ };
+           K_SIDE, K_SIDE_UP, /* the button below PTT, pressed and released */
+           K_SHOT /* up while that button is held: a screenshot */ };
 
 /* open the keypad, key_read() does it too: the keys pressed from then on
  * wait for key_read() */

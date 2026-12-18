@@ -24,6 +24,7 @@ static double now_s(void)
 }
 
 static int kfd = -1;
+static bool side_down;
 static double kfd_retry;
 
 /*
@@ -86,8 +87,17 @@ enum key key_read(void)
             continue;
         if (ev.code == KEY_P && ev.value != 2)
             return ev.value ? K_PTT : K_PTT_UP;
-        if (ev.code == KEY_O && ev.value != 2) /* the button below PTT */
+        if (ev.code == KEY_O && ev.value != 2) { /* the button below PTT */
+            side_down = ev.value;
             return ev.value ? K_SIDE : K_SIDE_UP;
+        }
+        if (ev.code == KEY_UP && side_down) {
+            if (ev.value == 1) {
+                held = -1;
+                return K_SHOT;
+            }
+            continue;
+        }
         if (ev.value == 0 && ev.code == held)
             held = -1;
         if (ev.value != 1)
@@ -117,6 +127,7 @@ enum key key_read(void)
         close(kfd);
         kfd = -1;
         held = -1;
+        side_down = false;
         return K_NONE;
     }
     if (held >= 0 && now_s() >= next_rep) {

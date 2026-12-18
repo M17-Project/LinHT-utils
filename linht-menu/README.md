@@ -31,6 +31,7 @@ T9 (`#` switches the mode).
 | 9 POWER | battery, charger, USB input, from linht-chargerd |
 | SATS | amateur satellite passes from `/var/lib/linht/tle.txt` (`linht-tle-fetch` updates it) |
 | CARI | the radio as a CARI 2.1 slave for a master on the network (linht-cari) |
+| EXTRA | a tone generator, screenshots, tests and games, see below |
 
 The header shows the satellite icon only when GNSS is on in Setup, and
 `--` for the battery until linht-chargerd has a value.
@@ -87,6 +88,37 @@ start. Frequency, profile and power are those of the UI. Only before its
 first start they come from `settings: fart` (`freq`, `profile`,
 `tx_level`). The files are in `/var/lib/linht-fart`, with the secret key
 of the station (`station.key`).
+
+## EXTRA
+
+The `#` tile: apps, tests and games, left and right change the page. The
+tests and games have the whole display (`extra.c`), they draw into their own
+picture, so they can be tested on a PC without raylib.
+
+- Signal (its entry in `xpage` of `menu.c` is commented out until it has been
+  measured): an RF signal generator (`linht-siggen`), 420 to 450 MHz, 0.1 to
+  5 W: a carrier, a carrier with an FM tone, or a sweep of up to 100 kHz. ENT
+  switches the output. **There is no time limit and no PTT**, a red box says
+  so while it transmits, the display stays lit. The output goes off with ENT
+  or ESC, when the menu ends, and above 85 degrees C of the CPU.
+- Tone: an audio generator to the speaker, 20 Hz to 20 kHz, sine, square or a
+  sweep from 100 Hz in 5 s. The volume knob sets the level.
+- Pictures: the screenshots. **The button below PTT held, then up, saves one**
+  on any screen of the menu, the display blinks. They are PNG files in
+  `/var/lib/linht/pictures`, other PNG files copied there are shown too. Left
+  and right go through them, `#` deletes one after a question.
+- Blocks and Snake: the arrows, or 2 4 6 8 as a joypad. In Blocks up or 5
+  turns, down is faster, ENT, 0 or PTT drops. ESC pauses, ESC again leaves.
+  The best scores are in `/var/lib/linht/extra-scores`.
+- CPU A55: [CoreMark](https://github.com/eembc/coremark) (submodule
+  `coremark`, `linht-coremark`) on one core, then on both, about 40 s. About
+  6300 and 11400 on the LinHT.
+- Stress: both cores at full load with a small software renderer
+  (`render3d.c`), seven scenes from a wireframe to ray marching, 12 s each. 1
+  to 7 or the arrows hold one scene, ENT goes on. The header shows the time
+  to render a frame and the frames per second (the display makes about 24),
+  below are the temperature and the power that the radio uses. It stops at
+  90 degrees C or below 10 % battery.
 
 ## Setup
 
