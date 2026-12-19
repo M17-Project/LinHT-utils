@@ -1429,11 +1429,31 @@ static void tetra_ident_load(void)
     free(t);
 }
 
-/* "  key: value", the comment in column 32 as in the rest of the file */
-static void yaml_line(char *out, size_t n, const char *key, const char *value,
+/*
+ * The indentation of the first key from b to end, def without one. The file
+ * has 2 spaces a level, the web GUI (linht-web) saves it with 4: new lines
+ * must have those of their neighbours.
+ */
+static int yaml_indent(const char *b, const char *end, int def)
+{
+    while (b < end) {
+        int n = (int)strspn(b, " ");
+        const char *eol = strchr(b, '\n');
+        if (b[n] && b[n] != '\n' && b[n] != '\r' && b[n] != '#')
+            return n;
+        if (!eol)
+            break;
+        b = eol + 1;
+    }
+    return def;
+}
+
+/* "key: value" after ind spaces, the comment in column 32 as in the rest of
+ * the file */
+static void yaml_line(char *out, size_t n, int ind, const char *key, const char *value,
                       const char *comment)
 {
-    int k = snprintf(out, n, "  %s: %s", key, value);
+    int k = snprintf(out, n, "%*s%s: %s", ind, "", key, value);
 
     snprintf(out + k, n - (size_t)k, "%*s%s\n", k < 32 ? 32 - k : 1, "", comment);
 }
@@ -1477,14 +1497,14 @@ static int yaml_set(const char *section, const char *key, const char *value,
             break;
         }
         if (!at) { /* a new key, first in the section */
-            yaml_line(line, sizeof(line), key, value, comment);
+            yaml_line(line, sizeof(line), yaml_indent(sec, sec + len, 2), key, value, comment);
             at = rest = sec;
         }
     } else { /* a new section */
         size_t n = strlen(t);
         char kv[120];
 
-        yaml_line(kv, sizeof(kv), key, value, comment);
+        yaml_line(kv, sizeof(kv), 2, key, value, comment);
         snprintf(line, sizeof(line), "%s\n#TETRA identity (linht-tetra)\n%s:\n%s",
                  n && t[n - 1] != '\n' ? "\n" : "", section, kv);
         at = rest = t + n;
@@ -1505,7 +1525,8 @@ static int yaml_set(const char *section, const char *key, const char *value,
 /*
  * Set "key: value" in a block of the settings: section of settings.yaml
  * ("settings:" > "  block:" > "    key:"), in place, the comment kept. A
- * missing key is added to the block, a missing block to the section.
+ * missing key is added to the block, a missing block to the section. Any
+ * indentation will do.
  */
 static int yaml_set_sub(const char *block, const char *key, const char *value,
                         const char *comment)
@@ -1524,23 +1545,24 @@ static int yaml_set_sub(const char *block, const char *key, const char *value,
         return -1;
     }
     /* the block: "  block:" in the section */
+    const int ind = yaml_indent(sec, sec + len, 2);
     for (const char *l = sec; l < sec + len; l = strchr(l, '\n') + 1) {
         if (!strchr(l, '\n'))
             break;
-        if (!strncmp(l, "  ", 2) && l[2] != ' ' && !strncmp(l + 2, block, bl) && l[2 + bl] == ':') {
+        if ((int)strspn(l, " ") == ind && !strncmp(l + ind, block, bl) && l[ind + bl] == ':') {
             b = strchr(l, '\n') + 1;
             break;
         }
     }
     if (b) {
-        /* its lines are indented deeper than 2 */
+        /* its lines are indented deeper */
         for (const char *l = b; l < sec + len; l = strchr(l, '\n') + 1) {
             const char *k = l, *eol = strchr(l, '\n');
             if (!eol)
                 break;
             while (*k == ' ')
                 k++;
-            if (*k != '\n' && *k != '#' && k - l <= 2)
+            if (*k != '\n' && *k != '#' && k - l <= ind)
                 break; /* the next block */
             if (strncmp(k, key, kl) || k[kl] != ':')
                 continue;
@@ -1556,14 +1578,13 @@ static int yaml_set_sub(const char *block, const char *key, const char *value,
             break;
         }
         if (!at) { /* a new key, first in the block */
-            int n = snprintf(line, sizeof(line), "    %s: %s", key, value);
-            snprintf(line + n, sizeof(line) - (size_t)n, "%*s%s\n", n < 32 ? 32 - n : 1, "", comment);
+            int sub = yaml_indent(b, sec + len, 2 * ind);
+            yaml_line(line, sizeof(line), sub > ind ? sub : 2 * ind, key, value, comment);
             at = rest = b;
         }
     } else { /* a new block, first in the section */
-        int n = snprintf(line, sizeof(line), "  %s:\n    %s: %s", block, key, value);
-        int k = (int)(strrchr(line, '\n') - line) + 1;
-        snprintf(line + n, sizeof(line) - (size_t)n, "%*s%s\n", n - k < 32 ? 32 - (n - k) : 1, "", comment);
+        int n = snprintf(line, sizeof(line), "%*s%s:\n", ind, "", block);
+        yaml_line(line + n, sizeof(line) - (size_t)n, 2 * ind, key, value, comment);
         at = rest = sec;
     }
     o = fopen(SETTINGS_TMP, "w");
