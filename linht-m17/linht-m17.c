@@ -448,8 +448,8 @@ static void *speaker(void *arg)
         if (!p) {
             p = pcm_open(SND_PCM_STREAM_PLAYBACK, 1920);
             idle = 0;
-            if (!p) {
-                sleep(1);
+            if (!p) { /* a ringtone of the menu ends when a call begins */
+                usleep(200000);
                 continue;
             }
         }

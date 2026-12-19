@@ -67,6 +67,15 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   the low and high edge of the audio filter, the TX power and the noise
   reduction, left and right change it, ESC undoes.
 
+Ringtones: Setup > SMS ringtone is the sound of a message that arrives (M17 SMS,
+TETRA SDS), also while the display is off. During a call it waits for the end,
+a new call, PTT or any key stops it. Own ones are files in
+`/var/lib/linht/ringtones`, the file manager of the web interface
+(http://10.17.17.17) can put them there: MP3, OGG or WAV (up to 5 MB, the first
+30 s are played), or RTTTL, the format of the Nokia days, as `NAME.rtttl` or
+`NAME.txt` (`name:d=4,o=6,b=200:e,e,f,g`, 12 s at most). The file's name is the
+name in Setup.
+
 Noise reduction (`../nr`, a small neural network) is a setting of each mode:
 RX cleans what is received (FM, AM, USB, LSB), TX the microphone. It is off at
 first, "NR" next to the name of the mode says that it is on. It adds 35 ms of

@@ -298,8 +298,8 @@ static void *speaker(void *arg)
             p = pcm_open(AUDIO_DEV, SND_PCM_STREAM_PLAYBACK,
                          SND_PCM_FORMAT_S16_LE, 1, 8000, 240, 1920, 480);
             idle = 0;
-            if (!p) {
-                sleep(1);
+            if (!p) { /* a ringtone of the menu ends when a call begins */
+                usleep(200000);
                 continue;
             }
         }

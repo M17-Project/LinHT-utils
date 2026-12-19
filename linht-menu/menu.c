@@ -68,6 +68,7 @@
 #include "demo.h"
 #include "extra.h"
 #include "tonegen.h"
+#include "ring.h"
 #include "../volume_ctrl/knob.h"
 #include "../rxagc/rx_agc.h"
 
@@ -135,6 +136,24 @@ static Font font;
 #define FONT_N (FONT_LAST - FU_FONT_FIRST + 1)
 #define ATLAS_COLS 64
 
+/*
+ * The four arrow keys, for the hints at the bottom. Their code points are far
+ * past FONT_LAST: text_s() draws them from places in the font that nothing
+ * else uses (the C1 control characters).
+ */
+#define AR_UD "\u25b2\u25bc"
+#define AR_LR "\u25c0\u25b6"
+#define ARROW_AT 0x81
+static const struct {
+    int cp;
+    unsigned char rows[FU_FONT_H];
+} arrows[4] = {
+    { 0x25b2, { 0, 0, 0, 0, 0x20, 0x70, 0x70, 0xf8, 0xf8 } },
+    { 0x25bc, { 0, 0, 0, 0, 0xf8, 0xf8, 0x70, 0x70, 0x20 } },
+    { 0x25c0, { 0, 0, 0, 0x10, 0x30, 0x70, 0xf0, 0x70, 0x30, 0x10 } },
+    { 0x25b6, { 0, 0, 0, 0x40, 0x60, 0x70, 0x78, 0x70, 0x60, 0x40 } },
+};
+
 static Font make_bitmap_font(void)
 {
     Font f;
@@ -152,6 +171,8 @@ static Font make_bitmap_font(void)
         const unsigned char *rows = blank;
         if (i < FU_FONT_COUNT)
             rows = fu_font6x12[i];
+        else if (cp >= ARROW_AT && cp < ARROW_AT + 4)
+            rows = arrows[cp - ARROW_AT].rows;
         else
             for (int k = 0; k < EXTRA_N; k++)
                 if (extra_glyphs[k].cp == cp)
@@ -183,7 +204,13 @@ static void text_s(int x, int y, int scale, Color c, const char *s)
         int n = 0, cp = GetCodepoint(s, &n);
         if (n <= 0)
             n = 1;
-        if (cp < FU_FONT_FIRST || cp > FONT_LAST) {
+        int a = 0;
+        while (a < 4 && arrows[a].cp != cp)
+            a++;
+        if (a < 4) {
+            b[o++] = (char)0xc2; /* ARROW_AT + a as UTF-8 */
+            b[o++] = (char)(ARROW_AT + a);
+        } else if (cp < FU_FONT_FIRST || cp > FONT_LAST) {
             b[o++] = '?';
         } else {
             memcpy(b + o, s, (size_t)n);
@@ -395,6 +422,7 @@ static struct {
     bool gnss_on;   /* gnss: enabled, the header's satellite icon only then */
     long m17_freq;
     int disp_timeout;
+    char ring[RING_NAME]; /* the sound of a new message, "off" or a name of ring.h */
     bool rx_light;      /* a reception switches the light on, as a key does */
     int ssb_lo, ssb_hi; /* USB/LSB audio filter, Hz */
     /* FM: the fm block of settings.yaml */
@@ -600,6 +628,13 @@ static void load_settings(void)
     }
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
+    {
+        char *rb = t ? yaml_block(t, "sms") : NULL;
+        snprintf(cfg.ring, sizeof(cfg.ring), "Beep");
+        if (rb && yaml_first(rb, "ringtone", v, sizeof(v)) && v[0])
+            snprintf(cfg.ring, sizeof(cfg.ring), "%.13s", v);
+        free(rb);
+    }
     cfg.rx_light = disp && yaml_first(disp, "on_rx", v, sizeof(v)) && !strcmp(v, "true");
     lcd_backlight_config((int)yaml_num(disp, "brightness", 255));
     /* the keypad backlight follows the display */
@@ -1684,6 +1719,31 @@ static bool rx_active(void)
            (tt.mode == M_M17 ? tt.call : is_tetra(tt.mode) ? tt.voice : tt.mode == M_FM && tt.locked);
 }
 
+/*
+ * A message has arrived: the ringtone, after a call that is running now (but
+ * not later than a minute). A call that begins, PTT and any key end it.
+ */
+static double ring_want; /* since when, 0: nothing to say */
+
+static void ring_poll(void)
+{
+    const bool busy = tt.tx || rx_active();
+
+    if (busy && ring_on())
+        ring_stop();
+    if (ring_failed())
+        say("cannot play this file");
+    if (!ring_want)
+        return;
+    if (now_s() - ring_want > 60 || !strcmp(cfg.ring, "off")) {
+        ring_want = 0;
+    } else if (!busy && !tonegen_on()) {
+        ring_want = 0;
+        if (!ring_play(cfg.ring))
+            fprintf(stderr, "linht-menu: no ringtone \"%s\"\n", cfg.ring);
+    }
+}
+
 /* the green LED shows it */
 static void rx_led(void)
 {
@@ -1864,6 +1924,7 @@ static void m17_line(char *l)
             snprintf(tt.info[3], sizeof(tt.info[3]), "%.9s: %s", from, pv);
         }
         say("message received");
+        ring_want = now_s();
     } else if (!strncmp(l, "SENT ", 5)) {
         bool ok = strstr(l, " ok") != NULL;
 
@@ -1965,6 +2026,7 @@ static void tetra_line(char *l)
             tetra_store(src, dst, l + 5 + n, false);
             snprintf(tt.info[3], sizeof(tt.info[3]), "%ld: %s", src, l + 5 + n);
             say("message received");
+            ring_want = now_s();
         }
     } else if (!strncmp(l, "SENT ", 5)) {
         bool ok = strstr(l, " ok") != NULL;
@@ -2549,7 +2611,7 @@ static void draw_spec(void)
         snprintf(t, sizeof(t), "%ldk", sp / 1000);
     else
         snprintf(t, sizeof(t), "%ld", sp);
-    footer(spec_entry[0] ? "* .  ENT tune  ESC cancel" : "*span #view </>step", spec_entry[0] ? NULL : t);
+    footer(spec_entry[0] ? "* .  ENT tune  ESC cancel" : "*span #view " AR_LR "step", spec_entry[0] ? NULL : t);
 }
 
 /*
@@ -2557,7 +2619,7 @@ static void draw_spec(void)
  * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
  * setting at its start.
  */
-enum { SU_CALL, SU_DMR, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_RXL, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ,
+enum { SU_CALL, SU_DMR, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_RXL, SU_RING, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ,
        SU_QTH, SU_ALT, SU_CAL, SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
 static const int su_bright[] = { 32, 64, 128, 192, 255 };
@@ -2577,6 +2639,8 @@ static struct {
     int dbright, dbright0;       /* display brightness, index into su_bright */
     int tz, tz0;                 /* time zone, hours from UTC */
     int alt, alt0;               /* QTH altitude, m */
+    int ring, ring0, ring_n;     /* the ringtone, index into ring_name */
+    char ring_name[RING_MAX + 1][RING_NAME];
 } su;
 
 static void qth_edit(void);  /* the locator in the text editor, below */
@@ -2663,6 +2727,13 @@ static void setup_open(void)
     su.agc = agc.enabled;
     su.agc0 = su.agc;
     su.rxl = su.rxl0 = cfg.rx_light;
+    snprintf(su.ring_name[0], RING_NAME, "off");
+    su.ring_n = 1 + ring_list(su.ring_name + 1, RING_MAX);
+    su.ring = 0; /* a file that is gone: no sound, and Setup says so */
+    for (int i = 1; i < su.ring_n; i++)
+        if (!strcmp(su.ring_name[i], cfg.ring))
+            su.ring = i;
+    su.ring0 = su.ring;
     su.gnss0 = su.gnss;
     su.disp0 = su.disp;
     su.kbd0 = su.kbd;
@@ -2734,6 +2805,11 @@ static void setup_save(void)
         ok &= yaml_set_sub("display", "on_rx", su.rxl ? "true" : "false",
                            "#light on while receiving, display and keypad as enabled") == 0;
         cfg.rx_light = su.rxl;
+    }
+    if (su.ring != su.ring0) {
+        snprintf(v, sizeof(v), "\"%s\"", su.ring_name[su.ring]);
+        ok &= yaml_set_sub("sms", "ringtone", v, "#off, or a name as in Setup") == 0;
+        snprintf(cfg.ring, sizeof(cfg.ring), "%s", su.ring_name[su.ring]);
     }
     if (su.kbd != su.kbd0)
         ok &= yaml_set_sub("keyboard", "backlight", su.kbd ? "true" : "false", "#keypad light") == 0;
@@ -2875,6 +2951,11 @@ static void keys_setup(enum key k)
             break;
         case SU_AGC: su.agc = !su.agc; break;
         case SU_RXL: su.rxl = !su.rxl; break;
+        case SU_RING: /* heard at once */
+            su.ring = (su.ring + d + su.ring_n) % su.ring_n;
+            if (su.ring && !ring_play(su.ring_name[su.ring]))
+                say("not a melody (RTTTL)");
+            break;
         case SU_DISP: su.disp = su.disp + d < 0 ? 0 : su.disp + d > 6 ? 6 : su.disp + d; break;
         case SU_BRIGHT: su.bright = su.bright + d < 0 ? 0 : su.bright + d > 4 ? 4 : su.bright + d;
             kbd_backlight_config(su.kbd, su_bright[su.bright]); /* seen at once */
@@ -2929,6 +3010,7 @@ static void draw_setup(void)
     su_row(SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "%s", su.kbd ? "on" : "off");
     su_row(SU_BRIGHT, "Keypad brightness", C_VAL, "%d%%", su_bright[su.bright] * 100 / 255);
     su_row(SU_RXL, "Light on RX", su.rxl ? C_OK : C_DIM, "%s", su.rxl ? "on" : "off");
+    su_row(SU_RING, "SMS ringtone", su.ring ? C_VAL : C_DIM, "%s", su.ring_name[su.ring]);
     su_row(SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "%s", su.agc ? "on" : "off");
     if (su.gnss)
         su_row(SU_TSYNC, "Time from GNSS", su.tsync ? C_OK : C_DIM, "%s", su.tsync ? "on" : "off");
@@ -2945,11 +3027,11 @@ static void draw_setup(void)
            typing ? "* .  # -  ENT ok  ESC" :
            su.sel == SU_DMR ? "0-9 type  ESC save" :
            su.sel == SU_TSYNC && !su.gnss ? "needs GNSS on  ESC save" :
-           su.sel == SU_ALT ? "</> 10 m  ENT type  ESC save" :
-           su.sel == SU_TZ ? "</> 1 h, no DST  ESC save" :
+           su.sel == SU_ALT ? AR_LR " 10 m  ENT type  ESC save" :
+           su.sel == SU_TZ ? AR_LR " 1 h, no DST  ESC save" :
            su.sel == SU_CALL ? "ENT edit  ESC save" :
            su.sel == SU_QTH ? "ENT locator  ESC save" :
-           su.sel == SU_CAL ? "ENT show  ESC save" : "</> change  ESC save", NULL);
+           su.sel == SU_CAL ? "ENT show  ESC save" : AR_LR " change  ESC save", NULL);
 }
 
 /*
@@ -3791,7 +3873,7 @@ static void draw_cal(void)
     footer(cal.what && !cal.done ? "ESC cancel" :
            cal.what == CAL_CLEAR ? "ENT clear  ESC keep" :
            cal.what == CAL_DPD && cal.ask ? "ENT start  ESC back" :
-           cal.what == CAL_FREQ ? "# auto ^v<> ENT ESC" :
+           cal.what == CAL_FREQ ? "# auto " AR_UD AR_LR " ENT ESC" :
            cal.what && cal.ok ? "ENT save  ESC drop" :
            cal.what ? "1-6  ESC" : "1-5 measure 6 clear ESC", NULL);
 }
@@ -4860,7 +4942,7 @@ static void draw_sig(void)
         text(2, 84, C_BAD, "ENT transmits until you");
         text(2, 96, C_BAD, "stop it. Antenna or load!");
     }
-    footer(sig.typed[0] ? "* .  P1 del  ENT ok  ESC" : sig.on ? "ENT off  </> change  ESC" : "ENT on  </> change  ESC",
+    footer(sig.typed[0] ? "* .  P1 del  ENT ok  ESC" : sig.on ? "ENT off  " AR_LR " change  ESC" : "ENT on  " AR_LR " change  ESC",
            NULL);
 }
 
@@ -4953,7 +5035,7 @@ static void draw_tone(void)
     else
         kv(3, false, "Speaker", C_DIM, "off");
     text(2, 14 + 12 * 6, C_DIM, "Volume: the knob");
-    footer(tone.typed[0] ? "P1 del  ENT ok  ESC" : tonegen_on() ? "ENT off  </> change  ESC" : "ENT on  </> change  ESC",
+    footer(tone.typed[0] ? "P1 del  ENT ok  ESC" : tonegen_on() ? "ENT off  " AR_LR " change  ESC" : "ENT on  " AR_LR " change  ESC",
            NULL);
 }
 
@@ -5090,7 +5172,7 @@ static void draw_pics(void)
         rect(0, 104, W, 24, C_BAR);
         snprintf(p, sizeof(p), "%d/%d %.19s", pics.at + 1, pics.n, pics.list[pics.at]->d_name);
         text(2, 104, C_TXT, p);
-        text(2, 116, C_DIM, "</> next  # delete  ESC");
+        text(2, 116, C_DIM, AR_LR " next  # delete  ESC");
     }
 }
 
@@ -5169,7 +5251,7 @@ static void draw_extra(void)
         text(2 + 2 * FW, y, C_TXT, xpage[xp].item[i].name);
         rtext(158, y, i == xsel[xp] ? C_TXT : C_DIM, xpage[xp].item[i].about);
     }
-    footer("</> page  ENT start", NULL);
+    footer(AR_LR " page  ENT start", NULL);
 }
 
 static void keys_extra(enum key k)
@@ -5664,14 +5746,14 @@ static void draw_rx(void)
         }
     }
     footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? (tt.heard[0] ? "ENT LSD  # sms  * set" :
-                                                             "PTT  # sms  * set  0-9 freq") :
-           is_tetra(st.mode) ? "PTT  # sds  * set  0-9 freq" :
-           ssbf_sel == 3 ? "</> change * done ESC undo" :
-           is_linear(st.mode) && ssbf_sel == 2 ? "</> level  * next ESC undo" :
-           is_ssb(st.mode) && ssbf_sel >= 0 ? "</> 20 Hz  * next  ESC undo" :
+                                                             "PTT  # sms  * set 0-9 freq") :
+           is_tetra(st.mode) ? "PTT  # sds  * set 0-9 freq" :
+           ssbf_sel == 3 ? AR_LR " change * done ESC undo" :
+           is_linear(st.mode) && ssbf_sel == 2 ? AR_LR " level  * next ESC undo" :
+           is_ssb(st.mode) && ssbf_sel >= 0 ? AR_LR " 20 Hz  * next  ESC undo" :
            is_ssb(st.mode) ? "PTT  0-9 freq  * set" :
            st.mode == M_RADE ? "PTT  0-9 freq  * set" :
-           st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  </> step  * NR", NULL);
+           st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  " AR_LR " step  * NR", NULL);
 }
 
 /*
@@ -6054,7 +6136,7 @@ static void draw_tset(void)
         kv(TI_N, tset.sel == TI_N, "TX power", C_VAL, "< %s >", w);
     }
     kv(TI_N + 1, tset.sel == TI_N + 1, "Noise red.", C_VAL, "< %s >", nr_name(st.mode));
-    footer(tset.sel == TI_ISSI && !tset.typed ? "0: the DMR ID of Setup" : tset.sel >= TI_N ? "</> change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
+    footer(tset.sel == TI_ISSI && !tset.typed ? "0: the DMR ID of Setup" : tset.sel >= TI_N ? AR_LR " change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
 }
 
 /* the own public key (linht-m17 -k or -K: "CALL X||Y"), its start in fp */
@@ -6192,7 +6274,7 @@ static void draw_mset(void)
         text(2, 14 + 12 * 7, C_DIM, mset.meta == 2 ? "GNSS: position, live" : "TEXT: up to 52 characters");
     }
     footer(mset.sel == MS_DST || mset.sel == MS_TEXT ? "ENT edit  ESC save" :
-           mset.sel == MS_KEY ? "ENT twice: key  ESC save" : "</> change  ESC save", NULL);
+           mset.sel == MS_KEY ? "ENT twice: key  ESC save" : AR_LR " change  ESC save", NULL);
 }
 
 static void keys_medit(enum key k)
@@ -6495,7 +6577,7 @@ static void draw_fset(void)
     fs_row(FS_DE, "De-emphasis", "< %s >", cfg.fm_de ? "on" : "off");
     fs_row(FS_MIC, "Mic gain", "< %d dB >", cfg.fm_mic);
     fs_row(FS_NR, "Noise red.", "< %s >", nr_name(M_FM));
-    footer("^v row  </> change  ESC save", NULL);
+    footer(AR_UD " move " AR_LR " change ESC save", NULL);
 }
 
 static void keys_fset(enum key k)
@@ -6806,6 +6888,7 @@ int main(void)
     /* a crash while TETRA, FM or SSB ran leaves the proxy stopped */
     system("systemctl --no-block start linht-zmq-proxy.service");
     load_settings();
+    mkdir(RING_DIR, 0755); /* for the file manager of linht-web */
     load_state();
 
     key_open(); /* a key pressed while the menu appears counts */
@@ -6840,6 +6923,8 @@ int main(void)
             }
             last_key = now_s();
             need_draw = true;
+            if (k != K_PTT_UP && k != K_SIDE_UP)
+                ring_stop();
             if (!lit && k != K_PTT_UP && k != K_PTT && k != K_SIDE && k != K_SIDE_UP) {
                 /* the first key only wakes the display */
                 backlight(true);
@@ -6950,6 +7035,7 @@ int main(void)
         rx_poll();
         tetra_poll();
         sig_poll();
+        ring_poll();
         if (scr == S_RX && lit)
             bars_knob();
         if (sig.on && (int)(now_s() * 2) != (int)(last_blink * 2)) { /* the warning blinks */
