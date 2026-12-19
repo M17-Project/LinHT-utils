@@ -2,7 +2,7 @@
 
 [RADE V2](https://github.com/freedv/rade_c), the neural speech modem of
 FreeDV, on the LinHT. **Transmit only for now.** `linht-menu` starts it as the
-mode RADE V2 in RADIO, commands come on stdin, events go to stdout
+mode RADE2 in RADIO, commands come on stdin, events go to stdout
 (`linht-rade -h`).
 
 Microphone, 80 Hz high pass, level control, speech features and modem of

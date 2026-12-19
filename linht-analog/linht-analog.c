@@ -58,6 +58,7 @@
 #include "../linht-m17/dsp.h"
 #include "../linht-cal/caltab.h"
 #include "../linht-tetra/mod.h"
+#include "../nr/nr.h"
 #include "../rxagc/rx_agc.h"
 #include "../rxagc/rx_meter.h"
 
@@ -113,6 +114,7 @@ static struct {
     int sq;         /* 0 open, 1..9 tighter */
     bool pre, de;   /* pre-emphasis on TX, de-emphasis on RX */
     float mic_db;   /* microphone gain */
+    int nr;         /* noise reduction, NR_RX | NR_TX */
     int txpll;      /* TX PLL loop bandwidth, kHz: 75 (default) .. 300 */
     struct tone rx_tone, tx_tone;
     int gen;        /* +1 at each change, the threads rebuild */
@@ -614,6 +616,8 @@ static void *radio_rx(void *arg)
     static struct rxdsp d;
     snd_pcm_t *p = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
     snd_pcm_t *spk = NULL;
+    struct nr *nr = NULL; /* opened when it is first needed */
+    bool nr_on = false, nr_was = false;
     int16_t pcm[4096];
     int pn = 0, gen = -1, fgen = -1, idle = 0;
     struct tone tone = { 0 };
@@ -652,6 +656,7 @@ static void *radio_rx(void *arg)
             if (d.mode != A_FM)
                 bp_build(d.bp, set.lo, set.hi);
         }
+        nr_on = set.nr & NR_RX;
         uint32_t rt = set.retune, lf = set.freq;
         set.retune = 0;
         pthread_mutex_unlock(&setl);
@@ -778,12 +783,21 @@ static void *radio_rx(void *arg)
         bool talk = d.open && d.tone_ok;
         idle = talk ? 0 : idle + 1;
         if (!spk && talk)
-            spk = audio_open(SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
+            spk = audio_open(SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK), nr_was = false;
         if (spk && idle > 125) { /* 1024 frames at 125k: 8 ms, 125 of them */
             snd_pcm_drop(spk);
             snd_pcm_close(spk);
             spk = NULL;
         }
+        if (spk && nr_on) {
+            if (!nr)
+                nr = nr_open(AUDIO_RATE);
+            else if (!nr_was) /* another reception, or switched on now */
+                nr_reset(nr);
+            if (nr)
+                nr_run16(nr, pcm, pn);
+        }
+        nr_was = nr_on;
         if (spk) {
             snd_pcm_sframes_t wr = snd_pcm_writei(spk, pcm, (snd_pcm_uframes_t)pn);
             if (wr == -EPIPE || wr == -ESTRPIPE) {
@@ -807,6 +821,7 @@ static void *radio_rx(void *arg)
             d.apn = 0;
         }
     }
+    nr_close(nr);
     if (spk)
         snd_pcm_close(spk);
     if (p) {
@@ -1042,7 +1057,8 @@ static void *radio_tx(void *arg)
     static struct ssbtx sx;
     static float complex cq[TX_CHUNK * 125 / 48 + 32];
     struct tx_cal cal;
-    bool ssb, have_cal = false;
+    bool ssb, have_cal = false, nr_on;
+    struct nr *nr;
     float mix = rad.mix;
     int lo, hi;
     float complex txiq, txdc; /* CAL 5 and CAL 1 for FM, at the mixer gain used */
@@ -1056,6 +1072,7 @@ static void *radio_tx(void *arg)
     dev = set.wide ? 5000 : 2500;
     sub_dev = set.wide ? 600 : 350;
     mic_g = powf(10, set.mic_db / 20);
+    nr_on = set.nr & NR_TX;
     tone = set.tx_tone;
     use_pre = set.pre;
     pthread_mutex_unlock(&setl);
@@ -1087,6 +1104,7 @@ static void *radio_tx(void *arg)
     txiq = cal_tx_iq(&ctab, tx_freq, mix);
     txdc = cal_tx_dc(&ctab, mix, rad.dc);
 
+    nr = nr_on && !loop_test ? nr_open(AUDIO_RATE) : NULL;
     mic.n = mic.head = 0;
     atomic_store(&mic_run, true);
     have_mic = pthread_create(&mt, NULL, mic_thread, NULL) == 0;
@@ -1140,6 +1158,13 @@ static void *radio_tx(void *arg)
         pthread_mutex_unlock(&mic.lock);
         for (int i = got; i < TX_CHUNK; i++)
             a[i] = 0;
+        if (nr) { /* at the level that it was trained for, not the one of the microphone */
+            for (int i = 0; i < TX_CHUNK; i++)
+                a[i] *= mic_g;
+            nr_run(nr, a, TX_CHUNK);
+            for (int i = 0; i < TX_CHUNK; i++)
+                a[i] /= mic_g;
+        }
         if (loop_test) { /* silence, then the tone at 60 % deviation */
             static double tph;
             bool tone_on = mono_ms() - loop_t0 >= 3000;
@@ -1244,6 +1269,7 @@ static void *radio_tx(void *arg)
         snd_pcm_drop(p);
         snd_pcm_close(p);
     }
+    nr_close(nr);
     dsp_rs_free(&ip);
     dsp_rs_free(&flt);
     if (ssb)
@@ -1416,6 +1442,11 @@ static bool radio_command(char *line)
         set.mic_db = (float)i;
         pthread_mutex_unlock(&setl);
         say_settings();
+    } else if (sscanf(line, "nr %u", &v) == 1 && v <= 3) {
+        pthread_mutex_lock(&setl); /* RX at once, TX from the next transmission on */
+        set.nr = (int)v;
+        pthread_mutex_unlock(&setl);
+        ev("SET nr %u", v);
     } else if (sscanf(line, "burst %u", &v) == 1) {
         pthread_mutex_lock(&setl);
         set.burst_end = mono_ms() + (v > 3000 ? 3000 : (long)v);
@@ -1572,12 +1603,13 @@ static void usage(const char *p)
     fprintf(stderr,
             "usage: %s [-m MODE] [-f HZ] [-w LO:HI] [-s SHIFT] [-b 12.5|25] [-q SQ] [-r TONE]\n"
             "          [-t TONE] [-e EMPH]\n"
-            "          [-g MIC_DB] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
+            "          [-g MIC_DB] [-n NR] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
             "          [-o DC] [-a AUDIO] [-C TX_CAL] [-G]\n"
             "  -m  fm, am, usb or lsb (fm), transmit in fm, usb and lsb\n"
             "  -L  loopback test of the transmitter (FM, USB or LSB) into the chip's\n"
             "      receiver, nothing to the antenna: the I/Q to FILE (silence 3 s, 1 kHz\n"
             "      at 60 %% 3 s)\n"
+            "  -n  noise reduction: 1 the received sound, 2 the microphone, 3 both\n"
             "  -C  TX calibration for SSB (" TX_CAL ")\n"
             "  -f  receive frequency, Hz; -s transmit shift, Hz (TX = RX + shift)\n"
             "  -w  SSB audio band, Hz (300:3000)\n"
@@ -1610,7 +1642,7 @@ int main(int argc, char **argv)
     tone_parse("0", &set.tx_tone);
     const char *loop_path = NULL;
 
-    while ((c = getopt(argc, argv, "L:m:w:f:s:b:q:r:t:e:g:x:l:p:A:M:P:d:o:a:C:Gh")) != -1) {
+    while ((c = getopt(argc, argv, "L:m:w:f:s:b:q:r:t:e:g:n:x:l:p:A:M:P:d:o:a:C:Gh")) != -1) {
         switch (c) {
         case 'L': loop_path = optarg; break;
         case 'm':
@@ -1647,6 +1679,7 @@ int main(int argc, char **argv)
             set.de = (e & 2) != 0;
             break;
         case 'g': set.mic_db = (float)atof(optarg); break;
+        case 'n': set.nr = atoi(optarg) & 3; break;
         case 'x': rad.ppm = (float)atof(optarg); break;
         case 'l': rad.lna = atoi(optarg); break;
         case 'p': rad.pga = atoi(optarg); break;

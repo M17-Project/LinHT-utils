@@ -5,9 +5,9 @@
 CC ?= gcc
 CFLAGS ?= -O2 -g -Wall -Wextra
 PREFIX ?= /usr
-SRC = linht-analog.c ../linht-m17/dsp.c ../linht-tetra/mod.c
+SRC = linht-analog.c ../linht-m17/dsp.c ../linht-tetra/mod.c ../nr/nr.c ../nr/gtcrn.c
 
-linht-analog: $(SRC) ../linht-m17/dsp.h ../linht-tetra/mod.h ../linht-cal/caltab.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../rxagc/rx_meter.h
+linht-analog: $(SRC) ../linht-m17/dsp.h ../linht-tetra/mod.h ../nr/nr.h ../nr/gtcrn.h ../nr/gtcrn_weights.h ../linht-cal/caltab.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../rxagc/rx_meter.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -std=gnu11 -o $@ $(SRC) \
 		-lasound -lsx1255 -llinht-ctrl -lpthread -lm
 

@@ -44,6 +44,7 @@
 #include <tetra/tetra.h>
 
 #include "../linht-cal/caltab.h"
+#include "../nr/nr.h"
 #include "dem.h"
 #include "mod.h"
 
@@ -536,6 +537,8 @@ static int16_t hpf_run(struct hpf *h, int16_t in)
     return (int16_t)fmax(-32768.0, fmin(32767.0, y));
 }
 
+static atomic_int nr_mode; /* noise reduction, NR_TX: the microphone, from the next PTT */
+
 static void *mic_thread(void *arg)
 {
     static oa_enc_t enc;
@@ -543,6 +546,7 @@ static void *mic_thread(void *arg)
     uint8_t bits[SPEECH_BITS];
     unsigned long t = 0;
     struct hpf hp = { 0 };
+    struct nr *nr = NULL;
     snd_pcm_t *p;
 
     (void)arg;
@@ -580,6 +584,8 @@ static void *mic_thread(void *arg)
             fclose(f);
         return NULL;
     }
+    if (atomic_load(&nr_mode) & NR_TX)
+        nr = nr_open(8000);
     p = pcm_open(AUDIO_DEV, SND_PCM_STREAM_CAPTURE, SND_PCM_FORMAT_S16_LE, 1,
                  8000, 240, 1920, 1);
     if (p)
@@ -607,6 +613,8 @@ static void *mic_thread(void *arg)
             }
             got += r;
         }
+        if (nr)
+            nr_run16(nr, pcm, OA_FRAME_SAMPLES);
         for (int i = 0; i < OA_FRAME_SAMPLES; i++)
             pcm[i] = hpf_run(&hp, pcm[i]);
         if (cfg.tone) /* 1 kHz, for tests */
@@ -623,6 +631,7 @@ static void *mic_thread(void *arg)
         pthread_mutex_unlock(&mic.lock);
     }
 out:
+    nr_close(nr);
     if (p) {
         snd_pcm_drop(p);
         snd_pcm_close(p);
@@ -1234,6 +1243,8 @@ static bool command(char *line)
             cfg.amplitude = a;
             say("SET power %.1f W mixer %.1f amplitude %.2f", (double)w, (double)m, (double)a);
         }
+    } else if (sscanf(line, "nr %u", &v) == 1) {
+        atomic_store(&nr_mode, (int)v);
     } else if (sscanf(line, "freq %u", &v) == 1) {
         if (v < F_MIN || v > F_MAX || tx_active) {
             say("ERR freq");
@@ -1265,6 +1276,7 @@ static void usage(const char *p)
             "  -K  no LO leakage calibration before each transmission\n"
             "  -P  DMO: keep the board PA on between bursts\n"
             "  -G  no receive AGC: the gains of -l, -p and -a stay\n"
+            "  -n  2: noise reduction for the microphone\n"
             "  -W  speech from a file (raw 16-bit 8 kHz mono, looped), for tests\n"
             "  -w  a power level in W (0.1 0.2 0.5 1 2 5, at most 1.2 W average): mixer and\n"
             "      amplitude from rf: tx_levels_lin, -M -A ignored (stdin: power W)\n",
@@ -1280,7 +1292,7 @@ int main(int argc, char **argv)
     bool go = true;
     pthread_t wt, st, kt;
 
-    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:n:")) != -1) {
         unsigned a, b, c;
 
         switch (opt) {
@@ -1308,6 +1320,7 @@ int main(int argc, char **argv)
         case 'l': cfg.lna = atoi(optarg); break;
         case 'p': cfg.pga = atoi(optarg); break;
         case 'a': sscanf(optarg, "%f:%f", &cfg.atten0, &cfg.atten1); break;
+        case 'n': atomic_store(&nr_mode, atoi(optarg)); break;
         case 'x': cfg.ppm = (float)atof(optarg); break;
         case 'T': cfg.tone = true; break;
         case 'K': cfg.nocal = true; break;

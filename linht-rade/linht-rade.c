@@ -4,8 +4,8 @@
  * Run by linht-menu like linht-analog: it owns the SX1255 and hw:SX1255,
  * commands come on stdin, events go to stdout.
  *
- * Microphone at 48 kHz, 80 Hz high pass, level control (vagc.h), to 16 kHz,
- * speech features and modem of librade (blocks of 40 ms, I/Q at 8 kHz), to
+ * Microphone at 48 kHz, 80 Hz high pass, to 16 kHz, noise reduction (nr.h, if
+ * it is on), level control (vagc.h), speech features and modem of librade (blocks of 40 ms, I/Q at 8 kHz), to
  * 125 kHz, the drift correction, then the DPD, IQ and LO correction as for
  * SSB, at the power levels of SSB.
  *
@@ -52,6 +52,7 @@
 #include "../linht-m17/dsp.h"
 #include "../linht-m17/vagc.h"
 #include "../linht-tetra/mod.h"
+#include "../nr/nr.h"
 #include "drift.h"
 
 #define SPI_DEV "/dev/spidev0.0"
@@ -75,6 +76,7 @@
 static struct {
     uint32_t freq;
     float watt, mic_db;
+    int nr; /* noise reduction, NR_TX */
 } set = { .freq = 433500000, .watt = 0.1f, .mic_db = 12 };
 static pthread_mutex_t setl = PTHREAD_MUTEX_INITIALIZER;
 
@@ -132,6 +134,8 @@ struct enc {
     int frames;                /* of 10 ms in a block */
     struct dsp_rs down, ui, uq;
     struct vagc agc;
+    struct nr *nr;
+    bool nr_on;
     float gain;
     float hp[5], z[2];         /* the high pass */
     int16_t s[160 * BLOCK_MAX];
@@ -160,6 +164,7 @@ static bool enc_open(struct enc *e)
     dsp_rs_init(&e->ui, 125, 8, up, 125 * 24);
     dsp_rs_init(&e->uq, 125, 8, up, 125 * 24);
     vagc_init(&e->agc);
+    e->nr = nr_open(16000);
     /* 80 Hz, Butterworth */
     const double w = 2 * M_PI * 80 / MIC_RATE, c = cos(w), al = sin(w) / M_SQRT2, a0 = 1 + al;
     e->hp[0] = (float)((1 + c) / 2 / a0);
@@ -193,6 +198,7 @@ static void enc_close(struct enc *e)
         rade_close(e->r);
     if (e->sp)
         rade_speech_enc_close(e->sp);
+    nr_close(e->nr);
     if (e->down.h) {
         dsp_rs_free(&e->down);
         dsp_rs_free(&e->ui);
@@ -239,8 +245,11 @@ static bool enc_mic(struct enc *e, float v)
         return false;
     y = o[0] * 32767;
     e->s[e->n++] = (int16_t)(y > 32767 ? 32767 : y < -32767 ? -32767 : y);
-    if (e->n % 320 == 0) /* 20 ms */
+    if (e->n % 320 == 0) { /* 20 ms */
+        if (e->nr && e->nr_on)
+            nr_run16(e->nr, e->s + e->n - 320, 320);
         vagc_run(&e->agc, e->s + e->n - 320, 320);
+    }
     if (e->n < 160 * e->frames)
         return false;
     e->n = 0;
@@ -434,6 +443,7 @@ static void *transmit(void *arg)
     unsigned under = 0;
     uint32_t f;
     float watt, db;
+    int nr;
     pthread_t mt;
     snd_pcm_t *p = NULL;
     long last = 0;
@@ -446,6 +456,7 @@ static void *transmit(void *arg)
     f = set.freq;
     watt = set.watt;
     db = set.mic_db;
+    nr = set.nr;
     pthread_mutex_unlock(&setl);
     mic.n = mic.head = 0;
     atomic_store(&mic_run, true);
@@ -453,6 +464,7 @@ static void *transmit(void *arg)
     ok = have_mic && e_ok;
     if (ok) {
         enc_set(&e, watt, db);
+        e.nr_on = nr & NR_TX;
         e.cor.iq = cal_tx_iq(&ctab, f, e.mix);
         e.cor.dc = cal_tx_dc(&ctab, e.mix, e.cor.dc);
         const float complex z = txcor_apply(&e.cor, 0);
@@ -599,6 +611,8 @@ static bool command(const char *l)
         set.watt = x;
     else if (sscanf(l, "mic %f", &x) == 1 && x >= 0 && x <= 30)
         set.mic_db = x;
+    else if (sscanf(l, "nr %u", &v) == 1)
+        set.nr = (int)v;
     else
         ev("ERR %s", l);
     pthread_mutex_unlock(&setl);
@@ -684,6 +698,7 @@ static int to_file(const char *wav, const char *out)
     if (!f || !o || !enc_open(&e) || fseek(f, 44, SEEK_SET) != 0)
         return 1;
     enc_set(&e, set.watt, set.mic_db);
+    e.nr_on = set.nr & NR_TX;
     txcor_init(&e.cor, NULL, 1);
     while (fread(&s, 2, 1, f) == 1)
         if (enc_mic(&e, s / 32768.0f)) {
@@ -706,16 +721,17 @@ static void on_signal(int s)
 static void usage(const char *p)
 {
     fprintf(stderr,
-            "usage: %s [-f HZ] [-P W] [-g MIC_DB] [-x PPM] [-d DAC] [-M MIX] [-o DC] [-a AUDIO]\n"
+            "usage: %s [-f HZ] [-P W] [-g MIC_DB] [-n NR] [-x PPM] [-d DAC] [-M MIX] [-o DC] [-a AUDIO]\n"
             "          [-C TX_CAL] [-D] [-T WAV:OUT]\n"
             "  RADE V2, transmit only, 420 to 450 MHz\n"
             "  -f  the dial in USB, Hz, the signal is 1.1 to 1.9 kHz above\n"
             "  -P  power level (rf: tx_levels_lin), -g microphone gain, dB (12)\n"
+            "  -n  2: noise reduction for the microphone\n"
             "  -x  frequency correction, ppm; -d DAC gain; -M -o without calibration\n"
             "  -a  the microphone (plughw:AUDIO), or a WAV file for a test\n"
             "  -D  no correction of the drift\n"
             "  -T  a WAV (48 kHz, mono, 16 bit) into I/Q (int32, 125 kHz), no radio\n"
-            "stdin: ptt 1|0, freq HZ, power W, mic DB, quit\n"
+            "stdin: ptt 1|0, freq HZ, power W, mic DB, nr N, quit\n"
             "stdout: IDLE rade HZ, STAT idle, TX on HZ, STAT tx N s drift HZ, TX off, ERR ...\n", p);
 }
 
@@ -724,11 +740,12 @@ int main(int argc, char **argv)
     int c, r;
     char *test = NULL;
 
-    while ((c = getopt(argc, argv, "f:P:g:x:d:M:o:a:C:DT:h")) != -1) {
+    while ((c = getopt(argc, argv, "f:P:g:n:x:d:M:o:a:C:DT:h")) != -1) {
         switch (c) {
         case 'f': set.freq = (uint32_t)strtoul(optarg, NULL, 10); break;
         case 'P': set.watt = (float)atof(optarg); break;
         case 'g': set.mic_db = (float)atof(optarg); break;
+        case 'n': set.nr = atoi(optarg); break;
         case 'x': ppm = (float)atof(optarg); break;
         case 'd': dac = atoi(optarg); break;
         case 'M': mix0 = (float)atof(optarg); break;

@@ -43,7 +43,7 @@ The header shows the satellite icon only when GNSS is on in Setup, and
 | FM, AM, USB, LSB | `linht-analog` | AM receives only |
 | M17 | `linht-m17 -R` | voice, SMS (`#`), stream signing |
 | TETRA DMO, TETRA TMO | `linht-tetra` | voice, SDS (`#`) |
-| RADE V2 | `linht-rade` | neural speech modem of FreeDV, transmits only for now, `*` sets the power |
+| RADE2 | `linht-rade` | RADE V2, the neural speech modem of FreeDV, transmits only for now, `*` sets the power |
 
 All of them open `hw:SX1255` themselves, so `linht-zmq-proxy` is stopped
 while they run. The menu sends one command a line on their stdin (`ptt 1`,
@@ -63,8 +63,14 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   on or off, New key (ENT twice: a new key replaces the one others trust).
 - TETRA SET: MCC, MNC, colour code, own ISSI (0: the DMR ID of Setup),
   group, TMO timeslot, TX power.
-- USB and LSB have no window: `*` steps through the low and high edge of
-  the audio filter and the TX power, left and right change it, ESC undoes.
+- AM, USB, LSB and RADE2 have no window: `*` steps through what the mode has of
+  the low and high edge of the audio filter, the TX power and the noise
+  reduction, left and right change it, ESC undoes.
+
+Noise reduction (`../nr`, a small neural network) is a setting of each mode:
+RX cleans what is received (FM, AM, USB, LSB), TX the microphone. It is off at
+first, "NR" next to the name of the mode says that it is on. It adds 35 ms of
+delay. AM, USB and LSB share the setting.
 
 The line below the frequency: the level of the received channel, 3 dB a
 block from the noise of the receiver on, not calibrated in S units, the AGC

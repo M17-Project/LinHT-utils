@@ -45,6 +45,7 @@
 #include "c2fargan.h"  /* Codec2-mod-neural: FARGAN in place of the Codec2 synthesis */
 #include "dsp.h"
 #include "../linht-cal/caltab.h"
+#include "../nr/nr.h"
 #include "rx.h"
 #include "sign.h"
 #include "tx.h"
@@ -615,6 +616,7 @@ static struct {
     pthread_mutex_t lock;
 } mic = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static atomic_bool mic_run;
+static atomic_int nr_mode; /* noise reduction, NR_TX: the microphone, from the next PTT */
 
 static void *mic_thread(void *arg)
 {
@@ -623,6 +625,7 @@ static void *mic_thread(void *arg)
     struct dsp_rs down;
     int16_t pcm[2 * C2_SAMPLES * 6], s8[2 * C2_SAMPLES];
     float hp_x = 0, hp_y = 0;
+    struct nr *nr = atomic_load(&nr_mode) & NR_TX ? nr_open(AUDIO_RATE) : NULL;
     snd_pcm_t *p;
 
     (void)arg;
@@ -643,6 +646,8 @@ static void *mic_thread(void *arg)
             got += r;
         }
         int o = 0;
+        if (nr)
+            nr_run16(nr, pcm, (int)got);
         for (int i = 0; i < got; i++) {
             float y[2];
             /* high pass at about 100 Hz, against hum */
@@ -670,6 +675,7 @@ out:
         snd_pcm_drop(p);
         snd_pcm_close(p);
     }
+    nr_close(nr);
     dsp_rs_free(&down);
     return NULL;
 }
@@ -1486,6 +1492,8 @@ static bool radio_command(char *line)
             cal_for(rad.freq); /* the IQ and LO corrections at this mixer gain */
             ev("SET power %.1f W mixer %.1f scale %.3f", (double)w, (double)m, (double)sc);
         }
+    } else if (sscanf(line, "nr %u", &v) == 1) {
+        atomic_store(&nr_mode, (int)v);
     } else if (sscanf(line, "freq %u", &v) == 1) {
         if (v < F_MIN || v > F_MAX || tx_active) {
             ev("ERR freq");
@@ -1870,7 +1878,7 @@ int main(int argc, char **argv)
     bool cal = false;
     char keyop = 0; /* -K a new signing key, -k its public key, -U a new callsign */
 
-    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:FvhRLf:x:l:p:A:M:P:d:GKkU")) != -1) {
+    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:FvhRLf:x:l:p:A:M:P:d:GKkUn:")) != -1) {
         switch (c) {
         case 'o': {
             float re = 0, im = 0;
@@ -1889,6 +1897,7 @@ int main(int argc, char **argv)
         case 'R': rad.on = true; break;
         case 'L': cal = true; break;
         case 'f': rad.freq = (uint32_t)strtoul(optarg, NULL, 10); break;
+        case 'n': atomic_store(&nr_mode, atoi(optarg)); break; /* 2: noise reduction, microphone */
         case 'x': rad.ppm = (float)atof(optarg); break;
         case 'l': rad.lna = atoi(optarg); break;
         case 'p': rad.pga = atoi(optarg); break;
