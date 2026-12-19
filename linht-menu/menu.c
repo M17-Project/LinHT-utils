@@ -2148,10 +2148,13 @@ static void say(const char *s)
 static void header(const char *title)
 {
     char clk[12], b[8];
-    time_t t = time(NULL);
+    struct timespec now;
     struct tm tm;
 
-    localtime_r(&t, &tm);
+    /* not time(): it can be some ms behind, and right after the start of a
+     * second, when this is drawn, it would still say the one before */
+    clock_gettime(CLOCK_REALTIME, &now);
+    localtime_r(&now.tv_sec, &tm);
     /* with seconds in the main menu, next to a callsign of up to 8 characters */
     strftime(clk, sizeof(clk), scr == S_MAIN && strlen(title) < 9 ? "%H:%M:%S" : "%H:%M", &tm);
     rect(0, 0, W, 12, C_BAR);
