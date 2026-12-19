@@ -135,7 +135,10 @@ picture, so they can be tested on a PC without raylib.
   `racer_snd.c`). 4 and 6 or left and right steer, 8 or down brakes, the kart
   accelerates by itself. Coins are ammunition, four at most: 2 or up fires a
   QRM shell (2 coins), 5 the flashlight of a Baofeng (1 coin), PTT the turbo
-  with its cloud (4 coins). PTT transmits nothing here. `#` switches the music
+  with its cloud (4 coins). Up and down choose the level next to the driver: QRP
+  (easy), QSO, CONTEST and PILE-UP. On the last two the others attack more and
+  block, the weapons cost more, and there are oil spills, QRM (noise in the
+  picture), QSB (it fades) and wild ionosondes, in PILE-UP the Woodpecker too. PTT transmits nothing here. `#` switches the music
   of the title off. The title left alone for 8 s starts a demo race. The best
   times are in `/var/lib/linht/racer-best`. `dev/racer_assets.py` makes the
   pictures. The title picture (`assets/racer-title.png`) is by OE3ANC.

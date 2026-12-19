@@ -128,6 +128,9 @@ void racer_synth(short *out, int n)
     if (news(&rs.click, &s3)) t3 = 0;
     if (news(&rs.win, &sw)) tw = 0;
     if (news(&rs.lose, &sl)) tl = 0;
+    static float pk, fd = 1, so, sph;
+    const bool sonde = atomic_load(&rs.sonde);
+    const bool peck = atomic_load(&rs.pecker), fade = atomic_load(&rs.fade);
     const bool eng = atomic_load(&rs.engine), still = atomic_load(&rs.quiet);
     const float vt = (float)atomic_load(&rs.v), st_ = fminf(1, fmaxf(0, (atomic_load(&rs.slip) - 17) / 18.0f)) * (vt > 70);
     const float qt = atomic_load(&rs.qrm) ? 1 : 0;
@@ -167,6 +170,20 @@ void racer_synth(short *out, int n)
                 w2 -= floorf(w2);
                 s += q * (nl * 0.20f + sinf(PI2 * w1) * 0.09f);
             }
+        }
+        fd += ((fade ? 0.12f : 1) - fd) * 0.00006f;
+        s *= fd;
+        pk = peck ? pk + dt : 0; /* 10 pulses a second, as Duga did it */
+        if (peck) {
+            const float p = fmodf(pk, 0.1f);
+            s += (sinf(PI2 * 420 * p) * 0.55f + rnd1() * 0.35f) * expf(-160 * p);
+        }
+        so = sonde ? so + dt : 0;
+        if (sonde) { /* a chirp a second, up through the receiver's filter */
+            const float p = fmodf(so, 1);
+            sph += (250 + 3100 * p) * dt;
+            sph -= floorf(sph);
+            s += sinf(PI2 * sph) * 0.30f * fminf(1, p * 20) * fminf(1, (1 - p) * 8) + rnd1() * 0.03f;
         }
         /* one coin: two notes up, all four: a small run */
         if (tc < 0.35f) {

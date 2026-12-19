@@ -13,14 +13,14 @@
 struct racer_held { /* held down right now */
     bool left, right, brake, fire;
 };
-enum racer_press { RP_ENT, RP_ESC, RP_LEFT, RP_RIGHT, RP_MUSIC, RP_SHELL, RP_LIGHT };
+enum racer_press { RP_ENT, RP_ESC, RP_LEFT, RP_RIGHT, RP_MUSIC, RP_SHELL, RP_LIGHT, RP_DOWN };
 
 void racer_start(void);
 /* one press of a key, false: leave */
 bool racer_press(enum racer_press k);
 /* dt seconds on, then the next frame, 160 x 128 */
 void racer_frame(double dt, const struct racer_held *h, struct r3_rgb *fb);
-/* a race is on: the display stays lit */
+/* the display stays lit: always while the game is open */
 bool racer_awake(void);
 void racer_stop(void);
 

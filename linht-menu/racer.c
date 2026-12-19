@@ -40,9 +40,6 @@
 #define ROAD 40.0f  /* half of its width */
 #define KERB 46.0f
 #define LAPS 3
-#ifndef AI_FAIR
-#define AI_FAIR 0.86f /* how fast the others are, 1: as the player */
-#endif
 #define DEMO_S 8 /* the title alone for so long: a race without a player */
 #define PAN 754 /* the panorama: 360 degrees */
 
@@ -87,15 +84,25 @@ static void shade(int x, int y, int w, int h, float f)
             fb[j * W + i] = mix(fb[j * W + i], col(8, 12, 30), f);
 }
 
+/* the arrow keys, as in menu.c: \1 up, \2 down, \3 left, \4 right */
+static const unsigned char arrows[4][FU_FONT_H] = {
+    { 0, 0, 0, 0, 0x20, 0x70, 0x70, 0xf8, 0xf8 },
+    { 0, 0, 0, 0, 0xf8, 0xf8, 0x70, 0x70, 0x20 },
+    { 0, 0, 0, 0x10, 0x30, 0x70, 0xf0, 0x70, 0x30, 0x10 },
+    { 0, 0, 0, 0x40, 0x60, 0x70, 0x78, 0x70, 0x60, 0x40 },
+};
+
 static void glyphs(int x, int y, int s, rgb c, const char *t)
 {
     for (; *t; t++, x += FU_FONT_W * s) {
         int ch = (unsigned char)*t;
-        if (ch < FU_FONT_FIRST || ch >= FU_FONT_FIRST + FU_FONT_COUNT)
+        const bool arrow = ch >= 1 && ch <= 4;
+        if (!arrow && (ch < FU_FONT_FIRST || ch >= FU_FONT_FIRST + FU_FONT_COUNT))
             ch = '?';
+        const unsigned char *g = arrow ? arrows[ch - 1] : fu_font6x12[ch - FU_FONT_FIRST];
         for (int r = 0; r < FU_FONT_H; r++)
             for (int k = 0; k < FU_FONT_W; k++)
-                if (fu_font6x12[ch - FU_FONT_FIRST][r] & (0x80 >> k))
+                if (g[r] & (0x80 >> k))
                     box(x + k * s, y + r * s, s, s, c);
     }
 }
@@ -495,6 +502,36 @@ static const struct {
     { "Field Day", 148, 1.35f, 2.10f, 0.64f, { 3, 5, 5 } },
 };
 
+/* the levels. Everything that makes it harder is here */
+#define LEVELS 4
+static const struct {
+    const char *name, *about;
+    float fair;             /* how fast the others are, 1: as the player */
+    float mean;             /* how often they attack */
+    int shell, light;       /* coins */
+    int oil;                /* spills on the road */
+    float gap;              /* seconds from one disturbance to the next, 0: none */
+    int kinds;              /* how many of EV_ */
+    bool block;             /* they get in the way of who wants to pass */
+} lev[LEVELS] = {
+    { "QRP", "QRP: take it easy", 0.80f, 0.3f, 2, 1, 0, 0, 0, false },
+    { "QSO", "QSO: the normal race", 0.86f, 1, 2, 1, 0, 0, 0, false },
+    { "CONTEST", "CONTEST: oil, QRM, QSB", 0.91f, 2.2f, 3, 2, 5, 13, 3, true },
+    { "PILE-UP", "PILE-UP: good luck, OM", 0.97f, 4, 3, 2, 9, 7, 4, true },
+};
+static int level = 1;
+
+/* what comes over the band: noise in the picture, fading, an ionosonde, the
+ * Woodpecker */
+enum { EV_QRM, EV_QSB, EV_SONDE, EV_PECKER };
+static int ev;
+static float ev_t, ev_len, ev_next; /* left of it, all of it, until the next one */
+
+#define OILS 10
+static struct {
+    float x, y, move; /* seconds until it is somewhere else */
+} oil[OILS];
+
 struct kart {
     int d; /* the driver */
     bool ai;
@@ -502,6 +539,7 @@ struct kart {
     int at, lap; /* the nearest point of the track, laps done, -1 before the line */
     int coins;
     float turbo, puff, dizzy, lost, lane;
+    float slide, way; /* on oil, and to which side it turns */
     float spin, blind, light; /* hit by a shell, blinded, the own flashlight is on */
     double lap_t, best, end; /* end: the time of its race, 0 not there yet */
 };
@@ -520,11 +558,9 @@ static struct {
 } puff[PUFFS];
 static int puff_at;
 
-/* Andy's ideas: a QRM shell (2 coins) flies along the road and takes the next
- * one in front, the flashlight of a Baofeng (1 coin) blinds who is close ahead */
+/* Andy's ideas: a QRM shell flies along the road and takes the next
+ * one in front, the flashlight of a Baofeng blinds who is close ahead */
 #define SHELLS 6
-#define SHELL_COINS 2
-#define LIGHT_COINS 1
 static struct {
     float x, y, a, life, age;
     int by, at;
@@ -535,11 +571,14 @@ static enum { R_TITLE, R_CHOICE, R_COUNT, R_RACE, R_PAUSE, R_END } st;
 static int me; /* the driver of the player */
 static bool demo; /* nobody plays: the title was left alone */
 static double demo_at;
+static int was_me, was_level; /* what the player had chosen, during the demo */
 static double clk, race_t;
 static float cam, shake;
-static double best_lap, best_race;
+static struct {
+    double lap, race;
+} rec[LEVELS];
 static bool new_lap, new_race;
-static char say[24];
+static char say[28];
 static double say_to;
 
 static void tell(const char *s, double t)
@@ -548,25 +587,51 @@ static void tell(const char *s, double t)
     say_to = clk + t;
 }
 
+static void need(int n)
+{
+    char t[16];
+
+    snprintf(t, sizeof(t), n == 1 ? "%d COIN" : "%d COINS", n);
+    tell(t, 0.6);
+}
+
 static void best_load(void)
 {
     FILE *f = fopen(RACER_BEST, "r");
+    char l[80];
+    int n, a, b;
+    double x, y;
 
-    best_lap = best_race = 0;
+    memset(rec, 0, sizeof(rec));
     if (!f)
         return;
-    if (fscanf(f, "lap %lf race %lf", &best_lap, &best_race) != 2)
-        best_lap = best_race = 0;
+    while (fgets(l, sizeof(l), f)) {
+        if (sscanf(l, "level %d lap %lf race %lf", &n, &x, &y) == 3 && n >= 0 && n < LEVELS) {
+            rec[n].lap = x;
+            rec[n].race = y;
+        } else if (sscanf(l, "last %d %d", &a, &b) == 2 && a >= 0 && a < LEVELS && b >= 0 && b < 3) {
+            level = a;
+            me = b;
+        } else if (sscanf(l, "lap %lf", &x) == 1) { /* from before there were levels */
+            rec[1].lap = x;
+        } else if (sscanf(l, "race %lf", &x) == 1) {
+            rec[1].race = x;
+        }
+    }
     fclose(f);
 }
 
 static void best_save(void)
 {
     FILE *f = fopen(RACER_BEST ".tmp", "w");
+    bool ok = f != NULL;
 
     if (!f)
         return;
-    const bool ok = fprintf(f, "lap %.2f\nrace %.2f\n", best_lap, best_race) > 0;
+    for (int n = 0; n < LEVELS; n++)
+        if (rec[n].lap > 0)
+            ok &= fprintf(f, "level %d lap %.2f race %.2f\n", n, rec[n].lap, rec[n].race) > 0;
+    ok &= fprintf(f, "last %d %d\n", level, me) > 0;
     if (fclose(f) == 0 && ok)
         rename(RACER_BEST ".tmp", RACER_BEST);
 }
@@ -627,11 +692,31 @@ static void things_make(void)
     }
 }
 
+/* a spill somewhere on the road, not at the start and not under a kart */
+static void oil_put(int j)
+{
+    for (int n = 0; n < 40; n++) {
+        const int i = 45 + (int)(frand() * (tn - 90));
+        const float o = (frand() - 0.5f) * 56;
+        const float x = tr[i].x + cosf(tr[i].a + PI / 2) * o, y = tr[i].y + sinf(tr[i].a + PI / 2) * o;
+        bool ok = true;
+        for (int q = 0; q < 3; q++)
+            ok &= hypotf(k[q].x - x, k[q].y - y) > 260;
+        if (!ok)
+            continue;
+        oil[j].x = x;
+        oil[j].y = y;
+        break;
+    }
+    oil[j].move = 14 + 16 * frand();
+}
+
 static void race_begin(void)
 {
     static const int back[3] = { 24, 8, 14 }, side[3] = { 0, -20, 20 };
 
     memset(k, 0, sizeof(k));
+    k[0].slide = k[1].slide = k[2].slide = -1;
     memset(puff, 0, sizeof(puff));
     memset(shell, 0, sizeof(shell));
     for (int i = 0; i < 3; i++) {
@@ -647,6 +732,12 @@ static void race_begin(void)
     }
     for (int i = 0; i < coins; i++)
         coin[i].gone = 0;
+    seed ^= (uint32_t)(clk * 1000) * 2654435761u; /* another race each time */
+    seed |= 1;
+    for (int i = 0; i < lev[level].oil; i++)
+        oil_put(i);
+    ev_t = 0;
+    ev_next = lev[level].gap * (0.8f + 0.5f * frand());
     cam = k[0].a;
     new_lap = new_race = false;
     race_t = -3.4;
@@ -689,7 +780,7 @@ static bool shoot(int i)
 {
     struct kart *q = &k[i];
 
-    if (q->coins < SHELL_COINS || q->spin > 0)
+    if (q->coins < lev[level].shell || q->spin > 0)
         return false;
     for (int j = 0; j < SHELLS; j++)
         if (shell[j].life <= 0) {
@@ -700,7 +791,7 @@ static bool shoot(int i)
             shell[j].at = q->at;
             shell[j].life = 4;
             shell[j].age = 0;
-            q->coins -= SHELL_COINS;
+            q->coins -= lev[level].shell;
             atomic_fetch_add(&rs.shot, 1);
             return true;
         }
@@ -726,9 +817,9 @@ static bool flash(int i)
 {
     struct kart *q = &k[i];
 
-    if (q->coins < LIGHT_COINS || q->light > 0 || q->spin > 0)
+    if (q->coins < lev[level].light || q->light > 0 || q->spin > 0)
         return false;
-    q->coins -= LIGHT_COINS;
+    q->coins -= lev[level].light;
     q->light = 0.45f;
     atomic_fetch_add(&rs.click, 1);
     for (int j = 0; j < 3; j++)
@@ -834,7 +925,15 @@ static void kart_step(int i, const struct racer_held *h, float dt)
     } else {
         const int ahead = 9 + (int)(q->v * 0.085f);
         const int t = ti(q->at + ahead);
-        const float lane = q->lane + 8 * sinf(q->at * 0.02f + i * 2);
+        float lane = q->lane + 8 * sinf(q->at * 0.02f + i * 2);
+        if (lev[level].block && i) { /* in front of the player: in the way */
+            const float dx = k[0].x - q->x, dy = k[0].y - q->y, d = hypotf(dx, dy);
+            if (d < 120 && cosf(q->a) * dx + sinf(q->a) * dy < 0) {
+                const int p = k[0].at;
+                lane = (k[0].y - tr[p].y) * cosf(tr[p].a) - (k[0].x - tr[p].x) * sinf(tr[p].a);
+                lane = fmaxf(-28, fminf(28, lane));
+            }
+        }
         const float gx = tr[t].x + cosf(tr[t].a + PI / 2) * lane, gy = tr[t].y + sinf(tr[t].a + PI / 2) * lane;
         const float e = wrap(atan2f(gy - q->y, gx - q->x) - q->va);
         steer = e * 4 > 1 ? 1 : e * 4 < -1 ? -1 : e * 4;
@@ -843,14 +942,14 @@ static void kart_step(int i, const struct racer_held *h, float dt)
         /* not faster than fair: a little help for who is behind */
         const float gap = (progress(&k[0]) - progress(q)) / tn;
         if (i)
-            fac = AI_FAIR + fmaxf(-0.045f, fminf(0.04f, gap * 0.35f));
+            fac = lev[level].fair + fmaxf(-0.045f, fminf(0.04f, gap * 0.35f));
     }
 
     /* the others, and the demo, use them when somebody is in front */
     if (q->ai && q->end <= 0 && race_t > 4) {
-        if (q->coins >= SHELL_COINS && frand() < 0.35f * dt && in_front(i, 260, 0.6f) >= 0)
+        if (q->coins >= lev[level].shell && frand() < 0.35f * lev[level].mean * dt && in_front(i, 260, 0.6f) >= 0)
             shoot(i);
-        else if (q->coins >= LIGHT_COINS && frand() < 0.30f * dt && in_front(i, 110, 0.35f) >= 0)
+        else if (q->coins >= lev[level].light && frand() < 0.30f * lev[level].mean * dt && in_front(i, 110, 0.35f) >= 0)
             flash(i);
     }
     q->light -= dt;
@@ -861,6 +960,14 @@ static void kart_step(int i, const struct racer_held *h, float dt)
             brake = q->v > 85;
         }
     }
+    for (int j = 0; j < lev[level].oil; j++)
+        if (q->slide <= -0.6f && q->v > 40 && hypotf(q->x - oil[j].x, q->y - oil[j].y) < 13) {
+            q->slide = 0.8f;
+            q->way = q->steer > 0.1f ? 1 : q->steer < -0.1f ? -1 : frand() < 0.5f ? 1 : -1;
+            if (!i)
+                tell("OIL!", 0.8);
+        }
+    q->slide = fmaxf(-1, q->slide - dt);
     if (q->spin > 0) {
         q->spin -= dt;
         steer = 0;
@@ -897,8 +1004,10 @@ static void kart_step(int i, const struct racer_held *h, float dt)
         q->v = 0;
     q->steer += (steer - q->steer) * fminf(1, dt * 8);
     q->a += q->steer * drv[q->d].turn * fminf(1, q->v / 55) * (q->turbo > 0 ? 0.85f : 1) * dt;
+    if (q->slide > 0) /* the nose turns away, the kart goes on as it was */
+        q->a += q->way * 2.1f * q->slide * dt;
     const float slip = wrap(q->a - q->va);
-    q->va += slip * fminf(1, dt * 6.5f);
+    q->va += slip * fminf(1, dt * (q->slide > 0 ? 0.9f : 6.5f));
     q->v *= 1 - slip * slip * 0.45f * dt;
     q->x += cosf(q->va) * q->v * dt;
     q->y += sinf(q->va) * q->v * dt;
@@ -934,8 +1043,8 @@ static void kart_step(int i, const struct racer_held *h, float dt)
         }
     }
 
-    /* far away from the road for a while: back onto it */
-    q->lost = bd > 105 ? q->lost + dt : 0;
+    /* far away from the road, or stuck beside it, for a while: back onto it */
+    q->lost = bd > 105 || (bd > KERB && q->v < 36 && q->spin <= 0 && st == R_RACE && !brake) ? q->lost + dt : 0;
     if (q->lost > 1.2f) {
         q->x = tr[q->at].x;
         q->y = tr[q->at].y;
@@ -1005,6 +1114,20 @@ static void step(const struct racer_held *h, float dt)
     for (int j = 0; j < coins; j++)
         coin[j].gone -= dt;
     shake -= dt;
+    for (int j = 0; j < lev[level].oil; j++)
+        if ((oil[j].move -= dt) < 0 && hypotf(k[0].x - oil[j].x, k[0].y - oil[j].y) > 260)
+            oil_put(j);
+    if (st == R_RACE && lev[level].gap > 0) {
+        ev_t -= dt;
+        if (ev_t <= 0 && (ev_next -= dt) <= 0) {
+            ev = (int)(frand() * lev[level].kinds);
+            ev_t = ev_len = ev == EV_QSB ? 5 : 3;
+            ev_next = lev[level].gap * (0.7f + 0.6f * frand());
+            tell(ev == EV_QRM ? "QRM" : ev == EV_QSB ? "QSB" : ev == EV_SONDE ? "A wild IONOSONDE appeared!" : "WOODPECKER", ev == EV_SONDE ? 1.6 : 0.9);
+        }
+    } else {
+        ev_t = 0;
+    }
     cam += wrap(k[0].va * 0.45f + (k[0].va + wrap(k[0].a - k[0].va)) * 0.55f - cam) * fminf(1, dt * 7);
     if (st == R_RACE && k[0].end > 0) {
         st = R_END;
@@ -1012,12 +1135,12 @@ static void step(const struct racer_held *h, float dt)
         atomic_fetch_add(place(0) == 1 ? &rs.win : &rs.lose, 1);
         if (demo)
             return; /* no records */
-        new_lap = best_lap <= 0 || k[0].best < best_lap;
-        new_race = best_race <= 0 || k[0].end < best_race;
+        new_lap = rec[level].lap <= 0 || k[0].best < rec[level].lap;
+        new_race = rec[level].race <= 0 || k[0].end < rec[level].race;
         if (new_lap)
-            best_lap = k[0].best;
+            rec[level].lap = k[0].best;
         if (new_race)
-            best_race = k[0].end;
+            rec[level].race = k[0].end;
         if (new_lap || new_race)
             best_save();
     }
@@ -1171,7 +1294,7 @@ static void world_draw(void)
         }
     }
 
-    static struct item it[THINGS + COINS + PUFFS + SHELLS + 4];
+    static struct item it[THINGS + COINS + PUFFS + SHELLS + OILS + 4];
     int n = 0;
 #define SEE(px, py, w, j)                                                                 \
     do {                                                                                  \
@@ -1194,9 +1317,31 @@ static void world_draw(void)
         if (shell[i].life > 0)
             SEE(shell[i].x, shell[i].y, 4, i);
     SEE(tr[0].x, tr[0].y, 5, 0);
+    for (int i = 0; i < lev[level].oil; i++) { /* flat on the road: below everything else */
+        const int n0 = n;
+        SEE(oil[i].x, oil[i].y, 6, i);
+        if (n > n0)
+            it[n0].z += 2000;
+    }
     qsort(it, (size_t)n, sizeof(it[0]), far_first);
     for (int j = 0; j < n; j++) {
         const struct item *q = &it[j];
+        if (q->what == 6) { /* dark, with the colours of a thin film */
+            const float z = q->z - 2000, rx_ = 14 * q->s, ry_ = fmaxf(0.8f, 14 * q->s * CAM_H / z);
+            for (int y = (int)(q->y - ry_); y <= (int)(q->y + ry_); y++)
+                for (int x = (int)(q->x - rx_); x <= (int)(q->x + rx_); x++) {
+                    if (x < 0 || y < 0 || x >= W || y >= H)
+                        continue;
+                    const float dx = (x + 0.5f - q->x) / rx_, dy = (y + 0.5f - q->y) / ry_, w = atan2f(dy, dx);
+                    const float e = 0.80f + 0.12f * sinf(3 * w + q->i) + 0.08f * sinf(5 * w - q->i * 2), d = sqrtf(dx * dx + dy * dy) / e;
+                    if (d >= 1)
+                        continue;
+                    const float h = d * 9 + dx * 2 + q->i, gl = fmaxf(0, 1 - fabsf(d - 0.62f) * 4) * 0.55f;
+                    const rgb film = col((int)(128 + 110 * sinf(h)), (int)(110 + 100 * sinf(h + 2.1f)), (int)(150 + 105 * sinf(h + 4.2f)));
+                    fb[y * W + x] = mix(fb[y * W + x], mix(col(14, 12, 22), film, gl), fminf(1, (1 - d) * 5) * 0.93f);
+                }
+            continue;
+        }
         fog = fminf(0.75f, fmaxf(0, (q->z - 280) / 950));
         if (q->what == 5) {
             const float nx = cosf(tr[0].a + PI / 2) * 52, ny = sinf(tr[0].a + PI / 2) * 52;
@@ -1254,6 +1399,66 @@ static void world_draw(void)
                     const float w = (float)clk * 9 + b * 2.1f;
                     box((int)(q->x + cosf(w) * 11 * q->s), (int)(q->y - 27 * q->s + sinf(w) * 3 * q->s), 2, 2, col(255, 240, 90));
                 }
+        }
+    }
+}
+
+/* noise, fading and the radar, over the world but not over the numbers */
+static void band(void)
+{
+    if (ev_t <= 0)
+        return;
+    const float in = fminf(1, fminf(ev_t, ev_len - ev_t) * 2.5f);
+    if (ev == EV_QSB) {
+        const float f = 1 - 0.86f * in * (0.72f + 0.28f * sinf((ev_len - ev_t) * 5));
+        for (int i = 0; i < W * H; i++)
+            fb[i] = col((int)(fb[i].r * f), (int)(fb[i].g * f), (int)(fb[i].b * f));
+        return;
+    }
+    if (ev == EV_SONDE) { /* a sweep a second, its ionogram stays for a moment */
+        const float at = fmodf(ev_len - ev_t, 1) * (W + 60) - 10;
+        for (int y = 0; y < H; y++) {
+            rgb row[W];
+            memcpy(row, &fb[y * W], sizeof(row));
+            for (int x = 0; x < W; x++) {
+                const float d = at - x; /* so long ago, in pixels */
+                const int off = fabsf(d) < 12 ? (int)((12 - fabsf(d)) * (hash2(y / 2, (int)(clk * 30)) - 0.5f) * 2.2f) : 0;
+                const int q = x + off;
+                rgb c = row[q < 0 ? 0 : q >= W ? W - 1 : q];
+                if (d >= 0) {
+                    /* bright things as echoes, and a trace that goes up to the critical frequency */
+                    const int l = (c.r + 2 * c.g + c.b) / 4;
+                    const float u = x / (float)W, h = 92 - 46 * u * u - 18 / (1.06f - u), e = fabsf(y - h);
+                    rgb g = col(l / 6, l * 5 / 8 + 14, l / 4);
+                    if (e < 3 && u < 0.93f)
+                        g = mix(col(230, 255, 90), g, e / 3);
+                    c = mix(c, g, 0.92f * expf(-d / 55));
+                }
+                if (fabsf(d) < 2.5f)
+                    c = mix(col(235, 255, 225), c, fabsf(d) / 3);
+                fb[y * W + x] = c;
+            }
+        }
+        return;
+    }
+    const bool peck = ev == EV_PECKER;
+    const float on = peck ? (fmodf(ev_len - ev_t, 0.1f) < 0.045f ? in : 0) : in; /* 10 Hz */
+    for (int y = 0; y < H; y++) {
+        rgb row[W];
+        const int t = (int)(clk * 30);
+        const float wave = sinf(y * 0.09f + (float)clk * 7) * sinf(y * 0.031f - (float)clk * 3);
+        const int off = (int)(on * (peck ? 13 * (hash2(y / 9, t) - 0.5f) : 9 * wave + 5 * (hash2(y / 3, t) - 0.5f)));
+        const float much = on * (peck ? 0.30f : 0.20f + 0.34f * fabsf(wave));
+        memcpy(row, &fb[y * W], sizeof(row));
+        for (int x = 0; x < W; x++) {
+            const int q = x + off;
+            rgb c = row[q < 0 ? 0 : q >= W ? W - 1 : q];
+            frand();
+            if ((seed >> 8 & 1023) < much * 1024) {
+                const int g = (int)(seed >> 20 & 255);
+                c = mix(c, col(g, g, g), 0.85f);
+            }
+            fb[y * W + x] = c;
         }
     }
 }
@@ -1332,7 +1537,7 @@ static void hud(void)
         if (fmod(clk, 1.2) < 0.8)
             cstr(40, 1, white, "DEMO - PRESS A KEY");
     } else if (clk < say_to && st == R_RACE) {
-        cstr(34, 2, gold, say);
+        cstr(strlen(say) > 13 ? 40 : 34, strlen(say) > 13 ? 1 : 2, gold, say);
     } else if (st == R_RACE && fabsf(wrap(k[0].va - tr[k[0].at].a)) > 2.0f && k[0].v > 30) {
         cstr(34, 2, col(255, 80, 70), "WRONG WAY");
     }
@@ -1351,8 +1556,8 @@ static void choice_draw(void)
     for (int y = -5; y <= 5; y++)
         shade(46 - 34 + y * y / 2, 80 + y, 68 - y * y, 1, 0.4f);
     sprite(S_KART + me * KART_ANGLES + (int)(clk * 0.29 * KART_ANGLES) % KART_ANGLES, 36, 57.5f, 46, 80, 1);
-    str(1, 50, 1, white, "<");
-    str(153, 50, 1, white, ">");
+    str(1, 50, 1, white, "\3");
+    str(153, 50, 1, white, "\4");
     const int m = atomic_load(&made);
     cstr(91, 1, gold, m == 2 ? drv[me].name : m == 3 ? "not enough memory" : "building the track");
     for (int i = 0; i < 3; i++) {
@@ -1361,7 +1566,11 @@ static void choice_draw(void)
             box(121 + 6 * j, 29 + 18 * i, 5, 7, j < drv[me].bar[i] ? col(255, 190, 40) : col(40, 50, 90));
     }
     box(0, 106, W, 22, col(16, 18, 40));
-    cstr(105, 1, white, "4 6 steer  8 brake");
+    str(88, 77, 1, white, "\1\2");
+    str(103, 77, 1, level < 2 ? col(120, 240, 130) : level == 2 ? col(255, 170, 40) : col(255, 90, 80), lev[level].name);
+    char c[40];
+    snprintf(c, sizeof(c), "coins: %d      %d       4", lev[level].shell, lev[level].light);
+    cstr(105, 1, fmod(clk, 6) < 3 ? gold : white, fmod(clk, 6) < 3 ? lev[level].about : fmod(clk, 6) < 4.5 ? "4 6 steer  8 brake" : c);
     cstr(116, 1, white, "2 shell 5 light PTT turbo");
 }
 
@@ -1385,14 +1594,15 @@ static void end_draw(void)
             str(14, 34 + 12 * p, 1, i ? dim : white, s);
         }
     time_str(t, sizeof(t), k[0].best);
-    snprintf(s, sizeof(s), "lap %s%s", t, new_lap ? " record!" : "");
+    snprintf(s, sizeof(s), "lap %s%s", t, new_lap && !demo ? " record!" : "");
     str(14, 85, 1, new_lap ? good : dim, s);
-    if (!new_lap && best_lap > 0) {
-        time_str(t, sizeof(t), best_lap);
+    if (!new_lap && rec[level].lap > 0) {
+        time_str(t, sizeof(t), rec[level].lap);
         snprintf(s, sizeof(s), "best %s", t);
         str(14 + 6 * 13, 85, 1, dim, s);
     }
     cstr(100, 1, white, "ENT again  ESC leave");
+    cstr(112, 1, gold, lev[level].name);
 }
 
 /* what the sound needs to know, once a frame */
@@ -1404,11 +1614,22 @@ static void sound(void)
     atomic_store(&rs.engine, race);
     atomic_store(&rs.v, (int)k[0].v);
     atomic_store(&rs.slip, race ? (int)(fabsf(wrap(k[0].a - k[0].va)) * 100) : 0);
-    atomic_store(&rs.qrm, st == R_RACE && (k[0].dizzy > 0 || k[0].spin > 0));
+    atomic_store(&rs.qrm, st == R_RACE && (k[0].dizzy > 0 || k[0].spin > 0 || (ev_t > 0 && ev == EV_QRM)));
+    atomic_store(&rs.pecker, st == R_RACE && ev_t > 0 && ev == EV_PECKER);
+    atomic_store(&rs.sonde, st == R_RACE && ev_t > 0 && ev == EV_SONDE);
+    atomic_store(&rs.fade, st == R_RACE && ev_t > 0 && ev == EV_QSB);
     atomic_store(&rs.music, st == R_TITLE || st == R_CHOICE ? 1 : 0); /* none in the race, it was too much */
 }
 
 /* ---- for the menu ------------------------------------------------------------------------ */
+
+static void demo_end(void)
+{
+    demo = false;
+    st = R_TITLE;
+    me = was_me;
+    level = was_level;
+}
 
 void racer_start(void)
 {
@@ -1430,12 +1651,14 @@ void racer_start(void)
 
 void racer_stop(void)
 {
+    if (demo)
+        demo_end();
     racer_snd_stop();
 }
 
 bool racer_awake(void)
 {
-    return st == R_COUNT || st == R_RACE;
+    return true; /* as long as the game is open, also without a key */
 }
 
 bool racer_press(enum racer_press p)
@@ -1446,8 +1669,7 @@ bool racer_press(enum racer_press p)
     }
     demo_at = clk + DEMO_S;
     if (demo) { /* any key ends it */
-        demo = false;
-        st = R_TITLE;
+        demo_end();
         return true;
     }
     switch (st) {
@@ -1458,8 +1680,12 @@ bool racer_press(enum racer_press p)
     case R_CHOICE:
         if (p == RP_ESC)
             st = R_TITLE;
-        else if (p == RP_ENT && atomic_load(&made) == 2)
+        else if (p == RP_ENT && atomic_load(&made) == 2) {
+            best_save(); /* the driver and the level, for the next time */
             race_begin();
+        }
+        else if (p == RP_SHELL || p == RP_DOWN) /* up and down: the level */
+            level = (level + (p == RP_DOWN ? 1 : LEVELS - 1)) % LEVELS;
         else if (p == RP_LEFT || p == RP_RIGHT)
             me = (me + (p == RP_RIGHT ? 1 : 2)) % 3;
         return true;
@@ -1467,10 +1693,10 @@ bool racer_press(enum racer_press p)
     case R_RACE:
         if (p == RP_ESC)
             st = R_PAUSE;
-        if (st == R_RACE && p == RP_SHELL && !shoot(0) && k[0].coins < SHELL_COINS)
-            tell("2 COINS", 0.6);
-        if (st == R_RACE && p == RP_LIGHT && !flash(0) && k[0].coins < LIGHT_COINS)
-            tell("1 COIN", 0.6);
+        if (st == R_RACE && p == RP_SHELL && !shoot(0) && k[0].coins < lev[level].shell)
+            need(lev[level].shell);
+        if (st == R_RACE && p == RP_LIGHT && !flash(0) && k[0].coins < lev[level].light)
+            need(lev[level].light);
         return true;
     case R_PAUSE:
         if (p == RP_ENT)
@@ -1495,13 +1721,15 @@ void racer_frame(double dt, const struct racer_held *h, struct r3_rgb *out)
     clk += dt;
     sound();
     if (demo && st == R_END && clk > demo_at) {
-        st = R_TITLE;
-        demo = false;
+        demo_end();
         demo_at = clk + DEMO_S;
     }
     if (st == R_TITLE && clk > demo_at && atomic_load(&made) == 2) {
         demo = true;
-        me = (me + demos++) % 3; /* each time another one */
+        was_me = me;
+        was_level = level;
+        me = demos % 3; /* each time another one */
+        level = 1 + demos++ % 3;
         race_begin();
     }
     if (st == R_TITLE) {
@@ -1518,6 +1746,7 @@ void racer_frame(double dt, const struct racer_held *h, struct r3_rgb *out)
             step(h, 1 / 90.0f);
     world_draw();
     fog = 0;
+    band();
     lights();
     dither();
     if (st == R_END) {
@@ -1530,6 +1759,8 @@ void racer_frame(double dt, const struct racer_held *h, struct r3_rgb *out)
         cstr(44, 2, col(255, 214, 60), "PAUSE");
         cstr(72, 1, col(255, 255, 255), "ENT go on  ESC leave");
         cstr(86, 1, col(200, 210, 235), "2 shell 5 light PTT turbo");
-        cstr(98, 1, col(200, 210, 235), "2 coins  1 coin  4 coins");
+        char c[40];
+        snprintf(c, sizeof(c), "coins: %d      %d       4", lev[level].shell, lev[level].light);
+        cstr(98, 1, col(200, 210, 235), c);
     }
 }
