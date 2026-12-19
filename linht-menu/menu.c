@@ -2716,6 +2716,8 @@ static int su_nearest(const int *v, int n, int x)
     return best;
 }
 
+static int clock_res; /* Time from network. 1: it was set, -1: no answer, until Setup is opened again */
+
 static void setup_open(void)
 {
     char *t = read_file(SETTINGS_FILE), v[16];
@@ -2762,6 +2764,7 @@ static void setup_open(void)
     su.kbd0 = su.kbd;
     su.bright0 = su.bright;
     su.sel = 0;
+    clock_res = 0;
     free(g);
     free(d);
     free(k);
@@ -2922,8 +2925,10 @@ static void clock_poll(void)
     clock_p = NULL;
     if (n > 0 && sscanf(b, "%*s %lf s set", &ahead) == 1) {
         snprintf(t, sizeof(t), fabs(ahead) < 100 ? "clock set, was %+.2f s" : "clock set", ahead);
+        clock_res = 1;
         say(t);
     } else {
+        clock_res = -1;
         say("no time server");
     }
 }
@@ -3079,7 +3084,8 @@ static void draw_setup(void)
         su_row(SU_TSYNC, "Time from GNSS", su.tsync ? C_OK : C_DIM, "%s", su.tsync ? "on" : "off");
     else
         su_row(SU_TSYNC, "Time from GNSS", C_DIM, "--");
-    su_row(SU_CLOCK, "Time from network", clock_p ? C_WARN : C_DIM, "%s", clock_p ? "..." : "ENT");
+    su_row(SU_CLOCK, "Time from network", clock_p ? C_WARN : clock_res > 0 ? C_OK : clock_res ? C_BAD : C_DIM, "%s",
+           clock_p ? "asking" : clock_res > 0 ? "set" : clock_res ? "failed" : "ENT");
     su_row(SU_TZ, "Time zone", C_VAL, su.tz ? "UTC%+d" : "UTC", su.tz);
     su_row(SU_QTH, "QTH", su.loc[0] ? C_VAL : C_DIM, "%s", su.loc[0] ? su.loc : "not set");
     if (typing && su.sel == SU_ALT)

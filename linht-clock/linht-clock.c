@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <math.h>
 #include <netdb.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,6 +32,7 @@
 #define NTP_UNIX 2208988800u /* seconds from 1900 to 1970 */
 #define SAMPLES 4
 #define TIMEOUT_MS 1500
+#define LIMIT_S 8 /* for all of it: somebody waits for the answer */
 
 /* the observatory in Borowiec, the Central Office of Measures in Warsaw,
  * and NASK */
@@ -118,6 +120,17 @@ static bool ntp(const char *host, double *off, bool *no_net)
     return best < 1;
 }
 
+static void too_long(int s)
+{
+    static const char m[] = "linht-clock: no answer in time\n";
+
+    (void)s;
+    if (write(STDERR_FILENO, m, sizeof(m) - 1) < 0) {
+        /* nobody to tell */
+    }
+    _exit(2);
+}
+
 static int set(const char *from, double off, bool only_say)
 {
     const double t = now_s() - off;
@@ -150,7 +163,9 @@ int main(int argc, char **argv)
     int n = 0;
     double off;
 
-    setenv("RES_OPTIONS", "timeout:2 attempts:1", 0); /* DNS: not half a minute */
+    setenv("RES_OPTIONS", "timeout:1 attempts:1", 0); /* the DNS takes half a minute else */
+    signal(SIGALRM, too_long);
+    alarm(LIMIT_S);
     for (int i = 1; i < argc; i++) /* the options out of the way */
         if (!strcmp(argv[i], "-n"))
             only_say = true;
@@ -162,7 +177,6 @@ int main(int argc, char **argv)
         if (*argv[2] && !*e)
             return set("by hand", off, only_say);
     } else if (n >= 1 && !strcmp(argv[1], "ntp")) {
-        int lost = 0;
         bool no_net;
         const int m = n > 1 ? n - 1 : (int)(sizeof(servers) / sizeof(servers[0]));
         for (int i = 0; i < m; i++) {
@@ -170,8 +184,7 @@ int main(int argc, char **argv)
             if (ntp(h, &off, &no_net))
                 return set(h, off, only_say);
             fprintf(stderr, "linht-clock: no answer from %s\n", h);
-            lost = no_net ? lost + 1 : 0;
-            if (lost == 2) { /* without a network the others take long too */
+            if (no_net) { /* both name servers were asked: the others take as long */
                 fprintf(stderr, "linht-clock: no network\n");
                 break;
             }
