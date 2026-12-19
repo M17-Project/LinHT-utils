@@ -16,5 +16,7 @@ bool key_open(void);
 /* the next key press of the keypad, K_NONE when there is none.
  * Never blocks. The arrows repeat while held. */
 enum key key_read(void);
+/* is it held down now, as far as key_read() has read (arrows, digits, PTT) */
+bool key_held(enum key k);
 
 #endif

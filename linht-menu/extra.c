@@ -12,6 +12,7 @@
 #endif
 #include "extra.h"
 #include "font6x12.h"
+#include "racer.h"
 #include "render3d.h"
 
 #include <errno.h>
@@ -1170,6 +1171,7 @@ void extra_start(enum extra_app a)
     case X_SNAKE: snake_start(); break;
     case X_CPU: cpu_start(); break;
     case X_M33: m33_start(); break;
+    case X_RACER: racer_start(); break;
     case X_MEM: mem_start(); break;
     case X_STRESS: stress_start(); break;
     }
@@ -1181,6 +1183,7 @@ void extra_stop(void)
         score_save(0, B.score);
     if (app == X_SNAKE && game != G_OVER)
         score_save(1, N.score);
+    racer_stop();
     cm_kill();
     m33_stop();
     mem_stop();
@@ -1207,6 +1210,10 @@ bool extra_key(enum key k)
         }
         return true;
     }
+    if (app == X_RACER) /* steering and PTT are read as held keys */
+        return k == K_HASH ? racer_press(RP_MUSIC) : k == K_2 || k == K_UP ? racer_press(RP_SHELL)
+               : k == K_5 ? racer_press(RP_LIGHT) : k == K_ENT ? racer_press(RP_ENT) : k == K_ESC ? racer_press(RP_ESC)
+               : k == K_LEFT || k == K_4 ? racer_press(RP_LEFT) : k == K_RIGHT || k == K_6 ? racer_press(RP_RIGHT) : true;
     if (k == K_ESC)
         return false;
     if (app == X_CPU) {
@@ -1251,6 +1258,15 @@ const void *extra_frame(void)
     case X_SNAKE: snake_draw(); break;
     case X_CPU: cpu_draw(); break;
     case X_M33: m33_draw(); break;
+    case X_RACER: {
+        static double last;
+        const double t = mono_s();
+        const struct racer_held h = { key_held(K_LEFT) || key_held(K_4), key_held(K_RIGHT) || key_held(K_6),
+                                      key_held(K_DOWN) || key_held(K_8), key_held(K_PTT) };
+        racer_frame(t - last, &h, &fb[0][0]);
+        last = t;
+        break;
+    }
     case X_MEM: mem_draw(); break;
     case X_STRESS: stress_draw(); break;
     }
@@ -1264,5 +1280,5 @@ int extra_fps(void)
 
 bool extra_awake(void)
 {
-    return app == X_CPU ? C.stage < 2 : app == X_M33 ? !atomic_load(&K.done) : app == X_MEM ? atomic_load(&M.at) < M_N : app == X_STRESS ? T.on : game == G_RUN;
+    return app == X_CPU ? C.stage < 2 : app == X_M33 ? !atomic_load(&K.done) : app == X_RACER ? racer_awake() : app == X_MEM ? atomic_load(&M.at) < M_N : app == X_STRESS ? T.on : game == G_RUN;
 }

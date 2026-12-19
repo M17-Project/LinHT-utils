@@ -39,6 +39,8 @@ static int held = -1; /* the code of the arrow held down, -1 none */
 static enum key held_key;
 static double next_rep, held_since;
 
+static bool down[256];
+
 static enum key arrow(int code)
 {
     switch (code) {
@@ -76,6 +78,18 @@ bool key_open(void)
     return false;
 }
 
+bool key_held(enum key k)
+{
+    switch (k) {
+    case K_UP: return down[KEY_UP];
+    case K_DOWN: return down[KEY_DOWN];
+    case K_LEFT: return down[KEY_LEFT];
+    case K_RIGHT: return down[KEY_RIGHT];
+    case K_PTT: return down[KEY_P];
+    default: return k >= K_1 && k <= K_9 && down[KEY_1 + (k - K_1)];
+    }
+}
+
 enum key key_read(void)
 {
     struct input_event ev;
@@ -85,6 +99,8 @@ enum key key_read(void)
     while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type != EV_KEY)
             continue;
+        if (ev.code < 256 && ev.value != 2)
+            down[ev.code] = ev.value;
         if (ev.code == KEY_P && ev.value != 2)
             return ev.value ? K_PTT : K_PTT_UP;
         if (ev.code == KEY_O && ev.value != 2) { /* the button below PTT */
@@ -128,6 +144,7 @@ enum key key_read(void)
     if (errno != EAGAIN && errno != EINTR) {
         close(kfd);
         kfd = -1;
+        memset(down, 0, sizeof(down));
         held = -1;
         side_down = false;
         return K_NONE;

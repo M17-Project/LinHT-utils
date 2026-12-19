@@ -5240,7 +5240,7 @@ static const struct {
     { "APPS", 2, { { X_TONE, "Tone", "speaker" }, { X_PICS, "Pictures", "screenshots" } } },
     { "TESTS", 4, { { X_CPU, "CPU A55", "CoreMark" }, { X_M33, "CPU M33", "CoreMark" },
                     { X_MEM, "Memory", "RAM and eMMC" }, { X_STRESS, "Stress", "full load, 3D" } } },
-    { "GAMES", 3, { { X_BLOCKS, "Blocks", "fill the rows" }, { X_SNAKE, "Snake", "eat and grow" },
+    { "GAMES", 4, { { X_RACER, "FART Racer", "3 laps" }, { X_BLOCKS, "Blocks", "fill the rows" }, { X_SNAKE, "Snake", "eat and grow" },
                     { X_DOOM, "Doom", "3D" } } },
 };
 #define XPAGES (int)(sizeof(xpage) / sizeof(xpage[0]))

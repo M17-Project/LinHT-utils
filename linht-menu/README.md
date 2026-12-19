@@ -131,6 +131,14 @@ picture, so they can be tested on a PC without raylib.
   on any screen of the menu, the display blinks. They are PNG files in
   `/var/lib/linht/pictures`, other PNG files copied there are shown too. Left
   and right go through them, `#` deletes one after a question.
+- FART Racer: a kart race of three laps against two others (`racer.c`, sounds
+  `racer_snd.c`). 4 and 6 or left and right steer, 8 or down brakes, the kart
+  accelerates by itself. Coins are ammunition, four at most: 2 or up fires a
+  QRM shell (2 coins), 5 the flashlight of a Baofeng (1 coin), PTT the turbo
+  with its cloud (4 coins). PTT transmits nothing here. `#` switches the music
+  of the title off. The title left alone for 8 s starts a demo race. The best
+  times are in `/var/lib/linht/racer-best`. `dev/racer_assets.py` makes the
+  pictures, 7 ms a frame.
 - Blocks and Snake: the arrows, or 2 4 6 8 as a joypad. In Blocks up or 5
   turns, down is faster, ENT, 0 or PTT drops. ESC pauses, ESC again leaves.
   The best scores are in `/var/lib/linht/extra-scores`.
