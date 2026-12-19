@@ -10,7 +10,7 @@
 
 #include "keypad.h"
 
-enum extra_app { X_BLOCKS, X_SNAKE, X_CPU, X_MEM, X_STRESS };
+enum extra_app { X_BLOCKS, X_SNAKE, X_CPU, X_MEM, X_STRESS, X_M33 };
 
 void extra_start(enum extra_app a);
 void extra_stop(void);

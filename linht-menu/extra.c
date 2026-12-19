@@ -670,6 +670,183 @@ static void cpu_draw(void)
     str(2, 116, 1, DIM, C.stage < 2 ? "ESC stop" : "ENT again  ESC back");
 }
 
+/* ---- the Cortex-M33: CoreMark as its firmware (../coremark-m33) -------- */
+
+#define RPROC "/sys/class/remoteproc/remoteproc0/"
+#define TRACE "/sys/kernel/debug/remoteproc/remoteproc0/trace0"
+#define M33_FW "linht-coremark-m33.fw"
+#define M33_S 17.0 /* about that long at 250 MHz */
+
+static struct {
+    pthread_t thr;
+    bool on; /* the thread has to be joined */
+    atomic_bool stop, done;
+    double t0, res, mhz;
+    const char *why; /* no result. Written before done */
+} K;
+
+static bool sys_put(const char *path, const char *s)
+{
+    int f = open(path, O_WRONLY | O_CLOEXEC);
+    const bool ok = f >= 0 && write(f, s, strlen(s)) == (ssize_t)strlen(s);
+
+    if (f >= 0)
+        close(f);
+    return ok;
+}
+
+/* one read() from the start: the memory of the M33 wants aligned access */
+static bool sys_get(const char *path, char *s, size_t n)
+{
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    const ssize_t k = f >= 0 ? read(f, s, n - 1) : -1;
+
+    if (f >= 0)
+        close(f);
+    s[k > 0 ? k : 0] = '\0';
+    return k > 0;
+}
+
+/*
+ * The clock of the M33 (root 3 of the CCM) is 67 MHz here: the DMA of the SX1255
+ * samples runs on it too, and more takes more from the battery (see &edma1 in
+ * the device tree). For the test it gets what NXP gives it in each power mode
+ * (imx93-lpm), 250 or 200 MHz, then its old setting again. Returns that one,
+ * 0: nothing was changed. Bits 8 and 9: the source, 0 to 7: the divider - 1.
+ */
+static uint32_t m33_clock(uint32_t set)
+{
+    char mode[64];
+    uint32_t old = 0;
+    int f = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    volatile uint32_t *p = f < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0x44450000);
+
+    if (f >= 0)
+        close(f);
+    if (p == MAP_FAILED)
+        return 0;
+    volatile uint32_t *r = p + 0x180 / 4; /* [8]: the state, bit 28 busy */
+    if (!set && sys_get("/sys/devices/platform/imx93-lpm/mode", mode, sizeof(mode)))
+        set = strstr(mode, "in OD mode") ? 0x101 /* 500 MHz / 2 */ : strstr(mode, "in ND mode") ? 0x201 /* 400 / 2 */ : 0;
+    if (set && *r != set) {
+        old = *r;
+        /* the larger divider in between: never faster than both */
+        const uint32_t d = (old & 0xff) > (set & 0xff) ? old & 0xff : set & 0xff;
+        const uint32_t step[3] = { (old & ~0xffu) | d, (set & ~0xffu) | d, set };
+        for (int i = 0; i < 3; i++) {
+            *r = step[i];
+            for (int k = 0; k < 100000 && (r[8] & 1u << 28); k++)
+                ;
+        }
+    }
+    munmap((void *)p, 4096);
+    return old;
+}
+
+/* Linux waits 0.5 s in the start, so all of it is in a thread */
+static void *m33_main(void *arg)
+{
+    static char t[4096];
+    const char *r, *why = NULL;
+    uint32_t clk = 0;
+
+    (void)arg;
+    if (!sys_get(RPROC "state", t, sizeof(t))) {
+        why = "no access to the M33";
+    } else if (strncmp(t, "offline", 7)) {
+        /* FART can use it too. Ours is left over from a menu that ended */
+        sys_get(RPROC "firmware", t, sizeof(t));
+        if (strncmp(t, M33_FW, strlen(M33_FW)))
+            why = "the M33 is in use";
+        else
+            sys_put(RPROC "state", "stop");
+    }
+    if (!why && access("/lib/firmware/" M33_FW, R_OK))
+        why = "the firmware is missing";
+    if (!why)
+        clk = m33_clock(0);
+    if (!why && (!sys_put(RPROC "firmware", M33_FW) || !sys_put(RPROC "state", "start")))
+        why = "the M33 did not start";
+    if (!why) {
+        const double t0 = mono_s();
+        for (;;) {
+            sys_get(TRACE, t, sizeof(t));
+            if (strstr(t, "\nEnd") || strstr(t, "FAULT") || mono_s() - t0 > 90 || atomic_load(&K.stop))
+                break;
+            usleep(200000);
+        }
+        sys_put(RPROC "state", "stop");
+        /* "CoreMark 1.0 : 697.832998 / GCC..." only when the run was valid */
+        if ((r = strstr(t, "Clock kHz")) && (r = strchr(r, ':')))
+            K.mhz = atof(r + 1) / 1000;
+        if ((r = strstr(t, "CoreMark 1.0 : ")))
+            K.res = atof(r + 15);
+        else
+            why = "the test failed";
+    }
+    if (clk)
+        m33_clock(clk);
+    K.why = why;
+    atomic_store(&K.done, true);
+    return NULL;
+}
+
+static void m33_stop(void)
+{
+    if (K.on) {
+        atomic_store(&K.stop, true);
+        pthread_join(K.thr, NULL);
+    }
+    K.on = false;
+}
+
+static void m33_start(void)
+{
+    m33_stop();
+    K.res = K.mhz = 0;
+    K.why = NULL;
+    K.t0 = mono_s();
+    atomic_store(&K.stop, false);
+    atomic_store(&K.done, false);
+    K.on = pthread_create(&K.thr, NULL, m33_main, NULL) == 0;
+    if (!K.on) {
+        K.why = "the test failed";
+        atomic_store(&K.done, true);
+    }
+}
+
+static void m33_draw(void)
+{
+    const bool done = atomic_load(&K.done);
+    char s[32];
+
+    box(0, 0, DW, DH, BLACK3);
+    box(0, 0, DW, 12, BAR);
+    str(2, 0, 1, TXT, "CPU M33");
+    rstr(158, 0, DIM, "CoreMark");
+    str(4, 18, 1, DIM, "Cortex-M33, 1 core");
+    if (!done) {
+        const double f = (mono_s() - K.t0) / M33_S;
+        box(4, 33, 152, 12, LINE);
+        box(5, 34, (int)(150 * (f > 1 ? 1 : f)), 10, WARN);
+        str(4, 98, 1, DIM, "about 20 s");
+    } else if (K.why) {
+        str(4, 29, 2, LINE, "--");
+        str(4, 98, 1, BAD, K.why);
+    } else {
+        snprintf(s, sizeof(s), "%.0f", K.res);
+        str(4, 29, 2, VAL, s);
+        snprintf(s, sizeof(s), "at %.0f MHz", K.mhz);
+        str(4, 62, 1, TXT, s);
+        if (K.mhz > 0) {
+            snprintf(s, sizeof(s), "%.2f per MHz", K.res / K.mhz);
+            str(4, 76, 1, TXT, s);
+        }
+    }
+    box(0, 116, DW, 12, BAR);
+    str(2, 116, 1, DIM, done ? "ENT again  ESC back" : "ESC stop");
+}
+
 /* ---- RAM and eMMC ------------------------------------------------------ */
 
 #define MB (1 << 20)
@@ -992,6 +1169,7 @@ void extra_start(enum extra_app a)
     case X_BLOCKS: blocks_start(); break;
     case X_SNAKE: snake_start(); break;
     case X_CPU: cpu_start(); break;
+    case X_M33: m33_start(); break;
     case X_MEM: mem_start(); break;
     case X_STRESS: stress_start(); break;
     }
@@ -1004,6 +1182,7 @@ void extra_stop(void)
     if (app == X_SNAKE && game != G_OVER)
         score_save(1, N.score);
     cm_kill();
+    m33_stop();
     mem_stop();
     stress_end(NULL);
 }
@@ -1033,6 +1212,11 @@ bool extra_key(enum key k)
     if (app == X_CPU) {
         if (k == K_ENT && C.stage > 1)
             cpu_start();
+        return true;
+    }
+    if (app == X_M33) {
+        if (k == K_ENT && atomic_load(&K.done))
+            m33_start();
         return true;
     }
     if (app == X_MEM) {
@@ -1066,6 +1250,7 @@ const void *extra_frame(void)
     case X_BLOCKS: blocks_draw(); break;
     case X_SNAKE: snake_draw(); break;
     case X_CPU: cpu_draw(); break;
+    case X_M33: m33_draw(); break;
     case X_MEM: mem_draw(); break;
     case X_STRESS: stress_draw(); break;
     }
@@ -1074,10 +1259,10 @@ const void *extra_frame(void)
 
 int extra_fps(void)
 {
-    return app == X_CPU || app == X_MEM ? 4 : app == X_STRESS ? 60 : 30;
+    return app == X_CPU || app == X_MEM || app == X_M33 ? 4 : app == X_STRESS ? 60 : 30;
 }
 
 bool extra_awake(void)
 {
-    return app == X_CPU ? C.stage < 2 : app == X_MEM ? atomic_load(&M.at) < M_N : app == X_STRESS ? T.on : game == G_RUN;
+    return app == X_CPU ? C.stage < 2 : app == X_M33 ? !atomic_load(&K.done) : app == X_MEM ? atomic_load(&M.at) < M_N : app == X_STRESS ? T.on : game == G_RUN;
 }

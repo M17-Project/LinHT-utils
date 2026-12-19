@@ -140,6 +140,9 @@ picture, so they can be tested on a PC without raylib.
 - CPU A55: [CoreMark](https://github.com/eembc/coremark) (submodule
   `coremark`, `linht-coremark`) on one core, then on both, about 40 s. About
   6300 and 11400 on the LinHT.
+- CPU M33: the same CoreMark as the firmware of the Cortex-M33
+  (`../coremark-m33`), about 20 s: 698 at 250 MHz, 2.79 per MHz. The clock is
+  raised for the test only, it is 67 MHz otherwise. Not while FART uses the M33.
 - Stress: both cores at full load with a small software renderer
   (`render3d.c`), seven scenes from a wireframe to ray marching, 12 s each,
   then again with antialiasing (AA, four points a pixel). 1 to 7 or the arrows
