@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #ifndef RING_TEST
 #include <alsa/asoundlib.h>
@@ -20,16 +21,17 @@
 
 #define SR 48000
 #define SECONDS 12 /* of a melody, at most */
-#define FILE_SECONDS 30 /* of a sound file, with the fade at the end */
+#define FILE_SECONDS 30 /* of a sound file, a longer one is faded out there */
 #define FILE_MAX (5 << 20) /* bytes: the whole file is decoded, in memory */
 #define LEVEL 0.4  /* of full scale */
 
-/* old tunes, free for a long time, and Morse */
+/* old tunes, free for a long time, and Morse. With a path: a sound file of the
+ * image (LinHT-share) */
 static const struct {
     const char *name, *tune;
 } own[] = {
     { "Beep", "Beep:d=16,o=7,b=140:e,32p,e" },
-    { "Morse SMS", "SMS:d=16,o=6,b=190:a,p,a,p,a,8p.,8a.,p,8a.,8p.,a,p,a,p,a" },
+    { "Morse SMS", "/usr/share/linht/sounds/sms.wav" }, /* recorded by OE3ANC */
     { "Morse 73", "73:d=16,o=6,b=190:8a.,p,8a.,p,a,p,a,p,a,8p.,a,p,a,p,a,p,8a.,p,8a." },
     { "Fur Elise", "Elise:d=8,o=6,b=130:e,d#,e,d#,e,b5,d,c,4a5" },
     { "William Tell", "Tell:d=8,o=6,b=150:16c,16c,c,16c,16c,c,16c,16c,f,g,a,16c,16c,c,16c,16c,f,16a,16a,g,e,c" },
@@ -198,17 +200,19 @@ int ring_list(char (*name)[RING_NAME], int max)
 {
     DIR *d = opendir(RING_DIR);
     struct dirent *e;
-    int n = 0;
+    int n = 0, first;
 
-    for (; n < OWN_N && n < max; n++)
-        snprintf(name[n], RING_NAME, "%s", own[n].name);
+    for (int i = 0; i < OWN_N && n < max; i++)
+        if (own[i].tune[0] != '/' || access(own[i].tune, R_OK) == 0)
+            snprintf(name[n++], RING_NAME, "%s", own[i].name);
+    first = n;
     while (d && n < max && (e = readdir(d)))
         if (file_name(e->d_name, name[n]))
             n++;
     if (d)
         closedir(d);
-    if (n > OWN_N)
-        qsort(name[OWN_N], (size_t)(n - OWN_N), RING_NAME, by_name);
+    if (n > first)
+        qsort(name[first], (size_t)(n - first), RING_NAME, by_name);
     return n;
 }
 
@@ -222,7 +226,7 @@ static int find(const char *name, char *tune, size_t size)
     for (int i = 0; i < OWN_N; i++)
         if (!strcmp(own[i].name, name)) {
             snprintf(tune, size, "%s", own[i].tune);
-            return F_TUNE;
+            return tune[0] == '/' ? F_SOUND : F_TUNE;
         }
     DIR *d = opendir(RING_DIR);
     while (d && !kind && (e = readdir(d))) {
@@ -274,15 +278,23 @@ static void load(struct job *j)
         return;
     Wave w = LoadWave(j->path);
     if (w.data && w.frameCount && w.sampleRate && w.channels) {
-        if (w.frameCount > FILE_SECONDS * w.sampleRate) /* the rest need not be converted */
+        const bool cut = w.frameCount > FILE_SECONDS * w.sampleRate;
+        if (cut) /* the rest need not be converted */
             w.frameCount = FILE_SECONDS * w.sampleRate;
+        const double fade = cut ? 0.5 : 0.003; /* cut: it ends softly, else only no click */
         WaveFormat(&w, SR, 16, 1);
         j->buf = w.data ? malloc(w.frameCount * sizeof(short)) : NULL;
         if (j->buf) {
+            const short *in = w.data;
+            int peak = 1;
             j->len = (int)w.frameCount;
+            for (int i = 0; i < j->len; i++)
+                peak = abs(in[i]) > peak ? abs(in[i]) : peak;
+            /* a quiet recording as loud as the melodies, by 18 dB at most */
+            const double gain = fmin(fmax(0.6, LEVEL * 32000 / peak), 0.6 * 8);
             for (int i = 0; i < j->len; i++) {
-                const double end = (double)(j->len - i) / SR; /* it ends softly */
-                j->buf[i] = (short)(((short *)w.data)[i] * 0.6 * (end < 0.5 ? end / 0.5 : 1));
+                const double end = (double)(j->len - i) / SR;
+                j->buf[i] = (short)(in[i] * gain * (end < fade ? end / fade : 1));
             }
         }
     }
