@@ -2147,12 +2147,13 @@ static void say(const char *s)
 
 static void header(const char *title)
 {
-    char clk[8], b[8];
+    char clk[12], b[8];
     time_t t = time(NULL);
     struct tm tm;
 
     localtime_r(&t, &tm);
-    strftime(clk, sizeof(clk), "%H:%M", &tm);
+    /* with seconds in the main menu, next to a callsign of up to 8 characters */
+    strftime(clk, sizeof(clk), scr == S_MAIN && strlen(title) < 9 ? "%H:%M:%S" : "%H:%M", &tm);
     rect(0, 0, W, 12, C_BAR);
     text(2, 0, C_TXT, title);
     ctext(0, C_TXT, clk);
@@ -2640,7 +2641,8 @@ static void draw_spec(void)
  * at once. GNSS goes to linht-gnssd (Wake, Standby), which reads the same
  * setting at its start.
  */
-enum { SU_CALL, SU_DMR, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_RXL, SU_RING, SU_AGC, SU_GNSS, SU_TSYNC, SU_TZ,
+enum { SU_CALL, SU_DMR, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_RXL, SU_RING, SU_AGC, SU_GNSS, SU_TSYNC, SU_CLOCK,
+       SU_TZ,
        SU_QTH, SU_ALT, SU_CAL, SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
 static const int su_bright[] = { 32, 64, 128, 192, 255 };
@@ -2890,6 +2892,42 @@ static void setup_save(void)
         say(ok ? "saved" : "saving failed");
 }
 
+/* the time from the network over USB, when the PC shares its own: linht-clock
+ * asks a time server, sets the clock and the RTC, and says what it did */
+static FILE *clock_p;
+
+static void clock_ask(void)
+{
+    if (clock_p)
+        return;
+    clock_p = popen("exec linht-clock ntp 2>/dev/null", "re");
+    if (clock_p)
+        fcntl(fileno(clock_p), F_SETFL, O_NONBLOCK);
+    else
+        say("linht-clock is missing");
+}
+
+static void clock_poll(void)
+{
+    char b[96], t[40];
+    double ahead;
+
+    if (!clock_p)
+        return;
+    const ssize_t n = read(fileno(clock_p), b, sizeof(b) - 1);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR))
+        return;
+    b[n > 0 ? n : 0] = '\0';
+    pclose(clock_p);
+    clock_p = NULL;
+    if (n > 0 && sscanf(b, "%*s %lf s set", &ahead) == 1) {
+        snprintf(t, sizeof(t), fabs(ahead) < 100 ? "clock set, was %+.2f s" : "clock set", ahead);
+        say(t);
+    } else {
+        say("no time server");
+    }
+}
+
 static void keys_setup(enum key k)
 {
     int d = k == K_RIGHT ? 1 : k == K_LEFT ? -1 : 0;
@@ -2949,6 +2987,10 @@ static void keys_setup(enum key k)
     }
     if (k == K_ENT && su.sel == SU_QTH) {
         qth_edit();
+        return;
+    }
+    if (k == K_ENT && su.sel == SU_CLOCK) {
+        clock_ask();
         return;
     }
     if (k == K_ENT && su.sel == SU_CAL) {
@@ -3037,6 +3079,7 @@ static void draw_setup(void)
         su_row(SU_TSYNC, "Time from GNSS", su.tsync ? C_OK : C_DIM, "%s", su.tsync ? "on" : "off");
     else
         su_row(SU_TSYNC, "Time from GNSS", C_DIM, "--");
+    su_row(SU_CLOCK, "Time from network", clock_p ? C_WARN : C_DIM, "%s", clock_p ? "..." : "ENT");
     su_row(SU_TZ, "Time zone", C_VAL, su.tz ? "UTC%+d" : "UTC", su.tz);
     su_row(SU_QTH, "QTH", su.loc[0] ? C_VAL : C_DIM, "%s", su.loc[0] ? su.loc : "not set");
     if (typing && su.sel == SU_ALT)
@@ -3051,6 +3094,7 @@ static void draw_setup(void)
            su.sel == SU_ALT ? AR_LR " 10 m  ENT type  ESC save" :
            su.sel == SU_TZ ? AR_LR " 1 h, no DST  ESC save" :
            su.sel == SU_CALL ? "ENT edit  ESC save" :
+           su.sel == SU_CLOCK ? "ENT set clock  ESC save" :
            su.sel == SU_QTH ? "ENT locator  ESC save" :
            su.sel == SU_CAL ? "ENT show  ESC save" : AR_LR " change  ESC save", NULL);
 }
@@ -7057,6 +7101,7 @@ int main(void)
         tetra_poll();
         sig_poll();
         ring_poll();
+        clock_poll();
         if (scr == S_RX && lit)
             bars_knob();
         if (sig.on && (int)(now_s() * 2) != (int)(last_blink * 2)) { /* the warning blinks */
@@ -7100,8 +7145,15 @@ int main(void)
          * clock, the battery, a toast running out). The spectrum moves all
          * the time. Fewer frames: less CPU and less SPI to the panel. */
         static double last_draw;
+        static time_t last_sec; /* the seconds in the main menu change in time */
+        struct timespec wall;
+        clock_gettime(CLOCK_REALTIME, &wall);
+        if (scr == S_MAIN && wall.tv_sec != last_sec)
+            need_draw = true;
+        last_sec = wall.tv_sec;
         if (!first_frame && !need_draw && scr != S_SPEC && scr != S_DEMO && scr != S_XRUN && now_s() - last_draw < 1.0) {
-            usleep(100000); /* not WaitTime: raylib may busy-wait the end of it */
+            const long to_sec = (1000000000L - wall.tv_nsec) / 1000 + 500;
+            usleep(scr == S_MAIN && to_sec < 100000 ? (useconds_t)to_sec : 100000); /* not WaitTime: raylib may busy-wait the end of it */
             continue;
         }
         need_draw = false;

@@ -163,7 +163,9 @@ picture, so they can be tested on a PC without raylib.
 
 Callsign (ENT edits it), DMR ID (type it, ENT takes it), display off
 after, display brightness, keypad light, keypad brightness, RX AGC, GNSS
-(the receiver on or in standby), time from GNSS, time zone, QTH
+(the receiver on or in standby), time from GNSS, time from network
+(ENT: `linht-clock` asks a time server once, the PC has to share its internet
+over USB), time zone, QTH
 (Maidenhead locator), QTH altitude, and Calibration (see
 `../linht-cal/README.md`). ESC saves.
 
