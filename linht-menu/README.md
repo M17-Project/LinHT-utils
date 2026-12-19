@@ -138,7 +138,7 @@ picture, so they can be tested on a PC without raylib.
   with its cloud (4 coins). PTT transmits nothing here. `#` switches the music
   of the title off. The title left alone for 8 s starts a demo race. The best
   times are in `/var/lib/linht/racer-best`. `dev/racer_assets.py` makes the
-  pictures, 7 ms a frame.
+  pictures. The title picture (`assets/racer-title.png`) is by OE3ANC.
 - Blocks and Snake: the arrows, or 2 4 6 8 as a joypad. In Blocks up or 5
   turns, down is faster, ENT, 0 or PTT drops. ESC pauses, ESC again leaves.
   The best scores are in `/var/lib/linht/extra-scores`.

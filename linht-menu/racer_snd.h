@@ -9,6 +9,7 @@
 struct racer_snd {
     atomic_int engine;             /* on or off */
     atomic_int v, slip;            /* units per second, 1/100 rad */
+    atomic_int more; /* a coin too many */
     atomic_int coin, full, bump, beep, go, fart, shot, hit, click;
     atomic_int qrm;                /* in a cloud */
     atomic_int music;              /* 0 none, 1 title, 2 race, 3 last lap */

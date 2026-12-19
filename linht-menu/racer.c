@@ -950,6 +950,8 @@ static void kart_step(int i, const struct racer_held *h, float dt)
     for (int j = 0; j < coins; j++)
         if (coin[j].gone <= 0 && hypotf(q->x - coin[j].x, q->y - coin[j].y) < 14) {
             coin[j].gone = q->ai ? 2.5f : 5; /* the others leave some for the player */
+            if (q->coins == 4 && !i)
+                atomic_fetch_add(&rs.more, 1); /* taken, but there is no room for it */
             if (q->coins < 4 && (!q->ai || !i || frand() < 0.35f)) {
                 q->coins++;
                 if (!i)

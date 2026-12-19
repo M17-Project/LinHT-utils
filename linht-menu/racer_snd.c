@@ -110,8 +110,8 @@ static bool news(atomic_int *e, int *seen)
 
 void racer_synth(short *out, int n)
 {
-    static int s1, s2, s3;
-    static float t1 = 99, t2 = 99, t3 = 99, pz;
+    static int s1, s2, s3, s4;
+    static float t4 = 99, t1 = 99, t2 = 99, t3 = 99, pz;
     static int sc, sf, sb, sp, sg, st, sw, sl;
     static float tc = 99, tf = 99, tb = 99, tp = 99, tg = 99, tt = 99, tw = 99, tl = 99;
     static float v, sk, q, ph, ph2, lp, sn1, sn2, nl, fp, fper, famp, flp, w1, w2, c1, duck = 1, all;
@@ -122,6 +122,7 @@ void racer_synth(short *out, int n)
     if (news(&rs.beep, &sp)) tp = 0;
     if (news(&rs.go, &sg)) tg = 0;
     if (news(&rs.fart, &st)) tt = 0, fp = 0, fper = 1.0f / 95;
+    if (news(&rs.more, &s4)) t4 = 0;
     if (news(&rs.shot, &s1)) t1 = 0;
     if (news(&rs.hit, &s2)) t2 = 0;
     if (news(&rs.click, &s3)) t3 = 0;
@@ -221,7 +222,9 @@ void racer_synth(short *out, int n)
             s += (rnd1() * (0.5f + 0.5f * sinf(PI2 * 31 * t2)) * 0.55f + sinf(PI2 * (170 - 110 * t2) * t2) * 0.5f) * expf(-5 * t2);
         if (t3 < 0.30f) /* the switch of the flashlight, then the beep of the radio */
             s += t3 < 0.012f ? rnd1() * 0.6f : t3 > 0.05f && t3 < 0.26f ? sinf(PI2 * 1750 * t3) * 0.22f : 0;
-        t1 += dt, t2 += dt, t3 += dt;
+        if (t4 < 0.12f) /* a short dull one: the four squares are full */
+            s += (sinf(PI2 * 660 * t4) + 0.4f * sinf(PI2 * 1320 * t4)) * 0.22f * expf(-22 * t4);
+        t1 += dt, t2 += dt, t3 += dt, t4 += dt;
         tc += dt, tf += dt, tb += dt, tp += dt, tg += dt, tt += dt, tw += dt, tl += dt;
         s *= 0.95f;
         s = s / (1 + 0.35f * fabsf(s)); /* soft at the top */
