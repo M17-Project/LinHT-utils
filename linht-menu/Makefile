@@ -15,7 +15,6 @@ install: all
 	install -D -m 0755 linht-tle-fetch $(DESTDIR)$(PREFIX)/bin/linht-tle-fetch
 	install -D -m 0644 linht-menu.service $(DESTDIR)/lib/systemd/system/linht-menu.service
 	install -D -m 0644 linht-keypad-dark.service $(DESTDIR)/lib/systemd/system/linht-keypad-dark.service
-	install -D -m 0644 linht-gui-test-menu.conf $(DESTDIR)/lib/systemd/system/linht-gui-test.service.d/50-linht-menu.conf
 
 clean:
 	rm -f linht-menu

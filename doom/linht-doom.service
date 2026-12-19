@@ -2,8 +2,8 @@
 # start of this unit ends the menu, its end starts the menu again.
 [Unit]
 Description=Doom
-Conflicts=linht-menu.service linht-gui-test.service
-After=linht-menu.service linht-gui-test.service
+Conflicts=linht-menu.service
+After=linht-menu.service
 StartLimitIntervalSec=0
 
 [Service]

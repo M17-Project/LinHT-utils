@@ -197,8 +197,7 @@ hangs, and `linht-tx-off` switches the transmitter off whenever the menu
 stops.
 
 `linht-keypad-dark.service` keeps the keypad light off until a program
-lights it. `linht-gui-test-menu.conf` lets the old `gui_test` replace the
-menu and the menu come back when `gui_test` ends.
+lights it.
 
 The display is drawn only when something changes, or once a second for
 the clock and the battery, and not at all while it is dark. This keeps

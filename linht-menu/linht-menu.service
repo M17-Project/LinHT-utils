@@ -9,7 +9,6 @@ DefaultDependencies=no
 After=systemd-remount-fs.service
 Conflicts=shutdown.target
 Before=shutdown.target
-Conflicts=linht-gui-test.service
 
 [Service]
 Type=simple
