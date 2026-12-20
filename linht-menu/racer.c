@@ -2447,6 +2447,10 @@ static void hud(void)
     } else if (st == R_RACE && fabsf(wrap(k[0].va - tr[k[0].at].a)) > 2.0f && k[0].v > 30) {
         cstr(34, 2, col(255, 80, 70), "WRONG WAY");
     }
+    if (st == R_COUNT || (st == R_RACE && race_t < 1.5 && !demo)) {
+        const rgb c = level < 2 ? col(120, 240, 130) : level == 2 ? col(255, 170, 40) : col(255, 90, 80);
+        cstr(88, 2, c, lev[level].name);
+    }
 }
 
 static void choice_draw(void)
@@ -2658,7 +2662,7 @@ bool racer_press(enum racer_press p)
         else if (p == RP_ENT)
             st = R_TRACK;
         else if (p == RP_SHELL || p == RP_DOWN) /* up and down: the level */
-            level = (level + (p == RP_DOWN ? 1 : LEVELS - 1)) % LEVELS;
+            level += p == RP_DOWN ? level < LEVELS - 1 : -(level > 0); /* not around: the easiest is not next to the hardest */
         else if (p == RP_LEFT || p == RP_RIGHT)
             me = (me + (p == RP_RIGHT ? 1 : 2)) % 3;
         return true;
