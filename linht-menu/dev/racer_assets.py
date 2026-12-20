@@ -145,6 +145,157 @@ def tent():
     add(C(120,236,255),lambda p:box(p,(-1.315,.99,.58),(.012,.10,.05)),1.2)
     add(C(190,196,206),lambda p:cap(p,(-.2,-1.25,0),(-.2,-1.25,2.5),.028,.018))
     return o
+def palm():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    tr_=[(0,0,0),(.06,.10,.8),(.10,.28,1.6),(.10,.52,2.3)]
+    add(C(168,128,84),lambda p:U(*[cap(p,tr_[i],tr_[i+1],.12-.02*i,.10-.02*i) for i in range(3)]))
+    add(C(120,88,56),lambda p:np.where((p[2]*5)%1<.18,U(*[cap(p,tr_[i],tr_[i+1],.13-.02*i,.11-.02*i) for i in range(3)]),9))
+    def leaf(p):
+        r=[]
+        for k in range(9):
+            t=k*2*np.pi/9+.2;c,s=np.cos(t),np.sin(t)
+            a_=(.10,.52,2.34);b_=(.10+.55*c,.52+.55*s,2.55);d_=(.10+1.12*c,.52+1.12*s,2.02+.10*(k%2))
+            r+=[cap(p,a_,b_,.05,.11),cap(p,b_,d_,.11,.02)]
+        return U(*r)
+    add(C(62,160,70),leaf)
+    add(C(110,70,40),lambda p:U(*[ball(p,(.10+.14*np.cos(t),.52+.14*np.sin(t),2.24),.095) for t in(0,2.1,4.2)]))
+    return o
+def parasol():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    top=lambda p,k:np.where(((np.arctan2(p[1],p[0])/(np.pi/4))%2).astype(int)==k,np.maximum(abs(ball(p,(0,0,.62),1.02))-.03,1.12-p[2]),9)
+    add(C(240,240,236),lambda p:cap(p,(0,0,0),(0,0,1.7),.035))
+    add(C(236,66,60),lambda p:top(p,0));add(C(250,250,250),lambda p:top(p,1))
+    add(C(70,150,220),lambda p:U(box(p,(-.5,.55,.22),(.55,.2,.04),.02),box(p,(.12,.55,.42),(.04,.2,.22),.02,0)))
+    add(C(150,106,66),lambda p:U(box(p,(-.45,-.6,.32),(.26,.3,.03)),cap(p,(-.45,-.6,0),(-.45,-.6,.3),.05)))
+    add(C(44,48,58),lambda p:U(box(p,(-.45,-.6,.45),(.13,.2,.10),.02),cap(p,(-.45,-.42,.5),(-.45,-.42,1.0),.015)))
+    return o
+def cactus():
+    o=[];g=C(74,142,84)
+    o.append((g,0,lambda p:U(cap(p,(0,0,0),(0,0,1.75),.22,.20),cap(p,(0,.2,.75),(0,.58,.80),.13),cap(p,(0,.58,.80),(0,.60,1.35),.13),cap(p,(0,-.2,.55),(0,-.52,.60),.12),cap(p,(0,-.52,.60),(0,-.54,1.0),.12))))
+    o.append((C(52,108,66),0,lambda p:np.where((np.arctan2(p[1],p[0])*3.2)%1<.16,cap(p,(0,0,0),(0,0,1.75),.226,.206),9)))
+    o.append((C(250,120,150),0,lambda p:U(ball(p,(0,.02,1.97),.07),ball(p,(0,.60,1.50),.055))));return o
+def rock():
+    def f(p):
+        n=.06*np.sin(p[0]*7+1)*np.sin(p[1]*6)*np.sin(p[2]*8+2)
+        return U(box(p,(0,0,.28),(.50,.62,.34),.22,.4),box(p,(.1,.62,.16),(.3,.3,.2),.16,-.3),box(p,(0,-.5,.14),(.28,.34,.2),.14,.2))+n
+    return [(C(196,122,84),0,f),(C(160,92,66),0,lambda p:np.where((p[2]*4.2+.2*np.sin(p[1]*4))%1<.22,f(p)-.012,9))]
+def dish():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    d=np.array([-.62,.25,.74]);d/=np.linalg.norm(d);c=np.array([0,0,2.1])
+    def bowl(p):
+        q=[p[i]-c[i] for i in range(3)];h=sum(q[i]*d[i] for i in range(3));r_=np.sqrt(np.maximum(sum(x*x for x in q)-h*h,0))
+        return np.maximum((abs(h-.30*r_*r_)-.04)/np.sqrt(1+.36*r_*r_),r_-1.42)
+    add(C(244,244,248),bowl)
+    e=c+d*1.35
+    add(C(150,158,172),lambda p:U(*[cap(p,tuple(c+np.array(v)),tuple(e),.028) for v in((0,1.2,.55),(0,-1.2,.2),(-.5,0,1.1))]))
+    add(C(220,60,50),lambda p:ball(p,tuple(e),.13))
+    add(C(176,182,194),lambda p:U(cap(p,(0,0,1.0),(.05,0,1.95),.20,.16),*[cap(p,(.75*x,.75*y,0),(0,0,1.15),.07) for x,y in((1,1),(1,-1),(-1,1),(-1,-1))]))
+    add(C(206,200,190),lambda p:box(p,(.2,1.05,.28),(.36,.32,.28),.02));add(C(90,60,44),lambda p:box(p,(-.17,1.05,.22),(.02,.1,.2)))
+    return o
+def snowpine():
+    o=[]
+    def cone(p,z,r,h):
+        q=L(p[0],p[1]);return np.maximum((q*h+(p[2]-z)*r-h*r)/np.hypot(h,r),-(p[2]-z))
+    t=lambda p:U(*[cone(p,.35+.55*k,.80-.17*k,1.0-.08*k) for k in range(4)])
+    o.append((C(96,70,52),0,lambda p:cap(p,(0,0,0),(0,0,.6),.11,.09)));o.append((C(52,104,92),0,t))
+    def cap_(p):
+        w=.05*np.sin(np.arctan2(p[1],p[0])*7)
+        return U(*[np.maximum(cone(p,.35+.55*k,.82-.17*k,1.0-.08*k)-.012,(.35+.55*k+.34+w)-p[2]) for k in range(4)])
+    o.append((C(246,250,255),0,cap_));return o
+def igloo():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    def s(p): return U(ball(p,(0,0,0),1.0),np.maximum(L(p[1],p[2])-.46,abs(p[0]+1.0)-.35))
+    add(C(232,242,252),lambda p:np.maximum(s(p),-p[2]))
+    def seam(p):
+        z=(p[2]*3.6)%1;a_=(np.arctan2(p[1],p[0])/(np.pi/7)+.5*((p[2]*3.6).astype(int)%2))%1
+        return np.where((z<.09)|(a_<.07),np.maximum(s(p)-.008,-p[2]),9)
+    add(C(168,196,224),seam)
+    add(C(30,44,70),lambda p:np.maximum(L(p[1],p[2])-.32,abs(p[0]+1.35)-.03))
+    add(C(255,190,90),lambda p:np.maximum(L(p[1]-.04,p[2]-.1)-.12,abs(p[0]+1.36)-.035),1.1)
+    add(C(190,196,206),lambda p:U(cap(p,(.1,.3,.9),(.1,.3,2.3),.03),*[cap(p,(.1,.3-q,z),(.1,.3+q,z),.022) for z,q in((2.25,.30),(2.0,.36),(1.75,.42))]))
+    return o
+def penguin():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    add(C(36,40,54),lambda p:U(cap(p,(0,0,.42),(0,0,.95),.36,.25),ball(p,(0,0,1.26),.25),cap(p,(0,.34,.92),(-.12,.56,.48),.075,.05),cap(p,(0,-.34,.92),(-.02,-.62,.95),.075,.05)))
+    add(C(250,250,252),lambda p:U(cap(p,(-.15,0,.42),(-.12,0,.92),.28,.18),ball(p,(-.13,.09,1.28),.15),ball(p,(-.13,-.09,1.28),.15)))
+    add(C(255,160,40),lambda p:U(cap(p,(-.22,0,1.22),(-.42,0,1.19),.07,.02),cap(p,(-.1,.15,.04),(-.32,.18,.03),.08),cap(p,(-.1,-.15,.04),(-.32,-.18,.03),.08)))
+    add(C(20,20,28),lambda p:U(ball(p,(-.27,.10,1.31),.038),ball(p,(-.27,-.10,1.31),.038)))
+    add(C(224,60,56),lambda p:U(np.maximum(abs(L(p[0],p[1])-.26)-.05,abs(p[2]-1.05)-.06),cap(p,(-.26,.1,1.0),(-.30,.14,.72),.05)))
+    return o
+def lander():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    add(C(226,172,66),lambda p:np.maximum(box(p,(0,0,.85),(.72,.72,.30),.05),(abs(p[0])+abs(p[1]))-1.08))
+    add(C(206,210,220),lambda p:U(box(p,(0,0,1.55),(.46,.50,.40),.16),cap(p,(-.30,0,1.95),(-.30,0,2.15),.16),cap(p,(0,0,.45),(0,0,.6),.30,.12)))
+    add(C(40,46,62),lambda p:U(box(p,(-.50,.22,1.62),(.04,.12,.12),.02),box(p,(-.50,-.22,1.62),(.04,.12,.12),.02),box(p,(-.50,0,1.25),(.05,.16,.16),.02)))
+    leg=lambda x,y:(lambda p:U(cap(p,(.62*x,.62*y,.95),(1.15*x,1.15*y,.08),.045),cap(p,(.5*x,.5*y,.58),(1.05*x,1.05*y,.22),.035),cyl(p,(1.18*x,1.18*y,.04),.17,.03)))
+    add(C(232,190,90),lambda p:U(*[leg(x,y)(p) for x,y in((1,0),(-1,0),(0,1),(0,-1))]))
+    add(C(240,240,246),lambda p:U(np.maximum(abs(ball(p,(.2,.62,2.35),.34))-.03,-(p[1]-.55)),cap(p,(.2,.3,1.9),(.2,.62,2.1),.03),cap(p,(.1,-.4,1.9),(.1,-.4,2.6),.018)))
+    return o
+def moonrock():
+    return [(C(176,176,184),0,rock()[0][2]),(C(120,120,130),0,rock()[1][2])]
+def dome():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    add(C(236,238,244),lambda p:np.maximum(U(ball(p,(0,0,0),1.05),ball(p,(.1,1.25,-.1),.72),cap(p,(0,0,.28),(0,1.3,.28),.34)),-p[2]))
+    add(C(120,206,255),lambda p:np.maximum(np.where((np.arctan2(p[1],-p[0])*4.5)%1<.62,abs(ball(p,(0,0,0),1.06))-.02,9),abs(p[2]-.52)-.15),.9)
+    add(C(226,60,52),lambda p:U(np.maximum(abs(ball(p,(0,0,0),1.05))-.03,abs(p[2]-.85)-.03),box(p,(-.86,1.2,.18),(.12,.16,.2),.02)))
+    add(C(200,204,214),lambda p:cap(p,(0,.2,1.0),(0,.2,1.5),.05))
+    d=np.array([-.5,.3,.8]);d/=np.linalg.norm(d);c=np.array([0,.2,1.55])
+    def bowl(p):
+        q=[p[i]-c[i] for i in range(3)];h=sum(q[i]*d[i] for i in range(3));r_=np.sqrt(np.maximum(sum(x*x for x in q)-h*h,0))
+        return np.maximum((abs(h-.6*r_*r_)-.035)/np.sqrt(1+1.44*r_*r_),r_-.52)
+    add(C(250,250,252),bowl);add(C(226,60,52),lambda p:ball(p,tuple(c+d*.5),.06))
+    return o
+def astronaut():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    add(C(240,240,244),lambda p:U(cap(p,(0,0,.62),(0,0,.95),.22,.20),ball(p,(0,0,1.30),.235),cap(p,(0,.13,.55),(0,.15,.12),.11),cap(p,(0,-.13,.55),(0,-.15,.12),.11),cap(p,(0,.24,1.0),(-.1,.48,1.36),.085),cap(p,(0,-.24,1.0),(-.14,-.36,.68),.085)))
+    add(C(196,200,210),lambda p:U(box(p,(.24,0,.95),(.12,.2,.28),.05),cap(p,(0,.15,.10),(-.07,.15,.07),.12),cap(p,(0,-.15,.10),(-.07,-.15,.07),.12)))
+    add(C(236,170,50),lambda p:np.maximum(ball(p,(-.04,0,1.31),.215),p[0]+.10))
+    add(C(220,50,44),lambda p:U(box(p,(-.2,.06,.95),(.04,.06,.045),.01),np.maximum(abs(L(p[0]+.05,p[1]-.36,p[2]-1.18)-.10)-.02,-9)+9))
+    add(C(50,54,64),lambda p:U(box(p,(-.12,.52,1.52),(.05,.06,.11),.015),cap(p,(-.12,.55,1.6),(-.12,.55,1.95),.016)))
+    return o
+def _tower(w,d,h,wall,seed,roofcol):
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    b=lambda p,g=0:box(p,(0,0,h/2),(d+g,w+g,h/2+g))
+    add(wall,lambda p:b(p))
+    def win(p,k):
+        u=np.where(abs(abs(p[0])-d)<abs(abs(p[1])-w),p[1]+9,p[0]+9.13);f,g=(u*3.6)%1,(p[2]*3.2)%1
+        i=np.floor(u*3.6)*7+np.floor(p[2]*3.2)*13+seed;v=np.sin(i*12.9898)*43758.5453;v=v-np.floor(v)
+        ok=(f>.24)&(f<.80)&(g>.25)&(g<.80)&(p[2]>.35)&(p[2]<h-.15)
+        kind=np.where(v<.40,0,np.where(v<.72,1,2))
+        return np.where(ok&(kind==k),b(p,.012),9)
+    add(C(34,40,66),lambda p:win(p,0));add(C(255,214,120),lambda p:win(p,1),1.05);add(C(150,214,255),lambda p:win(p,2),.8)
+    add(roofcol,lambda p:U(box(p,(0,0,h+.05),(d+.06,w+.06,.06)),box(p,(d*.3,-w*.3,h+.22),(d*.3,w*.3,.16))))
+    return o,add
+def tower():
+    o,add=_tower(.95,.8,5.6,C(108,104,140),3,C(70,68,96))
+    add(C(210,60,56),lambda p:U(cap(p,(0,.3,5.6),(0,.3,7.0),.05),cap(p,(0,-.15,6.6),(0,.75,6.6),.03),*[cap(p,(0,.3+q,6.45),(0,.3+q,6.75),.025) for q in(-.42,-.2,0,.2,.42)]));add(C(255,60,40),lambda p:ball(p,(0,.3,7.05),.09),1.3)
+    return o
+def block():
+    o,add=_tower(1.35,1.0,2.9,C(150,104,96),11,C(92,66,66))
+    add(C(255,70,170),lambda p:U(box(p,(-1.06,0,2.35),(.03,1.0,.05)),box(p,(-1.06,0,1.75),(.03,1.0,.05)),box(p,(-1.06,1.0,2.05),(.03,.05,.33)),box(p,(-1.06,-1.0,2.05),(.03,.05,.33))),1.2)
+    # CQ in neon, read from the street: y runs to the left
+    cq=lambda p,y:np.maximum(abs(L(p[1]-y,p[2]-2.05)-.18)-.045,abs(p[0]+1.07)-.03)
+    add(C(90,240,255),lambda p:U(np.maximum(cq(p,.42),(p[1]-.42)*-1-.11),cq(p,-.35),cap(p,(-1.07,-.42,1.98),(-1.07,-.60,1.84),.04)),1.2)
+    add(C(50,40,56),lambda p:box(p,(-1.02,0,2.05),(.02,1.0,.33)))
+    return o
+def lamp():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    add(C(96,100,120),lambda p:U(cap(p,(0,0,0),(0,0,2.5),.05,.035),cap(p,(0,0,2.5),(0,.5,2.68),.035),cyl(p,(0,0,.1),.10,.1)))
+    add(C(255,232,160),lambda p:box(p,(0,.56,2.63),(.09,.2,.05),.03),1.25);return o
+def sat():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f));z=1.2
+    add(C(230,180,70),lambda p:box(p,(0,0,z),(.30,.30,.42),.03))
+    add(C(40,70,170),lambda p:U(box(p,(0,1.05,z),(.03,.62,.34)),box(p,(0,-1.05,z),(.03,.62,.34))))
+    add(C(200,214,240),lambda p:np.where(((p[1]*5)%1<.12)|(((p[2]-z)*5)%1<.12),U(box(p,(0,1.05,z),(.04,.63,.35)),box(p,(0,-1.05,z),(.04,.63,.35))),9))
+    add(C(236,236,244),lambda p:U(cap(p,(0,-.45,z),(0,.45,z),.04),cap(p,(0,.15,z+.4),(-.2,.3,z+1.0),.02),cap(p,(0,-.15,z+.4),(-.2,-.3,z+1.0),.02),np.maximum(abs(ball(p,(-.45,0,z-.1),.28))-.025,p[0]+.42)))
+    add(C(255,60,40),lambda p:ball(p,(-.2,.3,z+1.02),.05),1.3);return o
+def balloon():
+    o=[];add=lambda c,f,e=0:o.append((c,e,f))
+    add(C(250,250,252),lambda p:U(ball(p,(0,0,2.1),.80),cap(p,(0,0,1.75),(0,0,1.18),.58,.08)))
+    add(C(230,60,60),lambda p:np.where(abs(p[2]-2.1)<.16,U(ball(p,(0,0,2.1),.815)),9))
+    add(C(180,184,196),lambda p:cap(p,(0,0,1.15),(0,0,.45),.014))
+    add(C(60,66,80),lambda p:U(box(p,(0,0,.38),(.12,.14,.10),.02),cap(p,(0,0,.3),(0,0,-.1),.012)));add(C(90,255,130),lambda p:ball(p,(-.13,0,.38),.035),1.3)
+    return o
 def tyres():
     tp=lambda p,y,z:np.maximum(np.maximum(abs(L(p[0],p[1]-y)-.20)-.11,abs(p[2]-z)-.10),-9)
     red=lambda k:(lambda p:U(*[tp(p,(i-2)*.64+(.32 if z else 0),.11+.22*z) for z in range(3) for i in range(5-(z%2)) if (i+z)%2==k]))
@@ -189,25 +340,30 @@ if __name__=='__main__':
     OUT=sys.argv[1] if len(sys.argv)>1 else HERE+'/..'
     KW=72;jobs=[(k.__name__,2*np.pi*i/NA,KW,KW,26.5,.86,.33) for k in KARTS for i in range(NA)]
     jobs+=[('tree',0,48,72,25,1.38,.12),('bush',0,48,32,27,.46,.15),('mast',.5,64,128,25.,2.42,.06)]+[('coin(%d)'%i,0,32,32,26,.6,.0) for i in range(8)]+[('post',0,48,32,26,.55,.05),('hut',.55,96,96,24.,1.5,.16),('tent',.35,80,72,24.,1.1,.16),('tyres',0,80,32,26,.40,.14)]
+    more=[('palm',.3,80,96,24,1.75,.10),('parasol',.2,72,56,24,.95,.16),('cactus',.25,48,64,24,1.1,.12),('rock',.3,56,40,26,.45,.18),('dish',.0,96,112,24,1.95,.10),('snowpine',0,48,72,25,1.38,.12),('igloo',.35,80,72,24,1.1,.16),('penguin',.35,40,48,24,.82,.12)];jobs+=more
+    far=[('lander',.35,96,96,24,1.25,.12),('moonrock',.3,56,40,26,.45,.18),('dome',.2,104,64,24,.95,.14),('astronaut',.3,40,56,24,.95,.10),('tower',.30,72,184,23,3.5,.04),('block',.22,96,96,24,1.6,.06),('lamp',-.2,40,72,24,1.35,.05),('sat',.5,96,72,24,1.35,.10),('balloon',.2,56,88,24,1.35,.05)];jobs+=far
     with Pool() as P: R=P.map(render,jobs,1)
     t=Image.open(HERE+'/../assets/racer-title.png').convert('RGB')
-    T=np.zeros((128,160,3));T[4:124]=np.asarray(t)/255.;R.insert(3*NA+12,(R[3*NA+11][0][:,::-1],R[3*NA+11][1][:,::-1]));names=['S_KART','S_TREE','S_BUSH','S_MAST','S_COIN','S_POST','S_POST_R','S_HUT','S_TENT','S_TYRES','S_TITLE']
-    idx=[0]+[3*NA+q for q in(0,1,2,3,11,12,13,14,15,16)];R.append((T,np.ones((128,160),bool)))
+    T=np.zeros((128,160,3));T[4:124]=np.asarray(t)/255.;R.insert(3*NA+12,(R[3*NA+11][0][:,::-1],R[3*NA+11][1][:,::-1]));names=['S_KART','S_TREE','S_BUSH','S_MAST','S_COIN','S_POST','S_POST_R','S_HUT','S_TENT','S_TYRES','S_PALM','S_PARASOL','S_CACTUS','S_ROCK','S_DISH','S_SNOWPINE','S_IGLOO','S_PENGUIN','S_LANDER','S_MOONROCK','S_DOME','S_ASTRONAUT','S_TOWER','S_BLOCK','S_LAMP','S_SAT','S_BALLOON','S_TITLE']
+    idx=[0]+[3*NA+q for q in [0,1,2,3]+list(range(11,34))];R.append((T,np.ones((128,160),bool)))
     # palettes: one for each driver, one for the rest, one for the title
-    grp=[g for g in range(3) for _ in range(NA)]+[3]*(len(R)-3*NA-1)+[4]
+    grp=[g for g in range(3) for _ in range(NA)]+[3]*(len(R)-3*NA-1-len(more)-len(far))+[4]*len(more)+[5]*len(far)+[6]
     off=0;tab=[];b=b'';pal=[]
-    for g in range(5):
+    for g in range(7):
         px=np.concatenate([R[n][0][R[n][1]] for n in range(len(R)) if grp[n]==g])
-        im=Image.fromarray((np.clip(px,0,1)*255).astype(np.uint8)[None]).quantize(255,Image.MAXCOVERAGE if g==4 else Image.MEDIANCUT,4,dither=0)
+        im=Image.fromarray((np.clip(px,0,1)*255).astype(np.uint8)[None]).quantize(255,Image.MAXCOVERAGE if g==6 else Image.MEDIANCUT,4,dither=0)
         pl=np.array(im.getpalette()+[0]*765)[:765].reshape(255,3);pal.append(pl);q=np.asarray(im)[0]+1;at=0
         for n in range(len(R)):
             if grp[n]!=g: continue
             m=R[n][1];v=np.zeros(m.shape,np.uint8);c=int(m.sum());v[m]=q[at:at+c];at+=c;tab.append((v.shape[1],v.shape[0],off,g));off+=v.size;b+=v.tobytes()
     open(OUT+'/racer_assets.bin','wb').write(b)
-    open(OUT+'/racer_assets.h','w').write('/* made by dev/racer_assets.py */\n#define KART_ANGLES %d\n#define SPR_Z 1.5f\nenum { %s };\nstatic const struct { short w, h; int at, pal; } spr[] = {\n%s};\n'%(NA,', '.join('%s = %d'%x for x in zip(names,idx)),''.join('    { %d, %d, %d, %d },\n'%x for x in tab))+'static const unsigned char spr_pal[5][256][3] = {\n'+''.join('{ {0,0,0},'+','.join('{%d,%d,%d}'%tuple(c) for c in p)+' },\n' for p in pal)+'};\n')
-    Q=int(72*Z);S=Image.new('RGB',(Q*12,Q*6+200),(96,160,96));y=0
+    open(OUT+'/racer_assets.h','w').write('/* made by dev/racer_assets.py */\n#define KART_ANGLES %d\n#define SPR_Z 1.5f\nenum { %s };\nstatic const struct { short w, h; int at, pal; } spr[] = {\n%s};\n'%(NA,', '.join('%s = %d'%x for x in zip(names,idx)),''.join('    { %d, %d, %d, %d },\n'%x for x in tab))+'static const unsigned char spr_pal[7][256][3] = {\n'+''.join('{ {0,0,0},'+','.join('{%d,%d,%d}'%tuple(c) for c in p)+' },\n' for p in pal)+'};\n')
+    Q=int(72*Z);S=Image.new('RGB',(Q*12,Q*6+1100),(96,160,96));y=0
     def put(i,x,y): Image.fromarray((np.clip(R[i][0],0,1)*255).astype(np.uint8)),S.paste(Image.fromarray((np.clip(R[i][0],0,1)*255).astype(np.uint8)),(x,y),Image.fromarray((R[i][1]*255).astype(np.uint8)))
     for i in range(0,3*NA,NA//24): put(i,(i*24//NA%12)*Q,(i*24//NA//12)*Q)
     x=0
-    for i in [3*NA,3*NA+1,3*NA+2,3*NA+3]+list(range(3*NA+11,3*NA+16)): put(i,x,Q*6);x+=R[i][0].shape[1]+2
+    y=Q*6
+    for i in [3*NA,3*NA+1,3*NA+2,3*NA+3]+list(range(3*NA+11,3*NA+33)):
+        if x+R[i][0].shape[1]>Q*12: x=0;y+=290
+        put(i,x,y);x+=R[i][0].shape[1]+2
     len(sys.argv)>1 and S.save(OUT+'/sheet.png');print(len(b),'bytes')

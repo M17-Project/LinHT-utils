@@ -1212,7 +1212,7 @@ bool extra_key(enum key k)
     }
     if (app == X_RACER) /* steering and PTT are read as held keys */
         return k == K_HASH ? racer_press(RP_MUSIC) : k == K_2 || k == K_UP ? racer_press(RP_SHELL)
-               : k == K_5 ? racer_press(RP_LIGHT) : k == K_8 || k == K_DOWN ? racer_press(RP_DOWN) : k == K_ENT ? racer_press(RP_ENT) : k == K_ESC ? racer_press(RP_ESC)
+               : k == K_5 ? racer_press(RP_LIGHT) : k == K_0 ? racer_press(RP_OIL) : k == K_8 || k == K_DOWN ? racer_press(RP_DOWN) : k == K_ENT ? racer_press(RP_ENT) : k == K_ESC ? racer_press(RP_ESC)
                : k == K_LEFT || k == K_4 ? racer_press(RP_LEFT) : k == K_RIGHT || k == K_6 ? racer_press(RP_RIGHT) : true;
     if (k == K_ESC)
         return false;

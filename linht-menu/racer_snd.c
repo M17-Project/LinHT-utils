@@ -110,7 +110,8 @@ static bool news(atomic_int *e, int *seen)
 
 void racer_synth(short *out, int n)
 {
-    static int s1, s2, s3, s4;
+    static int s1, s2, s3, s4, s5, s6, s7;
+    static float t5 = 99, t6 = 99, t7 = 99, py;
     static float t4 = 99, t1 = 99, t2 = 99, t3 = 99, pz;
     static int sc, sf, sb, sp, sg, st, sw, sl;
     static float tc = 99, tf = 99, tb = 99, tp = 99, tg = 99, tt = 99, tw = 99, tl = 99;
@@ -123,6 +124,9 @@ void racer_synth(short *out, int n)
     if (news(&rs.go, &sg)) tg = 0;
     if (news(&rs.fart, &st)) tt = 0, fp = 0, fper = 1.0f / 95;
     if (news(&rs.more, &s4)) t4 = 0;
+    if (news(&rs.drop, &s5)) t5 = 0;
+    if (news(&rs.pad, &s6)) t6 = 0;
+    if (news(&rs.jump, &s7)) t7 = 0;
     if (news(&rs.shot, &s1)) t1 = 0;
     if (news(&rs.hit, &s2)) t2 = 0;
     if (news(&rs.click, &s3)) t3 = 0;
@@ -241,7 +245,13 @@ void racer_synth(short *out, int n)
             s += t3 < 0.012f ? rnd1() * 0.6f : t3 > 0.05f && t3 < 0.26f ? sinf(PI2 * 1750 * t3) * 0.22f : 0;
         if (t4 < 0.12f) /* a short dull one: the four squares are full */
             s += (sinf(PI2 * 660 * t4) + 0.4f * sinf(PI2 * 1320 * t4)) * 0.22f * expf(-22 * t4);
-        t1 += dt, t2 += dt, t3 += dt, t4 += dt;
+        if (t5 < 0.40f) /* oil: two drops */
+            s += sinf(PI2 * (300 + 900 * fmodf(t5, 0.2f)) * t5) * 0.30f * expf(-14 * fmodf(t5, 0.2f));
+        if (t6 < 0.45f) /* a boost: up */
+            s += square(&py, 300 + 1500 * t6, 0.35f) * 0.22f * (1 - t6 / 0.45f);
+        if (t7 < 0.70f) /* a jump: the wind */
+            s += rnd1() * 0.16f * sinf(3.1416f * t7 / 0.70f) + sinf(PI2 * (500 + 500 * sinf(4.4f * t7)) * t7) * 0.10f * (1 - t7 / 0.70f);
+        t1 += dt, t2 += dt, t3 += dt, t4 += dt, t5 += dt, t6 += dt, t7 += dt;
         tc += dt, tf += dt, tb += dt, tp += dt, tg += dt, tt += dt, tw += dt, tl += dt;
         s *= 0.95f;
         s = s / (1 + 0.35f * fabsf(s)); /* soft at the top */

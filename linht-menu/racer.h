@@ -13,7 +13,7 @@
 struct racer_held { /* held down right now */
     bool left, right, brake, fire;
 };
-enum racer_press { RP_ENT, RP_ESC, RP_LEFT, RP_RIGHT, RP_MUSIC, RP_SHELL, RP_LIGHT, RP_DOWN };
+enum racer_press { RP_ENT, RP_ESC, RP_LEFT, RP_RIGHT, RP_MUSIC, RP_SHELL, RP_LIGHT, RP_OIL, RP_DOWN };
 
 void racer_start(void);
 /* one press of a key, false: leave */
