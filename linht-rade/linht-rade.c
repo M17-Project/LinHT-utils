@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * linht-rade: RADE V2 (FreeDV's radio autoencoder), transmit only for now.
+ * linht-rade: RADE V2 (FreeDV's radio autoencoder), receive and transmit.
  * Run by linht-menu like linht-analog: it owns the SX1255 and hw:SX1255,
  * commands come on stdin, events go to stdout.
  *
- * Microphone at 48 kHz, 80 Hz high pass, to 16 kHz, noise reduction (nr.h, if
+ * Receive: 125 kHz to 8 kHz, the search for a signal and its frequency error
+ * (rxafc.h), modem and speech synthesis of librade, the speaker at 48 kHz.
+ *
+ * Transmit: microphone at 48 kHz, 80 Hz high pass, to 16 kHz, noise reduction (nr.h, if
  * it is on), level control (vagc.h), speech features and modem of librade (blocks of 40 ms, I/Q at 8 kHz), to
  * 125 kHz, the drift correction, then the DPD, IQ and LO correction as for
  * SSB, at the power levels of SSB.
@@ -53,15 +56,21 @@
 #include "../linht-m17/vagc.h"
 #include "../linht-tetra/mod.h"
 #include "../nr/nr.h"
+#include "../rxagc/rx_agc.h"
+#include "../rxagc/rx_meter.h"
 #include "drift.h"
+#include "rxafc.h"
 
 #define SPI_DEV "/dev/spidev0.0"
 #define GPIO_CHIP "/dev/gpiochip0"
 #define SX_RST_PIN 22
+#define RF_CAPTURE "hw:SX1255"
 #define RF_PLAYBACK "hw:SX1255,1"
 #define TX_CAL "/var/lib/linht/factory/tx_cal.yaml"
-#define F_MIN 420000000u
-#define F_MAX 450000000u
+#define F_MIN 356000000u    /* receive, as linht-analog */
+#define F_MAX 511999969u
+#define F_MIN_TX 420000000u
+#define F_MAX_TX 450000000u
 #define TX_MAX_S 180
 
 #define MIC_RATE 48000
@@ -77,18 +86,22 @@ static struct {
     uint32_t freq;
     float watt, mic_db;
     int nr; /* noise reduction, NR_TX */
+    bool retune; /* the receiver sets a new frequency */
 } set = { .freq = 433500000, .watt = 0.1f, .mic_db = 12 };
 static pthread_mutex_t setl = PTHREAD_MUTEX_INITIALIZER;
 
 static float ppm, mix0 = -13.5f;
-static int dac;
+static int dac, lna = 48, pga = 24;
+static double att0, att1;
+static bool noagc;
+static struct rx_agc agc;
 static float complex dc0;
 static const char *audio = "plughw:AUDIO", *cal_file = TX_CAL;
 static bool no_drift;
 static struct cal_tables ctab;
 static struct drift drift; /* the TX thread while it runs, else the main one */
 static volatile sig_atomic_t quit;
-static atomic_bool tx_run, tx_stop, tx_on;
+static atomic_bool tx_run, tx_stop, tx_on, rx_run;
 static atomic_long beat_main, beat_tx, tx_since;
 
 static double mono(void)
@@ -265,6 +278,144 @@ static int enc_block(struct enc *e, RADE_COMP *out)
     return rade_tx(e->r, out, f);
 }
 
+/* ---- I/Q at 125 kHz to speech ------------------------------------------------ */
+
+#define PCM_RATE 48000
+#define PCM_MAX (PCM_RATE * 3 / 2) /* what waits for the speaker */
+struct dec {
+    struct rade *r;
+    rade_speech_dec *sp;
+    struct dsp_rs di, dq, up;
+    struct afc afc;
+    struct rx_meter meter;
+    float complex x[AFC_SYM];
+    int xn;
+    long n;                       /* samples at 8 kHz, for the meter's mixer */
+    float complex z[2 * AFC_OUT]; /* for the modem */
+    int zn;
+    bool sync;
+    int wait;                     /* samples since the lock without a sync */
+    float snr, hz;
+    int16_t pcm[PCM_MAX];
+    int pn;
+    bool lev;                     /* meter.db is new */
+};
+
+static void dec_reset(struct dec *d)
+{
+    afc_reset(&d->afc);
+    d->zn = d->wait = 0;
+}
+
+static bool dec_open(struct dec *d)
+{
+    static float in[125 * 24], up[96];
+
+    memset(d, 0, sizeof(*d));
+    d->r = rade_open("", RADE_MODE_V2 | RADE_VERBOSE_0);
+    d->sp = rade_speech_dec_open();
+    if (!d->r || !d->sp || rade_n_features_in_out(d->r) > BLOCK_MAX * RADE_SPEECH_NB_FEATURES)
+        return false;
+    dsp_lowpass(in, 125 * 24, 3600.0f / (8 * RATE), 8);
+    dsp_lowpass(up, 96, 7400.0f / PCM_RATE, 3);
+    dsp_rs_init(&d->di, 8, 125, in, 125 * 24);
+    dsp_rs_init(&d->dq, 8, 125, in, 125 * 24);
+    dsp_rs_init(&d->up, 3, 1, up, 96);
+    afc_init(&d->afc);
+    rx_meter_init(&d->meter, AFC_FS, 2000);
+    return true;
+}
+
+static void dec_close(struct dec *d)
+{
+    if (d->r)
+        rade_close(d->r);
+    if (d->sp)
+        rade_speech_dec_close(d->sp);
+    if (d->up.h) {
+        dsp_rs_free(&d->di);
+        dsp_rs_free(&d->dq);
+        dsp_rs_free(&d->up);
+    }
+    d->r = NULL;
+    d->sp = NULL;
+}
+
+/* what is in z through the modem, speech to pcm */
+static void dec_modem(struct dec *d)
+{
+    float f[BLOCK_MAX * RADE_SPEECH_NB_FEATURES], s[RADE_SPEECH_FRAME_SAMPLES], o[4];
+    int used = 0;
+
+    for (;;) {
+        const int n = rade_nin(d->r);
+        int end = 0;
+
+        if (d->zn - used < n)
+            break;
+        const int m = rade_rx(d->r, f, &end, NULL, (RADE_COMP *)(d->z + used));
+        used += n;
+        const bool sync = rade_sync(d->r) != 0;
+        if (sync && !d->sync) {
+            rade_speech_dec_reset(d->sp);
+            ev("SQ open");
+        } else if (!sync && d->sync) {
+            ev("SQ closed");
+        }
+        d->sync = sync;
+        if (sync) {
+            d->wait = 0;
+            d->snr = rade_snrdB_3k_est(d->r);
+            d->hz = (float)d->afc.f;
+        }
+        if (end) { /* the end of the over: the next one can be another station */
+            dec_reset(d);
+            return;
+        }
+        if (!sync && (d->wait += n) > 2 * AFC_FS) { /* not what it looked like */
+            dec_reset(d);
+            return;
+        }
+        /* the modem goes on for 1.5 s after a signal without an end: silence */
+        const bool quiet = d->afc.bad > 12;
+        for (int i = 0; m > 0 && i < m / RADE_SPEECH_NB_FEATURES; i++) {
+            rade_speech_dec_frame(d->sp, f + i * RADE_SPEECH_NB_FEATURES, s);
+            for (int k = 0; k < RADE_SPEECH_FRAME_SAMPLES; k++) {
+                const int c = dsp_rs_push(&d->up, quiet ? 0 : s[k], o);
+                for (int j = 0; j < c && d->pn < PCM_MAX; j++) {
+                    const float v = o[j] * 32767;
+                    d->pcm[d->pn++] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+                }
+            }
+        }
+    }
+    memmove(d->z, d->z + used, (size_t)(d->zn - used) * sizeof(d->z[0]));
+    d->zn -= used;
+}
+
+static void dec_push(struct dec *d, float complex v)
+{
+    float a[2], b[2];
+    const int c = dsp_rs_push(&d->di, crealf(v), a);
+
+    dsp_rs_push(&d->dq, cimagf(v), b);
+    for (int i = 0; i < c; i++) {
+        const float complex x = a[i] + I * b[i];
+
+        /* the middle of the signal to 0: 1500 Hz at 8 kHz, 16 steps are 3 turns */
+        if (rx_meter_push(&d->meter, x * cexpf(-I * (float)(2 * M_PI * (3 * (d->n++ % 16)) / 16))))
+            d->lev = true;
+        d->x[d->xn++] = x;
+        if (d->xn < AFC_SYM)
+            continue;
+        d->xn = 0;
+        d->zn += afc_push(&d->afc, d->x, d->z + d->zn);
+        dec_modem(d);
+        if (!d->afc.lock && d->zn) /* lost: nothing more comes for the rest */
+            d->zn = 0;
+    }
+}
+
 /* ---- microphone -------------------------------------------------------------- */
 
 #define MIC_N (MIC_RATE / 2)
@@ -386,7 +537,7 @@ static void rf_on(void)
     linht_ctrl_red_led_set(true);
 }
 
-static snd_pcm_t *rf_pcm(void)
+static snd_pcm_t *rf_pcm(bool rx)
 {
     snd_pcm_t *p;
     snd_pcm_hw_params_t *hw;
@@ -394,7 +545,7 @@ static snd_pcm_t *rf_pcm(void)
     snd_pcm_uframes_t period = 1024, buffer = 16384;
     unsigned rate = 96000; /* nominal, the SX1255 is the clock master */
 
-    if (snd_pcm_open(&p, RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 0) < 0)
+    if (snd_pcm_open(&p, rx ? RF_CAPTURE : RF_PLAYBACK, rx ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK, 0) < 0)
         return NULL;
     snd_pcm_hw_params_alloca(&hw);
     snd_pcm_sw_params_alloca(&sw);
@@ -411,7 +562,7 @@ static snd_pcm_t *rf_pcm(void)
     }
     snd_pcm_sw_params_current(p, sw);
     /* LEAD is written first, so it starts at once */
-    snd_pcm_sw_params_set_start_threshold(p, sw, LEAD / 2);
+    snd_pcm_sw_params_set_start_threshold(p, sw, rx ? 1 : LEAD / 2);
     snd_pcm_sw_params(p, sw);
     snd_pcm_prepare(p);
     return p;
@@ -431,6 +582,169 @@ static bool play(snd_pcm_t *p, const int32_t *iq, int n, unsigned *under)
     }
     return true;
 }
+
+/* ---- the receiver --------------------------------------------------------------- */
+
+static void rf_receive(uint32_t f)
+{
+    sx1255_reset();
+    sx1255_set_rate(SX1255_RATE_125K);
+    sx1255_set_rx_freq(corrected(f));
+    sx1255_set_lna_gain((uint8_t)lna);
+    sx1255_set_pga_gain((uint8_t)pga);
+    sx1255_enable_rx(true);
+    rx_agc_reapply(&agc);
+}
+
+static snd_pcm_t *speaker(void)
+{
+    snd_pcm_t *p;
+    snd_pcm_sw_params_t *sw;
+    static const int16_t z[PCM_RATE / 25];
+
+    if (snd_pcm_open(&p, audio, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0) {
+        ev("ERR no speaker");
+        return NULL;
+    }
+    if (snd_pcm_set_params(p, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, PCM_RATE, 1, 120000) < 0) {
+        ev("ERR speaker");
+        snd_pcm_close(p);
+        return NULL;
+    }
+    /* from the first write on, behind 40 ms of silence */
+    snd_pcm_sw_params_alloca(&sw);
+    if (snd_pcm_sw_params_current(p, sw) == 0 && snd_pcm_sw_params_set_start_threshold(p, sw, 1) == 0)
+        snd_pcm_sw_params(p, sw);
+    snd_pcm_writei(p, z, PCM_RATE / 25);
+    return p;
+}
+
+static struct dec rxd;
+static bool rxd_ok;
+
+static void *receive(void *arg)
+{
+    static int32_t raw[2 * 1024];
+    snd_pcm_t *p = rf_pcm(true), *spk = NULL;
+    float complex dc = 0;
+    long last = 0, quiet = 0;
+    uint32_t f;
+
+    (void)arg;
+    if (!p)
+        ev("ERR receiver");
+    pthread_mutex_lock(&setl);
+    f = set.freq;
+    set.retune = false;
+    pthread_mutex_unlock(&setl);
+    if (p)
+        snd_pcm_start(p);
+    while (p && atomic_load(&rx_run)) {
+        const int w = snd_pcm_wait(p, 200);
+        snd_pcm_sframes_t n;
+        bool retune;
+
+        pthread_mutex_lock(&setl);
+        retune = set.retune;
+        set.retune = false;
+        f = set.freq;
+        pthread_mutex_unlock(&setl);
+        if (retune) { /* this thread alone touches the chip while it receives */
+            sx1255_set_rx_freq(corrected(f));
+            dec_reset(&rxd);
+            ev("RX rade %u", f);
+        }
+        if (w == 0)
+            continue;
+        n = w < 0 ? w : snd_pcm_readi(p, raw, 1024);
+        if (n < 0) {
+            if (snd_pcm_recover(p, (int)n, 1) < 0)
+                break;
+            snd_pcm_start(p);
+            continue;
+        }
+        rx_level_feed("linht-rade", raw, (unsigned)n);
+        rx_agc_poll(&agc);
+        const float complex cdc = cal_tab_at(&ctab.rxdc, f), ciq = cal_rx_iq(&ctab, f, rx_agc_pga(&agc, pga));
+        for (snd_pcm_sframes_t i = 0; i < n; i++) {
+            const float complex z = cal_iq(raw[2 * i] / 2147483648.0f + I * (raw[2 * i + 1] / 2147483648.0f) - cdc, ciq);
+
+            dc += 2e-4f * (z - dc);
+            dec_push(&rxd, z - dc);
+            if (rxd.lev)
+                ev("LEV %.1f", rxd.meter.db + rx_agc_reduction(&agc));
+            rxd.lev = false;
+        }
+        /* the speaker takes what it has room for, the rest waits */
+        if (rxd.pn && !spk)
+            spk = speaker();
+        if (!spk) {
+            rxd.pn = 0;
+        } else if (rxd.pn) {
+            snd_pcm_sframes_t o = snd_pcm_writei(spk, rxd.pcm, (snd_pcm_uframes_t)rxd.pn);
+            if (o == -EPIPE || o == -ESTRPIPE) {
+                static const int16_t z[PCM_RATE / 20];
+                snd_pcm_recover(spk, (int)o, 1);
+                snd_pcm_writei(spk, z, PCM_RATE / 20);
+                o = snd_pcm_writei(spk, rxd.pcm, (snd_pcm_uframes_t)rxd.pn);
+            }
+            if (o > 0) {
+                memmove(rxd.pcm, rxd.pcm + o, (size_t)(rxd.pn - o) * 2);
+                rxd.pn -= (int)o;
+            }
+            quiet = 0;
+        } else if (!rxd.sync && ++quiet > 125) { /* 1 s */
+            snd_pcm_close(spk);
+            spk = NULL;
+        }
+        if (now_s() != last) {
+            last = now_s();
+            if (rxd.sync)
+                ev("STAT rx snr %.0f offset %.0f", rxd.snr, rxd.hz);
+            else
+                ev("STAT idle");
+        }
+    }
+    if (rxd.sync)
+        ev("SQ closed");
+    if (spk)
+        snd_pcm_close(spk);
+    if (p) {
+        snd_pcm_drop(p);
+        snd_pcm_close(p);
+    }
+    return NULL;
+}
+
+static pthread_t rx_t;
+static bool rx_active;
+
+static void rx_begin(void)
+{
+    pthread_mutex_lock(&setl);
+    const uint32_t f = set.freq;
+    pthread_mutex_unlock(&setl);
+    dec_close(&rxd);
+    rxd_ok = dec_open(&rxd);
+    if (!rxd_ok) {
+        ev("ERR RADE receiver");
+        return;
+    }
+    rf_receive(f);
+    atomic_store(&rx_run, true);
+    rx_active = pthread_create(&rx_t, NULL, receive, NULL) == 0;
+    ev("RX rade %u", f);
+}
+
+static void rx_end(void)
+{
+    atomic_store(&rx_run, false);
+    if (rx_active)
+        pthread_join(rx_t, NULL);
+    rx_active = false;
+}
+
+/* ---- the transmission ------------------------------------------------------------ */
 
 static struct enc e; /* open while no transmission runs, then of its thread */
 static bool e_ok;
@@ -472,7 +786,7 @@ static void *transmit(void *arg)
             quiet[2 * i] = full(crealf(z));
             quiet[2 * i + 1] = full(cimagf(z));
         }
-        p = rf_pcm();
+        p = rf_pcm(false);
         ok = p && rf_start(f, e.mix) == 0 && play(p, quiet, LEAD, &under);
     }
     if (ok) {
@@ -590,13 +904,16 @@ static bool command(const char *l)
 
     if (sscanf(l, "ptt %u", &v) == 1) {
         if (v && !tx_active) {
-            if (set.freq < F_MIN || set.freq > F_MAX) {
+            if (set.freq < F_MIN_TX || set.freq > F_MAX_TX) {
                 ev("ERR TX only 420-450 MHz");
                 return true;
             }
+            rx_end();
             atomic_store(&tx_stop, false);
             atomic_store(&tx_run, true);
             tx_active = pthread_create(&tx_t, NULL, transmit, NULL) == 0;
+            if (!tx_active)
+                rx_begin();
         } else if (!v) {
             atomic_store(&tx_stop, true);
         }
@@ -605,8 +922,14 @@ static bool command(const char *l)
     if (!strncmp(l, "quit", 4))
         return false;
     pthread_mutex_lock(&setl); /* from the next transmission on */
-    if (sscanf(l, "freq %u", &v) == 1)
-        set.freq = v;
+    if (sscanf(l, "freq %u", &v) == 1) {
+        if (v >= F_MIN && v <= F_MAX) {
+            set.freq = v;
+            set.retune = true;
+        } else {
+            ev("ERR frequency");
+        }
+    }
     else if (sscanf(l, "power %f", &x) == 1)
         set.watt = x;
     else if (sscanf(l, "mic %f", &x) == 1 && x >= 0 && x <= 30)
@@ -625,20 +948,24 @@ static int radio(void)
     size_t len = 0;
     bool go = true;
     pthread_t wt;
-    long last = 0;
 
     if (sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0) {
         ev("ERR SX1255");
         return 1;
     }
     rf_off();
+    if (linht_ctrl_atten_init() == 0) {
+        linht_ctrl_atten_set(1, att0);
+        linht_ctrl_atten_set(2, att1);
+    }
+    rx_agc_init(&agc, !noagc, lna, pga, att0, att1);
     e_ok = enc_open(&e);
     if (!e_ok)
         ev("ERR RADE");
     atomic_store(&beat_main, now_s());
     if (pthread_create(&wt, NULL, watchdog, NULL) != 0)
         return 1;
-    ev("IDLE rade %u", set.freq);
+    rx_begin();
     while (go && !quit) {
         struct pollfd pf = { .fd = STDIN_FILENO, .events = POLLIN };
 
@@ -661,10 +988,6 @@ static int radio(void)
             if (len == sizeof(buf) - 1)
                 len = 0;
         }
-        if (!tx_active && now_s() != last) {
-            last = now_s();
-            ev("STAT idle");
-        }
         if (tx_active && atomic_load(&tx_on) && now_s() - atomic_load(&tx_since) >= TX_MAX_S &&
             !atomic_load(&tx_stop)) {
             ev("ERR TX limit %d s", TX_MAX_S);
@@ -673,15 +996,21 @@ static int radio(void)
         if (tx_active && !atomic_load(&tx_run)) {
             pthread_join(tx_t, NULL);
             tx_active = false;
+            if (!quit)
+                rx_begin();
         }
     }
+    rx_end();
     if (tx_active) {
         atomic_store(&tx_stop, true);
         pthread_join(tx_t, NULL);
     }
     rf_off();
+    sx1255_enable_rx(false);
     enc_close(&e);
+    dec_close(&rxd);
     sx1255_cleanup();
+    linht_ctrl_atten_cleanup();
     return 0;
 }
 
@@ -712,6 +1041,48 @@ static int to_file(const char *wav, const char *out)
     return fclose(o) != 0;
 }
 
+/* I/Q (int32, 125 kHz) in place of the radio, the speech as a WAV at 48 kHz: a test */
+static int from_file(const char *in, const char *out)
+{
+    FILE *f = fopen(in, "rb"), *o = fopen(out, "wb");
+    static int32_t raw[2 * 1024];
+    uint32_t h[11] = { 0x46464952, 0, 0x45564157, 0x20746d66, 16, 0x00010001, PCM_RATE, 2 * PCM_RATE, 0x00100002, 0x61746164, 0 };
+    size_t n;
+    double t = 0, worst = 0, cpu;
+    uint32_t bytes = 0;
+    struct timespec a, b;
+
+    if (!f || !o || !dec_open(&rxd))
+        return 1;
+    fwrite(h, 4, 11, o);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+    cpu = (double)a.tv_sec + a.tv_nsec * 1e-9;
+    while ((n = fread(raw, 8, 1024, f)) > 0) {
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+        for (size_t i = 0; i < n; i++) {
+            const bool was = rxd.sync;
+            dec_push(&rxd, raw[2 * i] / 2147483648.0f + I * (raw[2 * i + 1] / 2147483648.0f));
+            if (was != rxd.sync)
+                ev("%.2f s: sync %d, %.1f Hz, SNR %.0f dB", t + (double)i / RATE, rxd.sync, rxd.hz, rxd.snr);
+        }
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+        worst = fmax(worst, (double)(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) * 1e-9);
+        t += (double)n / RATE;
+        fwrite(rxd.pcm, 2, (size_t)rxd.pn, o);
+        bytes += 2 * (uint32_t)rxd.pn;
+        rxd.pn = 0;
+    }
+    cpu = (double)b.tv_sec + b.tv_nsec * 1e-9 - cpu;
+    ev("%.1f s, %.1f s of speech, %.1f %% of a core, longest 8 ms block %.1f ms", t, bytes / (2.0 * PCM_RATE), 100 * cpu / (t + 1e-9), worst * 1e3);
+    h[1] = 36 + bytes;
+    h[10] = bytes;
+    rewind(o);
+    fwrite(h, 4, 11, o);
+    dec_close(&rxd);
+    fclose(f);
+    return fclose(o) != 0;
+}
+
 static void on_signal(int s)
 {
     (void)s;
@@ -722,25 +1093,27 @@ static void usage(const char *p)
 {
     fprintf(stderr,
             "usage: %s [-f HZ] [-P W] [-g MIC_DB] [-n NR] [-x PPM] [-d DAC] [-M MIX] [-o DC] [-a AUDIO]\n"
-            "          [-C TX_CAL] [-D] [-T WAV:OUT]\n"
-            "  RADE V2, transmit only, 420 to 450 MHz\n"
+            "          [-l LNA] [-p PGA] [-A A0:A1] [-G] [-C TX_CAL] [-D] [-T WAV:OUT] [-R IQ:WAV]\n"
+            "  RADE V2, receive 356 to 512 MHz, transmit 420 to 450 MHz\n"
             "  -f  the dial in USB, Hz, the signal is 1.1 to 1.9 kHz above\n"
             "  -P  power level (rf: tx_levels_lin), -g microphone gain, dB (12)\n"
             "  -n  2: noise reduction for the microphone\n"
             "  -x  frequency correction, ppm; -d DAC gain; -M -o without calibration\n"
-            "  -a  the microphone (plughw:AUDIO), or a WAV file for a test\n"
+            "  -l -p -A  receive gains and attenuators, dB, -G no receive AGC\n"
+            "  -a  microphone and speaker (plughw:AUDIO), or a WAV file as the microphone\n"
             "  -D  no correction of the drift\n"
             "  -T  a WAV (48 kHz, mono, 16 bit) into I/Q (int32, 125 kHz), no radio\n"
+            "  -R  such I/Q into speech (WAV), no radio\n"
             "stdin: ptt 1|0, freq HZ, power W, mic DB, nr N, quit\n"
-            "stdout: IDLE rade HZ, STAT idle, TX on HZ, STAT tx N s drift HZ, TX off, ERR ...\n", p);
+            "stdout: RX rade HZ, SQ open|closed, LEV dBFS, STAT rx snr DB offset HZ, STAT idle, TX on HZ, STAT tx N s drift HZ, TX off, ERR ...\n", p);
 }
 
 int main(int argc, char **argv)
 {
     int c, r;
-    char *test = NULL;
+    char *test = NULL, *iq = NULL;
 
-    while ((c = getopt(argc, argv, "f:P:g:n:x:d:M:o:a:C:DT:h")) != -1) {
+    while ((c = getopt(argc, argv, "f:P:g:n:x:d:M:o:a:l:p:A:GC:DT:R:h")) != -1) {
         switch (c) {
         case 'f': set.freq = (uint32_t)strtoul(optarg, NULL, 10); break;
         case 'P': set.watt = (float)atof(optarg); break;
@@ -759,8 +1132,17 @@ int main(int argc, char **argv)
         case 'C': cal_file = optarg; break;
         case 'D': no_drift = true; break;
         case 'T': test = optarg; break;
+        case 'R': iq = optarg; break;
+        case 'l': lna = atoi(optarg); break;
+        case 'p': pga = atoi(optarg); break;
+        case 'A': sscanf(optarg, "%lf:%lf", &att0, &att1); break;
+        case 'G': noagc = true; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }
+    }
+    if (set.freq < F_MIN || set.freq > F_MAX) {
+        usage(argv[0]);
+        return 1;
     }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -769,14 +1151,14 @@ int main(int argc, char **argv)
     cal_tables_load(&ctab, NULL);
     drift_init(&drift);
     rade_initialize();
-    if (test) {
-        char *o = strchr(test, ':');
+    if (test || iq) {
+        char *from = test ? test : iq, *o = strchr(from, ':');
         if (!o) {
             usage(argv[0]);
             return 1;
         }
         *o = 0;
-        r = to_file(test, o + 1);
+        r = test ? to_file(test, o + 1) : from_file(iq, o + 1);
     } else {
         r = radio();
     }

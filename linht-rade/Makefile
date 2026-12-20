@@ -7,7 +7,7 @@ CFLAGS ?= -O2 -g -Wall -Wextra
 PREFIX ?= /usr
 SRC = linht-rade.c ../linht-m17/dsp.c ../linht-tetra/mod.c ../nr/nr.c ../nr/gtcrn.c
 
-linht-rade: $(SRC) drift.h ../linht-m17/dsp.h ../linht-m17/vagc.h ../linht-tetra/mod.h ../nr/nr.h ../nr/gtcrn.h ../nr/gtcrn_weights.h ../linht-cal/caltab.h
+linht-rade: $(SRC) drift.h rxafc.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../rxagc/rx_meter.h ../linht-m17/dsp.h ../linht-m17/vagc.h ../linht-tetra/mod.h ../nr/nr.h ../nr/gtcrn.h ../nr/gtcrn_weights.h ../linht-cal/caltab.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -std=gnu11 -o $@ $(SRC) \
 		-lrade -lasound -lsx1255 -llinht-ctrl -lpthread -lm
 

@@ -11,7 +11,7 @@
  *   M17         linht-m17 -R, PTT transmits, # writes an SMS, * settings.
  *   FM, AM,     linht-analog. PTT transmits in FM, USB and LSB (the SSB
  *   USB, LSB    filter of the RX screen also on transmit), AM receives only.
- *   RADE2       linht-rade, RADE V2 of FreeDV. Transmit only for now.
+ *   RADE2       linht-rade, RADE V2 of FreeDV, PTT transmits.
  *   TETRA       TMO and DMO: linht-tetra, PTT transmits.
  *   CARI (0)    linht-cari, the radio as a CARI 2.1 slave for a master on
  *               the network (the I/Q streams over ZeroMQ), its status lines.
@@ -658,7 +658,7 @@ static const struct {
     [M_AM] = { "AM", "AM", "receive", "am", 12500 },
     [M_USB] = { "USB", "USB", "SSB receive", "usb", 500 },
     [M_LSB] = { "LSB", "LSB", "SSB receive", "lsb", 500 },
-    [M_RADE] = { "RADE2", "RADE2", "transmit only", "rade", 500 },
+    [M_RADE] = { "RADE2", "RADE2", "FreeDV voice", "rade", 500 },
     [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
     [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
     [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
@@ -1147,7 +1147,8 @@ static struct {
     bool tx, locked;
     bool voice;         /* TETRA: good speech frames arrive */
     long tx_hz;         /* linht-analog: where it transmits ("TX on HZ"), RX + shift in FM */
-    float level, offset; /* TETRA: the received carrier against the LO, Hz */
+    float level, offset; /* TETRA, RADE: the received carrier against the LO, Hz */
+    float snr;           /* RADE, dB in 3 kHz */
     int mode;            /* the mode it was started for */
     char info[4][64];  /* cell or channel, call, talker, text or error: 26 characters, UTF-8 */
     long issi, gssi;   /* own identity and the default group */
@@ -1667,7 +1668,8 @@ static void tetra_start(int mode)
         snprintf(pw, sizeof(pw), "%g", (double)*txp_of(mode));
         snprintf(mic, sizeof(mic), "%d", cfg.fm_mic);
         execl(RADE_BIN, "linht-rade", "-P", pw, "-f", f, "-x", ppm, "-M", mix, "-d", dac, "-o", dc,
-              "-g", mic, "-n", nr, (char *)NULL);
+              "-g", mic, "-n", nr, "-l", lna, "-p", pga, "-A", att,
+              agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
     if (tt.pid == 0 && is_analog(mode)) {
@@ -1737,7 +1739,7 @@ static void m17_call(char d[10], const char *s)
 static bool rx_active(void)
 {
     return tt.pid > 0 && !tt.tx &&
-           (tt.mode == M_M17 ? tt.call : is_tetra(tt.mode) ? tt.voice : tt.mode == M_FM && tt.locked);
+           (tt.mode == M_M17 ? tt.call : is_tetra(tt.mode) ? tt.voice : (tt.mode == M_FM || tt.mode == M_RADE) && tt.locked);
 }
 
 /*
@@ -1966,9 +1968,10 @@ static void analog_line(char *l)
         tt.locked = strstr(l, " sq open") != NULL;
         return;
     }
-    if (!strncmp(l, "STAT", 4))
+    if (sscanf(l, "STAT rx snr %f offset %f", &tt.snr, &tt.offset) == 2 || !strncmp(l, "STAT", 4))
         return;
     if (!strncmp(l, "SQ ", 3)) {
+        tt.snr = -99; /* RADE: the first one comes within a second */
         tt.locked = !strncmp(l + 3, "open", 4);
     } else if (!strncmp(l, "TX on", 5)) {
         tt.tx = true;
@@ -5783,9 +5786,12 @@ static void draw_rx(void)
                 kv(4, false, "Squelch", tt.locked ? C_OK : C_DIM, "%d  %s", cfg.fm_sq, tt.locked ? "open" : "closed");
             else if (st.mode == M_FM)
                 kv(4, false, "Squelch", C_OK, "always open");
-            else if (st.mode == M_RADE)
-                kv(4, false, "State", C_VAL, "transmit only");
-            else
+            else if (st.mode == M_RADE) {
+                if (tt.locked && tt.snr > -50)
+                    kv(4, false, "Signal", C_OK, "SNR %.0f dB", tt.snr);
+                else
+                    kv(4, false, "Signal", tt.locked ? C_OK : C_DIM, "%s", tt.locked ? "found" : "searching");
+            } else
                 kv(4, false, "Level", tt.locked ? C_OK : C_DIM, "%.0f dBFS", tt.level);
         } else {
             kv(4, false, "State", C_BAD, "stopped (%d)", rx_status);
@@ -5800,6 +5806,8 @@ static void draw_rx(void)
                    txf / 1000000, (txf % 1000000) / 100, ok ? "" : " !");
             }
         }
+        if (st.mode == M_RADE && tt.pid > 0 && !tt.tx && tt.locked && tt.snr > -50)
+            kv(5, false, "Offset", C_VAL, "%+.0f Hz", tt.offset);
         if (is_ssb(st.mode)) {
             kv(5, ssbf_sel == 0, "Low cut", C_VAL, "%d Hz", cfg.ssb_lo);
             kv(6, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);

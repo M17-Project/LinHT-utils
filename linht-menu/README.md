@@ -43,7 +43,7 @@ The header shows the satellite icon only when GNSS is on in Setup, and
 | FM, AM, USB, LSB | `linht-analog` | AM receives only |
 | M17 | `linht-m17 -R` | voice, SMS (`#`), stream signing |
 | TETRA DMO, TETRA TMO | `linht-tetra` | voice, SDS (`#`) |
-| RADE2 | `linht-rade` | RADE V2, the neural speech modem of FreeDV, transmits only for now, `*` sets the power |
+| RADE2 | `linht-rade` | RADE V2, the neural speech modem of FreeDV, shows the SNR and the frequency error of what it receives, `*` sets the power |
 
 All of them open `hw:SX1255` themselves, so `linht-zmq-proxy` is stopped
 while they run. The menu sends one command a line on their stdin (`ptt 1`,

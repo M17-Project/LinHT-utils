@@ -1,11 +1,11 @@
 # linht-rade
 
 [RADE V2](https://github.com/freedv/rade_c), the neural speech modem of
-FreeDV, on the LinHT. **Transmit only for now.** `linht-menu` starts it as the
+FreeDV, on the LinHT, receive and transmit. `linht-menu` starts it as the
 mode RADE2 in RADIO, commands come on stdin, events go to stdout
 (`linht-rade -h`).
 
-Microphone, 80 Hz high pass, level control, speech features and modem of
+Transmit: microphone, 80 Hz high pass, level control, speech features and modem of
 librade, resampling to 125 kHz, drift correction, then the same calibrated DPD,
 IQ and LO correction as SSB. Average power is 3.5 dB below the peak, the
 levels are those of SSB (2.5 W PEP at most).
@@ -19,6 +19,28 @@ levels are those of SSB (2.5 W PEP at most).
 - **Callsign**: not sent. RADE V2 has a data channel of 25 bit/s, but the
   format FreeDV puts into it is not published yet. Say your callsign.
 - **Limit**: 180 s for one transmission, 420 to 450 MHz.
+
+## Receive
+
+I/Q at 125 kHz with the AGC of the other modes, 8 kHz, the search for a signal
+(`rxafc.h`), modem and speech synthesis of librade, speaker. Waiting takes 3 to
+4 % of one core, receiving about 40 %.
+
+librade alone locks only within 31 Hz (0.07 ppm at 434 MHz) and loses a signal
+that drifts. `rxafc.h` in front of it searches 500 Hz to both sides and follows
+the drift, the speech comes 0.2 s later for it. Simulated with the drift of a
+LinHT at 1 W (90 Hz in 30 s), error of the decoded features:
+
+| | librade alone | with rxafc.h |
+|---|---|---|
+| 20 dB SNR (3 kHz), no drift | 0.22 | 0.22 |
+| 20 dB, drift | signal lost | 0.22 |
+| 3 dB, drift, 250 Hz off | - | 0.31 |
+| -4 dB, drift, 260 Hz off | - | 0.49 |
+
+The speech starts 0.5 to 0.8 s after the transmission, 0.2 to 0.7 s of its
+start are not heard. Noise, tones, SSB and FM speech do not open it. Not tested
+on the air yet.
 
 ## Drift
 
@@ -47,4 +69,8 @@ others may need their own. `-D` switches the correction off.
     linht-rade -T speech.wav:out.iq
 
 takes a WAV (48 kHz, 16 bit, mono) and writes I/Q (int32, 125 kHz).
+
+    linht-rade -R in.iq:speech.wav
+
+is the receiver with such a file, it also says how much of a core it takes.
 `-a speech.wav` takes the WAV as the microphone, for a test on the air.
