@@ -408,7 +408,9 @@ static void blocks_draw(void)
     side(54, "LINES", B.lines);
     side(68, "LEVEL", B.lines / 10 + 1);
     side(82, "BEST", B.score > best[0] ? B.score : best[0]);
-    str(74, 102, 1, LINE, "^ turn");
+    for (int i = 0; i < 4; i++) /* an arrow up */
+        box(76 - i, 105 + i, 2 * i + 1, 1, LINE);
+    str(86, 102, 1, LINE, "turn");
     str(74, 114, 1, LINE, "ENT drop");
     banner();
 }

@@ -415,6 +415,7 @@ static struct {
     char rx_dc[640]; /* receive DC offset table MHZ:I:Q,... from CAL, "" none */
     char iq_rx[640], iq_tx[640]; /* IQ correction tables MHZ:RE:IM,... from CAL */
     double freq_corr_temp;       /* degrees C at the last CAL 3, NAN none */
+    double rtc_xt, rtc_temp;     /* CAL 6: what RTC_XT gets, mHz (0: not measured), degrees C then */
     /* transmit power levels, W, one per mode (caltab.h): set in each mode's
      * window, FM and M17 0.1..5, TETRA and SSB 0.1..2 (2: their top) */
     float fm_w, m17_w, tetra_w, ssb_w;
@@ -539,6 +540,8 @@ static void load_settings(void)
     }
     cfg.freq_corr = yaml_num(t, "freq_corr", 0);
     cfg.freq_corr_temp = yaml_num(t, "freq_corr_temp", NAN); /* null: NAN */
+    cfg.rtc_xt = yaml_num(t, "rtc_xt", 0);
+    cfg.rtc_temp = yaml_num(t, "rtc_temp", NAN);
     cfg.i_dc = yaml_num(t, "i_dc", 0);
     cfg.q_dc = yaml_num(t, "q_dc", 0);
     cfg.iq_bal = yaml_num(t, "iq_bal", 0);
@@ -2330,7 +2333,7 @@ static void draw_main(void)
         rect(xs[k], 12, 1, 104, C_BAR);
         rect(0, ys[k], W, 1, C_BAR);
     }
-    footer(top ? "ENT select  ^ more" : "ENT select  v more", NULL);
+    footer(top ? "ENT select  \u25b2 more" : "ENT select  \u25bc more", NULL);
 }
 
 static void start_mode(int m);
@@ -3098,7 +3101,7 @@ static void draw_setup(void)
         su_row(SU_ALT, "QTH altitude", C_WARN, "%s_ m", su.ppm_entry);
     else
         su_row(SU_ALT, "QTH altitude", C_VAL, "%d m", su.alt);
-    su_row(SU_CAL, "Calibration", C_DIM, ">");
+    su_row(SU_CAL, "Calibration", C_DIM, "\u25b6");
     footer(typing && su.sel == SU_DMR ? "0-9  P1 del  ENT ok  ESC" :
            typing ? "* .  # -  ENT ok  ESC" :
            su.sel == SU_DMR ? "0-9 type  ESC save" :
@@ -3156,7 +3159,22 @@ static void draw_setup(void)
 #define CAL_IQ_TX_N 4  /* as IQ_TX_POINTS */
 #define TX_CAL_FILE "/var/lib/linht/factory/tx_cal.yaml"
 
-enum { CAL_NONE, CAL_LO, CAL_RXDC, CAL_FREQ, CAL_DPD, CAL_IQ, CAL_CLEAR };
+enum { CAL_NONE, CAL_LO, CAL_RXDC, CAL_FREQ, CAL_DPD, CAL_IQ, CAL_RTC, CAL_CLEAR };
+
+/* The battery-backed clock: the frequency of its crystal, mHz. The driver
+ * starts with the one of the device tree, so it is set again at each start. */
+#define RTC_XT "/sys/class/rtc/rtc1/xt_frequency"
+#define RTC_WARM 33 /* degrees C of the charger: warmer than a radio that is off */
+
+static bool rtc_set_xt(double xt)
+{
+    FILE *f;
+
+    if (xt < 32768000 * 0.9995 || xt > 32768000 * 1.0005 || !(f = fopen(RTC_XT, "w")))
+        return false;
+    fprintf(f, "%.0f\n", xt);
+    return fclose(f) == 0;
+}
 
 static struct {
     int what;           /* CAL_* */
@@ -3186,6 +3204,9 @@ static struct {
     char dline[28];     /* DPD: the round in progress */
     int qpn, qmn;       /* IQ over the PGA and over the mixer gain */
     float qpg[16], qpre[16], qpim[16], qmx[16], qmre[16], qmim[16];
+    float rppm, runc;   /* RTC: how fast it is now, the uncertainty */
+    double rxt;         /* RTC: what RTC_XT gets */
+    int rsec;           /* RTC: seconds measured */
     char note[32];
 } cal;
 
@@ -3289,6 +3310,17 @@ static void cal_freq_measure(void)
     char *const argv[] = { CAL_BIN, "freq", "-x", "0", "-l", CAL_LNA, "-p", pga, NULL };
     cal_spawn(CAL_FREQ, 60, argv);
     cal.fc = fc; /* kept if nothing is found */
+    cal.ftemp = NAN;
+}
+
+/* 6: the battery-backed clock against the crystal of the SX1255 (CAL 3) */
+static void cal_rtc_start(void)
+{
+    char ppm[16];
+
+    snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
+    char *const argv[] = { CAL_BIN, "rtc", "-x", ppm, "-l", CAL_LNA, NULL };
+    cal_spawn(CAL_RTC, 120, argv);
     cal.ftemp = NAN;
 }
 
@@ -3425,6 +3457,22 @@ static void cal_line(char *l)
             memcpy(cal.fline[0], cal.fline[1], sizeof(cal.fline[0]));
             cal_pretty(l + 9, b, sizeof(b));
             utf8_cut(cal.fline[1], sizeof(cal.fline[1]), b, 26); /* fits already */
+        }
+    } else if (cal.what == CAL_RTC && !strncmp(l, "CAL rtc ", 8)) {
+        float p, u;
+        double xt;
+        int n;
+        if (sscanf(l, "CAL rtc result %f %f %lf", &p, &u, &xt) == 3) {
+            cal.rppm = p;
+            cal.runc = u;
+            cal.rxt = xt;
+            cal.ok = u < 3 && fabsf(p) < 200;
+            snprintf(cal.note, sizeof(cal.note), cal.ok ? "" : "not steady");
+        } else if (sscanf(l, "CAL rtc temp %f", &p) == 1) {
+            cal.ftemp = p;
+        } else if (sscanf(l, "CAL rtc %d %f", &n, &p) == 2) {
+            cal.rsec = n;
+            cal.rppm = p;
         }
     } else if (!strncmp(l, "ERR", 3)) {
         snprintf(cal.note, sizeof(cal.note), "%.26s", l);
@@ -3671,6 +3719,21 @@ static void cal_save(void)
         cal.what = CAL_NONE;
         return;
     }
+    if (cal.what == CAL_RTC) {
+        char v[16];
+        ok = rtc_set_xt(cal.rxt);
+        if (ok) {
+            snprintf(v, sizeof(v), "%.0f", cal.rxt);
+            ok = yaml_set_sub("rf", "rtc_xt", v, "#crystal of the battery-backed clock, mHz, from CAL, 0 not measured") == 0;
+            snprintf(v, sizeof(v), isnan(cal.ftemp) ? "null" : "%.1f", (double)cal.ftemp);
+            ok &= yaml_set_sub("rf", "rtc_temp", v, "#degrees C at its calibration (charger die)") == 0;
+            cfg.rtc_xt = cal.rxt;
+            cfg.rtc_temp = cal.ftemp;
+        }
+        say(ok ? "saved" : "saving failed");
+        cal.what = CAL_NONE;
+        return;
+    }
     if (cal.what == CAL_CLEAR) {
         ok &= yaml_set_sub("rf", "i_dc", "0.0", "#baseband DC compensation - real component (-1.0..+1.0)") == 0;
         ok &= yaml_set_sub("rf", "q_dc", "0.0", "#baseband DC compensation - imaginary component (-1.0..+1.0)") == 0;
@@ -3783,7 +3846,7 @@ static void keys_cal(enum key k)
             return;
         }
         scr = S_SETUP;
-    } else if (k >= K_1 && k <= K_6) {
+    } else if (k >= K_1 && k <= K_7) {
         if (busy) {
             say("measuring, ESC cancels");
         } else if (!idle) {
@@ -3805,7 +3868,9 @@ static void keys_cal(enum key k)
             cal.done = true;
         } else if (k == K_5) {
             cal_iq_start();
-        } else { /* 6: asks first, ENT clears */
+        } else if (k == K_6) {
+            cal_rtc_start();
+        } else { /* 7: asks first, ENT clears */
             memset(&cal, 0, sizeof(cal));
             cal.what = CAL_CLEAR;
             cal.done = cal.ok = true;
@@ -3856,10 +3921,18 @@ static void draw_cal(void)
     kv(3, false, "4 DPD", nd ? C_VAL : C_WARN, nd ? "%d power levels" : "none", nd);
     kv(4, false, "5 IQ", cfg.iq_rx[0] && cfg.iq_tx[0] ? C_VAL : C_DIM, "%s",
        cfg.iq_rx[0] && cfg.iq_tx[0] ? "RX, TX tables" : "not set");
+    if (!cal.what) { /* else the measurement has this row */
+        if (cfg.rtc_xt <= 0)
+            kv(5, false, "6 Clock", C_DIM, "not measured");
+        else if (isnan(cfg.rtc_temp))
+            kv(5, false, "6 Clock", C_VAL, "%+.0f ppm", (cfg.rtc_xt / 32768000 - 1) * 1e6);
+        else
+            kv(5, false, "6 Clock", C_VAL, "%+.0f ppm (%.0f\u00b0C)", (cfg.rtc_xt / 32768000 - 1) * 1e6, cfg.rtc_temp);
+    }
     free(r);
     free(t);
 
-    static const char *const name[] = { "", "TX LO", "RX DC", "Freq", "DPD", "IQ", "Clear" };
+    static const char *const name[] = { "", "TX LO", "RX DC", "Freq", "DPD", "IQ", "Clock", "Clear" };
     if (cal.what && !cal.done) {
         if (cal.what == CAL_RXDC)
             snprintf(b, sizeof(b), "%s: measuring %d/%d", name[cal.what], cal.rn, CAL_RXDC_N);
@@ -3872,6 +3945,15 @@ static void draw_cal(void)
         if (cal.what == CAL_FREQ) {
             text(2, 14 + 12 * 5, C_DIM, "antenna connected?");
             text(2, 14 + 12 * 7, C_VAL, cal.fline[1]);
+        }
+        if (cal.what == CAL_RTC) {
+            /* its reference is the correction of 3 */
+            text(2, 14 + 12 * 5, isnan(cfg.freq_corr_temp) ? C_WARN : C_DIM,
+                 isnan(cfg.freq_corr_temp) ? "do 3 first, it needs it" : "takes 100 s");
+            if (cal.rsec > 40) {
+                snprintf(b, sizeof(b), "%+.1f ppm so far", cal.rppm);
+                text(2, 14 + 12 * 7, C_VAL, b);
+            }
         }
         if (cal.what == CAL_DPD) {
             text(2, 14 + 12 * 5, C_WARN, "TX full power: dummy load");
@@ -3916,9 +3998,20 @@ static void draw_cal(void)
         text(2, 14 + 12 * 5, C_WARN, b);
         text(2, 14 + 12 * 6, cal.fmeas ? C_OK : C_DIM, cal.fline[0][0] ? cal.fline[0] : "# - start calibration");
         text(2, 14 + 12 * 7, cal.fmeas ? C_OK : C_DIM, cal.fline[1][0] ? cal.fline[1] : "(antenna connected)");
+    } else if (cal.what == CAL_RTC) {
+        snprintf(b, sizeof(b), "%+.1f ppm, %.1f s/day %s", cal.rppm, fabsf(cal.rppm) * 0.0864f, cal.rppm < 0 ? "slow" : "fast");
+        text(2, 14 + 12 * 5, C_OK, b);
+        if (cal.ftemp > RTC_WARM) { /* the crystal will be faster when it is cold */
+            snprintf(b, sizeof(b), "The radio is warm: %.0f\u00b0C", cal.ftemp);
+            text(2, 14 + 12 * 6, C_WARN, b);
+            text(2, 14 + 12 * 7, C_WARN, "Better again when cold");
+        } else {
+            snprintf(b, sizeof(b), "\u00b1%.1f ppm%s", cal.runc, isnan(cfg.freq_corr_temp) ? ", 3 not done" : "");
+            text(2, 14 + 12 * 6, isnan(cfg.freq_corr_temp) ? C_WARN : C_DIM, b);
+        }
     } else if (cal.what == CAL_CLEAR) {
         text(2, 14 + 12 * 6, C_WARN, "Clear 1, 2, 3 and 5?");
-        text(2, 14 + 12 * 7, C_DIM, "tx_cal.yaml (DPD) stays");
+        text(2, 14 + 12 * 7, C_DIM, "DPD and the clock stay");
     } else if (cal.what == CAL_IQ) {
         /* the worst point before and after */
         float r0 = 999, r1 = 999, t0 = 999, t1 = 999;
@@ -3930,9 +4023,9 @@ static void draw_cal(void)
             t0 = fminf(t0, cal.qt0[i]);
             t1 = fminf(t1, cal.qt1[i]);
         }
-        snprintf(b, sizeof(b), "RX image %.0f -> %.0f dB", r0, r1);
+        snprintf(b, sizeof(b), "RX image %.0f \u25b6 %.0f dB", r0, r1);
         text(2, 14 + 12 * 6, C_OK, b);
-        snprintf(b, sizeof(b), "TX image %.0f -> %.0f dB", t0, t1);
+        snprintf(b, sizeof(b), "TX image %.0f \u25b6 %.0f dB", t0, t1);
         text(2, 14 + 12 * 7, C_OK, b);
     } else if (cal.what == CAL_RXDC) {
         float i0 = cal.ri[0], i1 = cal.ri[0], q0 = cal.rq[0], q1 = cal.rq[0];
@@ -3952,7 +4045,7 @@ static void draw_cal(void)
            cal.what == CAL_DPD && cal.ask ? "ENT start  ESC back" :
            cal.what == CAL_FREQ ? "# auto " AR_UD AR_LR " ENT ESC" :
            cal.what && cal.ok ? "ENT save  ESC drop" :
-           cal.what ? "1-6  ESC" : "1-5 measure 6 clear ESC", NULL);
+           cal.what ? "1-7  ESC" : "1-6 measure 7 clear ESC", NULL);
 }
 
 /* ---- SATS: passes, the live position and Doppler-tuned reception ----- */
@@ -4572,7 +4665,7 @@ static void draw_msgs(void)
             continue;
         }
         const typeof(ml[0]) *it = &ml[i - 1];
-        snprintf(line, sizeof(line), "%s%.9s", it->sent ? ">" : "", it->sent ? it->dst : it->src);
+        snprintf(line, sizeof(line), "%s%.9s", it->sent ? "\u25b6" : "", it->sent ? it->dst : it->src);
         text(2, y, it->read ? C_DIM : C_WARN, line);
         utf8_cut(line, sizeof(line), it->text, 15);
         text(2 + 11 * FW, y, i == ml_sel || !it->read ? C_TXT : C_DIM, line);
@@ -4636,8 +4729,8 @@ static void draw_msg(void)
     wrap(mv.text, mv.scroll, 6, 14 + 12 * 2);
     bool more = mv.scroll + 6 < lines;
     bool m17 = !strcmp(mv.proto, "M17") && !mv.sent;
-    footer(m17 ? (more ? "ENT reply P1 del v more" : "ENT reply  P1 del  ESC")
-               : (more ? "P1 del  v more  ESC" : "P1 del  ESC back"), NULL);
+    footer(m17 ? (more ? "ENT reply P1 del \u25bc more" : "ENT reply  P1 del  ESC")
+               : (more ? "P1 del  \u25bc more  ESC" : "P1 del  ESC back"), NULL);
 }
 
 static void keys_msgs(enum key k)
@@ -4989,18 +5082,18 @@ static int sig_rows(void)
 static void draw_sig(void)
 {
     header("SIGNAL");
-    kv(0, sig.sel == 0, "Signal", C_VAL, "< %s >", sig_label[sig.kind]);
+    kv(0, sig.sel == 0, "Signal", C_VAL, "\u25c0 %s \u25b6", sig_label[sig.kind]);
     if (sig.typed[0])
         kv(1, sig.sel == 1, "Frequency", C_WARN, "%s_", sig.typed);
     else
         kv(1, sig.sel == 1, "Frequency", C_VAL, "%ld.%04ld", sig.hz / 1000000, sig.hz % 1000000 / 100);
-    kv(2, sig.sel == 2, "Power", C_VAL, "< %g W >", (double)cal_txlev_w[sig.power]);
+    kv(2, sig.sel == 2, "Power", C_VAL, "\u25c0 %g W \u25b6", (double)cal_txlev_w[sig.power]);
     if (sig.kind == 1) {
-        kv(3, sig.sel == 3, "Tone", C_VAL, "< %d Hz >", sig_tone[sig.tone]);
-        kv(4, sig.sel == 4, "Deviation", C_VAL, "< %g kHz >", sig_dev[sig.dev] / 1e3);
+        kv(3, sig.sel == 3, "Tone", C_VAL, "\u25c0 %d Hz \u25b6", sig_tone[sig.tone]);
+        kv(4, sig.sel == 4, "Deviation", C_VAL, "\u25c0 %g kHz \u25b6", sig_dev[sig.dev] / 1e3);
     } else if (sig.kind == 2) {
-        kv(3, sig.sel == 3, "Span", C_VAL, "< %d kHz >", sig_span[sig.span] / 1000);
-        kv(4, sig.sel == 4, "Time", C_VAL, "< %g s >", (double)sig_time[sig.time]);
+        kv(3, sig.sel == 3, "Span", C_VAL, "\u25c0 %d kHz \u25b6", sig_span[sig.span] / 1000);
+        kv(4, sig.sel == 4, "Time", C_VAL, "\u25c0 %g s \u25b6", (double)sig_time[sig.time]);
     }
     if (sig.on) {
         char t[32];
@@ -5102,7 +5195,7 @@ static void draw_tone(void)
     static const char *const w[TW_N] = { "sine", "square", "sweep" };
 
     header("TONE");
-    kv(0, tone.sel == 0, "Wave", C_VAL, "< %s >", w[tone.wave]);
+    kv(0, tone.sel == 0, "Wave", C_VAL, "\u25c0 %s \u25b6", w[tone.wave]);
     if (tone.typed[0])
         kv(1, tone.sel == 1, tone.wave == TW_SWEEP ? "100 Hz to" : "Frequency", C_WARN, "%s_ Hz", tone.typed);
     else
@@ -5222,7 +5315,7 @@ static void draw_pics(void)
         header("PICTURES");
         text(2, 38, C_TXT, "No pictures yet.");
         text(2, 56, C_DIM, "Hold the button below PTT");
-        text(2, 68, C_DIM, "and press ^ on any screen.");
+        text(2, 68, C_DIM, "and press \u25b2 on any screen.");
         footer("ESC back", NULL);
         return;
     }
@@ -5802,7 +5895,7 @@ static void draw_rx(void)
             if (cfg.fm_shift) {
                 long txf = st.freq[M_FM] + cfg.fm_shift;
                 bool ok = txf >= 420000000 && txf <= 450000000;
-                kv(6, false, "TX", ok ? C_VAL : C_WARN, "%+.1f > %3ld.%04ld%s", cfg.fm_shift / 1e6,
+                kv(6, false, "TX", ok ? C_VAL : C_WARN, "%+.1f \u25b6 %3ld.%04ld%s", cfg.fm_shift / 1e6,
                    txf / 1000000, (txf % 1000000) / 100, ok ? "" : " !");
             }
         }
@@ -5813,7 +5906,7 @@ static void draw_rx(void)
             kv(6, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);
         }
         if (ssbf_sel == 3) {
-            kv(7, true, "Noise red.", C_VAL, "< %s >", nr_name(st.mode));
+            kv(7, true, "Noise red.", C_VAL, "\u25c0 %s \u25b6", nr_name(st.mode));
         } else if (tt.info[3][0] && ssbf_sel != 2) {
             text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
         } else if (st.mode == M_FM || is_linear(st.mode)) {
@@ -6215,9 +6308,9 @@ static void draw_tset(void)
     {
         char w[24];
         txp_label(st.mode, w, sizeof(w));
-        kv(TI_N, tset.sel == TI_N, "TX power", C_VAL, "< %s >", w);
+        kv(TI_N, tset.sel == TI_N, "TX power", C_VAL, "\u25c0 %s \u25b6", w);
     }
-    kv(TI_N + 1, tset.sel == TI_N + 1, "Noise red.", C_VAL, "< %s >", nr_name(st.mode));
+    kv(TI_N + 1, tset.sel == TI_N + 1, "Noise red.", C_VAL, "\u25c0 %s \u25b6", nr_name(st.mode));
     footer(tset.sel == TI_ISSI && !tset.typed ? "0: the DMR ID of Setup" : tset.sel >= TI_N ? AR_LR " change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
 }
 
@@ -6330,19 +6423,19 @@ static void keys_mset(enum key k)
 static void draw_mset(void)
 {
     header("M17 SET");
-    ms_row(MS_CAN, "CAN", C_VAL, "< %d >", mset.can);
+    ms_row(MS_CAN, "CAN", C_VAL, "\u25c0 %d \u25b6", mset.can);
     ms_row(MS_DST, "Destination", C_VAL, "%s", mset.dst);
-    ms_row(MS_META, "META", C_VAL, "< %s >", meta_kind[mset.meta]);
+    ms_row(MS_META, "META", C_VAL, "\u25c0 %s \u25b6", meta_kind[mset.meta]);
     ms_row(MS_TEXT, "META text", C_VAL, "%.13s%s", mset.text[0] ? mset.text : "--",
        strlen(mset.text) > 13 ? ".." : "");
     {
         char w[24];
         txp_label(M_M17, w, sizeof(w));
-        ms_row(MS_TXP, "TX power", C_VAL, "< %s >", w);
+        ms_row(MS_TXP, "TX power", C_VAL, "\u25c0 %s \u25b6", w);
     }
-    ms_row(MS_NR, "Noise red.", cfg.nr[NRG_M17] ? C_OK : C_VAL, "< %s >", nr_name(M_M17));
-    ms_row(MS_FARGAN, "FARGAN", mset.fargan ? C_OK : C_VAL, "< %s >", mset.fargan ? "on" : "off");
-    ms_row(MS_SIGN, "Signing", mset.sign ? C_OK : C_VAL, "< %s >", mset.sign ? "on" : "off");
+    ms_row(MS_NR, "Noise red.", cfg.nr[NRG_M17] ? C_OK : C_VAL, "\u25c0 %s \u25b6", nr_name(M_M17));
+    ms_row(MS_FARGAN, "FARGAN", mset.fargan ? C_OK : C_VAL, "\u25c0 %s \u25b6", mset.fargan ? "on" : "off");
+    ms_row(MS_SIGN, "Signing", mset.sign ? C_OK : C_VAL, "\u25c0 %s \u25b6", mset.sign ? "on" : "off");
     ms_row(MS_KEY, "New key", mset.fp[0] ? C_VAL : C_WARN, "%s", mset.fp[0] ? "ENT" : "none yet");
     if (mset.sel == MS_NR) {
         text(2, 14 + 12 * 7, C_DIM, "Microphone, next PTT");
@@ -6640,25 +6733,25 @@ static void draw_fset(void)
     char a[16], b[16], w[24];
 
     header("FM SET");
-    fs_row(FS_BW, "Width", "< %s kHz >", cfg.fm_wide ? "25" : "12.5");
+    fs_row(FS_BW, "Width", "\u25c0 %s kHz \u25b6", cfg.fm_wide ? "25" : "12.5");
     if (cfg.fm_sq)
-        fs_row(FS_SQ, "Squelch", "< %d >", cfg.fm_sq);
+        fs_row(FS_SQ, "Squelch", "\u25c0 %d \u25b6", cfg.fm_sq);
     else
-        fs_row(FS_SQ, "Squelch", "< open >");
+        fs_row(FS_SQ, "Squelch", "\u25c0 open \u25b6");
     if (cfg.fm_shift)
-        fs_row(FS_SHIFT, "Shift", "< %+.1f MHz >", cfg.fm_shift / 1e6);
+        fs_row(FS_SHIFT, "Shift", "\u25c0 %+.1f MHz \u25b6", cfg.fm_shift / 1e6);
     else
-        fs_row(FS_SHIFT, "Shift", "< off >");
+        fs_row(FS_SHIFT, "Shift", "\u25c0 off \u25b6");
     snprintf(a, sizeof(a), "%s", cfg.fm_rxtone);
     snprintf(b, sizeof(b), "%s", cfg.fm_txtone);
     txp_label(M_FM, w, sizeof(w));
-    fs_row(FS_RXT, "RX tone", "< %s >", a);
-    fs_row(FS_TXT, "TX tone", "< %s >", b);
-    fs_row(FS_TXP, "TX power", "< %s >", w);
-    fs_row(FS_PRE, "Pre-emphasis", "< %s >", cfg.fm_pre ? "on" : "off");
-    fs_row(FS_DE, "De-emphasis", "< %s >", cfg.fm_de ? "on" : "off");
-    fs_row(FS_MIC, "Mic gain", "< %d dB >", cfg.fm_mic);
-    fs_row(FS_NR, "Noise red.", "< %s >", nr_name(M_FM));
+    fs_row(FS_RXT, "RX tone", "\u25c0 %s \u25b6", a);
+    fs_row(FS_TXT, "TX tone", "\u25c0 %s \u25b6", b);
+    fs_row(FS_TXP, "TX power", "\u25c0 %s \u25b6", w);
+    fs_row(FS_PRE, "Pre-emphasis", "\u25c0 %s \u25b6", cfg.fm_pre ? "on" : "off");
+    fs_row(FS_DE, "De-emphasis", "\u25c0 %s \u25b6", cfg.fm_de ? "on" : "off");
+    fs_row(FS_MIC, "Mic gain", "\u25c0 %d dB \u25b6", cfg.fm_mic);
+    fs_row(FS_NR, "Noise red.", "\u25c0 %s \u25b6", nr_name(M_FM));
     footer(AR_UD " move " AR_LR " change ESC save", NULL);
 }
 
@@ -6970,6 +7063,8 @@ int main(void)
     /* a crash while TETRA, FM or SSB ran leaves the proxy stopped */
     system("systemctl --no-block start linht-zmq-proxy.service");
     load_settings();
+    if (cfg.rtc_xt > 0 && !rtc_set_xt(cfg.rtc_xt))
+        fprintf(stderr, "linht-menu: the clock's correction cannot be set\n");
     mkdir(RING_DIR, 0755); /* for the file manager of linht-web */
     load_state();
 

@@ -7,7 +7,7 @@ nothing. Every program that uses the SX1255 then reads the tables from
 `settings.yaml` with `caltab.h`.
 
 ```
-linht-cal lo|rxdc|iq|freq|txresp|dpd [-x PPM] [-l LNA] [-p PGA] [-M MIX] [-d DAC] [-o DC]
+linht-cal lo|rxdc|iq|freq|rtc|txresp|dpd [-x PPM] [-l LNA] [-p PGA] [-M MIX] [-d DAC] [-o DC]
           [-a AMP] [-f HZ]
 ```
 
@@ -18,6 +18,7 @@ linht-cal lo|rxdc|iq|freq|txresp|dpd [-x PPM] [-l LNA] [-p PGA] [-M MIX] [-d DAC
 | `freq` | 3 | the reference frequency on air: GNSS, DVB-T/T2 | 20 s |
 | `dpd` | 4 | the PA's predistortion, the board PA on: **a dummy load on the antenna** | 12 to 15 s an entry |
 | `iq` | 5 | the IQ imbalance of RX (360 to 510 MHz, then over the PGA gain) and TX (420 to 450 MHz, then over the mixer gain), through the chip's loopback | 90 s |
+| `rtc` | 6 | the speed of the battery-backed clock (AB1805) against the crystal of the SX1255, so CAL 3 comes first. Best with a cold radio | 100 s |
 | `txresp` | | the transmitter's response over its 125 kS/s band through the loopback, without and with the compensation of `txcomp.h` | 30 s |
 
 Options: `-x` frequency correction in ppm (for `freq`: 0 gives the raw
@@ -43,7 +44,8 @@ Each has a time limit, its result is checked and saved only on ENT.
 | 3 | frequency correction `freq_corr`: by hand (up and down 0.1 ppm, left and right 0.01 ppm), or `#` measures it, a result better than 0.1 ppm lands in the editor |
 | 4 | DPD, after a confirmation: each DPD entry of `tx_cal.yaml` and each point of the TX power levels of TETRA and SSB |
 | 5 | IQ imbalance, saved as `iq_rx`, `iq_tx`, `iq_rx_pga`, `iq_tx_mix` |
-| 6 | clear, after a confirmation: `i_dc` `q_dc` 0, `rx_dc`, `iq_rx` and `iq_tx` empty, `freq_corr` 0 |
+| 6 | the battery-backed clock, saved as `rtc_xt` (the frequency of its crystal in mHz) with the temperature `rtc_temp`. linht-menu gives it to the driver at each start |
+| 7 | clear, after a confirmation: `i_dc` `q_dc` 0, `rx_dc`, `iq_rx` and `iq_tx` empty, `freq_corr` 0 |
 
 CAL 4 writes `dpd_re` and `dpd_im` of each entry into
 `/var/lib/linht/factory/tx_cal.yaml`, a power level point without an
@@ -51,6 +53,24 @@ entry as a new one. The file as it was is kept once as
 `tx_cal.yaml.factory`. An entry whose PA saturates is shown: there no
 predistortion can help. Clear leaves `tx_cal.yaml` alone, it cannot be
 measured again without a dummy load.
+
+## The clock (CAL 6)
+
+The crystal of the AB1805 is about 164 ppm off on the first LinHT measured. The
+device tree corrects that much, CAL 6 the error of each radio, in steps of
+1.9 ppm (0.16 s a day). Nothing outside is needed: the SX1255 is known to
+about 0.1 ppm after CAL 3, and the samples of it are timed with the same clock
+of the processor as the seconds of the AB1805. Five runs in a row gave -4.3 to
+-5.2 ppm (2026-12-20), a comparison with a PC on the network at the same
+time -3.8.
+
+A watch crystal is slower when it is warm. That radio had 44 degrees at the
+charger after hours of work. The evening before it was at -0.2 ppm, the
+temperature is the likely reason (not measured in a cold radio yet). So measure before the radio gets warm, the menu warns above 33 degrees.
+
+The AB1805 does not change its registers while they are read. Reading it often
+makes its seconds late by 0.5 ms and more, so there is only one read in each
+second.
 
 ## The tables (`caltab.h`)
 

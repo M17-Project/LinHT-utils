@@ -19,6 +19,9 @@
  *                              -M (about 90 s)
  *   linht-cal freq  [options]  CAL 3: the frequency correction against a
  *                              reference on air: "CAL freq ..." (about 20 s)
+ *   linht-cal rtc   [options]  the speed of the battery-backed clock against
+ *                              the crystal of the SX1255, which CAL 3 has
+ *                              measured (-x): "CAL rtc ..." (100 s)
  *   linht-cal txresp [options] the transmitter's response over its 125 kS/s
  *                              band through the chip's loopback (nothing goes
  *                              out): "CAL txresp HZ DB DBCOMP", DBCOMP with the
@@ -39,9 +42,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <liblinht-ctrl.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
 #include <linux/pps.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -53,6 +59,7 @@
 #include <sx1255.h>
 #include <sys/ioctl.h>
 #include <systemd/sd-bus.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../linht-tetra/mod.h"
@@ -1897,6 +1904,278 @@ end:
 
 /* ---- main ------------------------------------------------------------------- */
 
+/* ---- rtc: the speed of the battery-backed clock -------------------------------- */
+
+/*
+ * The AB1805 (I2C bus 0, 0x69) and the samples of the SX1255 are both timed
+ * with CLOCK_MONOTONIC_RAW, the crystal of the processor cancels. The SX1255
+ * is right after its frequency correction (CAL 3, -x). The clock gives its time
+ * over I2C in hundredths, but those do not tick evenly, so only the moments
+ * are used when the second changes.
+ *
+ * The chip does not change its registers while they are read: reading all the
+ * time makes the change late, by 0.5 ms or more, even a few reads before it do.
+ * So there is one read in each second, at most 0.15 ms before or after the expected
+ * moment (more in the beginning), and it says: it has changed already, or not yet. The line between the
+ * two kinds is the speed (measured: 0.05 ms sharp, 5 of 240 on the wrong side).
+ *
+ * The chip corrects its crystal in steps of 1.907 ppm: XTCAL (0x1d, bits 7 and
+ * 6, -122.07 ppm each) and OFFSETX (0x14, steps, doubled by bit 7). The driver
+ * sets both from a crystal frequency in mHz, in the device tree or written to
+ * RTC_XT, and rounds towards 0.
+ *
+ * A watch crystal is slower when it is warm, by 4 ppm 11 degrees above its best
+ * temperature: measure with the radio at the temperature it has when it is off.
+ *
+ * Out: "CAL rtc N PPM" while it measures, "CAL rtc temp C" (the charger's die), then "CAL rtc result PPM UNC XT": how
+ * fast the clock is now and what to write to RTC_XT.
+ */
+#define RTC_BUS "/dev/i2c-0"
+#define RTC_ADDR 0x69
+#define RTC_S 100
+#define RTC_STEP 1.907349
+#define RTC_XTCAL 122.07
+#define RTC_XT_NOM 32768000.0
+static struct { double t[4 * RTC_S], v[4 * RTC_S]; int n; } rtc_sx;
+static struct { double t[2 * RTC_S], s[2 * RTC_S]; bool after[2 * RTC_S]; int n; } rtc_ck;
+static pthread_mutex_t rtc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static double rtc_raw(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+    return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static int rtc_read(int fd, uint8_t reg, uint8_t *b, int n)
+{
+    struct i2c_msg m[2] = { { RTC_ADDR, 0, 1, &reg }, { RTC_ADDR, I2C_M_RD, (uint16_t)n, b } };
+    struct i2c_rdwr_ioctl_data d = { m, 2 };
+
+    return ioctl(fd, I2C_RDWR, &d) == 2 ? 0 : -1;
+}
+
+/* the straight line through v over t: the slope and its uncertainty */
+static double rtc_line(const double *t, const double *v, int n, double *unc)
+{
+    double mt = 0, mv = 0, tt = 0, tv = 0, e = 0;
+
+    for (int i = 0; i < n; i++) {
+        mt += t[i] / n;
+        mv += v[i] / n;
+    }
+    for (int i = 0; i < n; i++) {
+        tt += (t[i] - mt) * (t[i] - mt);
+        tv += (t[i] - mt) * (v[i] - mv);
+    }
+    const double g = tv / tt;
+    for (int i = 0; i < n; i++) {
+        const double d = v[i] - mv - g * (t[i] - mt);
+        e += d * d;
+    }
+    *unc = sqrt(e / (n - 2) / tt);
+    return g;
+}
+
+/* a line of slope g (seconds of CLOCK_MONOTONIC_RAW in one of the RTC): how far
+ * the reads on its wrong side are from it, in seconds, with the best offset */
+static double rtc_breaks(double g)
+{
+    double a = -0.01, b = 0.01, best = 0; /* the first moment is near 0 */
+
+    for (int k = 0; k < 40; k++) {
+        const double m[2] = { a + (b - a) / 3, b - (b - a) / 3 };
+        double e[2] = { 0, 0 };
+        for (int q = 0; q < 2; q++)
+            for (int i = 0; i < rtc_ck.n; i++) {
+                const double d = rtc_ck.t[i] - m[q] - g * rtc_ck.s[i];
+                e[q] += rtc_ck.after[i] ? fmax(0, -d) : fmax(0, d);
+            }
+        if (e[0] < e[1])
+            b = m[1];
+        else
+            a = m[0];
+        best = fmin(e[0], e[1]);
+    }
+    return best;
+}
+
+/* the slope, and half the width of what fits nearly as well */
+static double rtc_fit(double *unc)
+{
+    double a = 1 - 400e-6, b = 1 + 400e-6, lo, hi;
+
+    for (int k = 0; k < 50; k++) {
+        const double m1 = a + (b - a) / 3, m2 = b - (b - a) / 3;
+        if (rtc_breaks(m1) < rtc_breaks(m2))
+            b = m2;
+        else
+            a = m1;
+    }
+    const double g = (a + b) / 2, limit = rtc_breaks(g) + 0.05e-3;
+    for (a = g - 400e-6, b = g; b - a > 1e-9;)
+        if (rtc_breaks((a + b) / 2) > limit)
+            a = (a + b) / 2;
+        else
+            b = (a + b) / 2;
+    lo = b;
+    for (a = g, b = g + 400e-6; b - a > 1e-9;)
+        if (rtc_breaks((a + b) / 2) > limit)
+            b = (a + b) / 2;
+        else
+            a = (a + b) / 2;
+    hi = a;
+    *unc = (hi - lo) / 2;
+    return (hi + lo) / 2;
+}
+
+/* the samples of the SX1255, about twice in a second */
+static void *rtc_samples(void *arg)
+{
+    static int32_t b[2 * 4096];
+    snd_pcm_t *c = arg;
+    snd_pcm_status_t *st;
+    uint64_t n = 0;
+    double next = 0, t0 = 0, n0 = 0;
+
+    snd_pcm_status_alloca(&st);
+    while (!quit) {
+        const snd_pcm_sframes_t k = snd_pcm_readi(c, b, 4096);
+        struct timespec h;
+        if (k < 0) { /* samples are lost: no result is better than a wrong one */
+            pthread_mutex_lock(&rtc_lock);
+            rtc_sx.n = -1;
+            pthread_mutex_unlock(&rtc_lock);
+            return NULL;
+        }
+        n += (uint64_t)k;
+        if (snd_pcm_status(c, st) < 0)
+            continue;
+        snd_pcm_status_get_htstamp(st, &h);
+        const double t = (double)h.tv_sec + h.tv_nsec * 1e-9, v = (double)(n + snd_pcm_status_get_avail(st)) / TX_RATE;
+        if (t < next)
+            continue;
+        if (next == 0) { /* the start settles */
+            next = t + 1;
+            continue;
+        }
+        if (t0 == 0) {
+            t0 = t;
+            n0 = v;
+        }
+        next = t + 0.5;
+        pthread_mutex_lock(&rtc_lock);
+        if (rtc_sx.n < 4 * RTC_S) {
+            rtc_sx.t[rtc_sx.n] = t - t0;
+            rtc_sx.v[rtc_sx.n++] = v - n0;
+        }
+        pthread_mutex_unlock(&rtc_lock);
+    }
+    return NULL;
+}
+
+static int cal_rtc(void)
+{
+    const int fd = open(RTC_BUS, O_RDWR | O_CLOEXEC);
+    const struct sched_param sp = { .sched_priority = 40 };
+    snd_pcm_t *c;
+    snd_pcm_sw_params_t *sw;
+    pthread_t th;
+    uint8_t b[2], x14, x1d;
+    double t0, aim = 0, uc = 0, us = 0, ppm = 0;
+    bool ok = true;
+
+    if (fd < 0 || rtc_read(fd, 0x14, &x14, 1) != 0 || rtc_read(fd, 0x1d, &x1d, 1) != 0) {
+        out("ERR RTC");
+        return 1;
+    }
+    par.rate = TX_RATE;
+    par.ppm = 0;
+    pthread_mutex_lock(&sx_lock);
+    sx_rx_config();
+    pthread_mutex_unlock(&sx_lock);
+    c = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 4096, 65536, 1);
+    if (!c) {
+        out("ERR capture");
+        return 1;
+    }
+    snd_pcm_sw_params_alloca(&sw);
+    if (snd_pcm_sw_params_current(c, sw) < 0 || snd_pcm_sw_params_set_tstamp_mode(c, sw, SND_PCM_TSTAMP_ENABLE) < 0 ||
+        snd_pcm_sw_params_set_tstamp_type(c, sw, SND_PCM_TSTAMP_TYPE_MONOTONIC_RAW) < 0 || snd_pcm_sw_params(c, sw) < 0 ||
+        pthread_create(&th, NULL, rtc_samples, c) != 0) {
+        out("ERR capture");
+        snd_pcm_close(c);
+        return 1;
+    }
+    sched_setscheduler(0, SCHED_FIFO, &sp); /* this thread, it sleeps nearly always */
+    const double begin = rtc_raw();
+    double said = begin;
+    unsigned dice = 1;
+    /* about when it changes, to begin with */
+    int first = -1, v = -1;
+    while (!quit && ok && v == first && rtc_raw() - begin < 3) {
+        ok = rtc_read(fd, 0x01, b, 1) == 0;
+        v = (b[0] >> 4 & 7) * 10 + (b[0] & 15);
+        if (first < 0)
+            first = v;
+        usleep(200);
+    }
+    ok = ok && v != first;
+    t0 = rtc_raw();
+    for (int i = 1; !quit && ok && i <= RTC_S; i++) {
+        /* wide first, the first moment was found with many reads and is late */
+        const double wide = 0.15 + 0.85 * exp(-i / 5.0);
+        const double at = t0 + i + aim + ((dice = dice * 1103515245u + 12345) / 65536 % 1001 / 500.0 - 1) * wide * 1e-3;
+        while (!quit && rtc_raw() < at - 0.02)
+            usleep(10000);
+        while (rtc_raw() < at - 0.0003)
+            usleep(50);
+        while (rtc_raw() < at)
+            ;
+        const double a = rtc_raw();
+        ok = rtc_read(fd, 0x01, b, 1) == 0;
+        const bool after = (b[0] >> 4 & 7) * 10 + (b[0] & 15) == (v + i) % 60;
+        if (a - at < 0.003) { /* else this program was late, and it says nothing */
+            rtc_ck.t[rtc_ck.n] = (a + rtc_raw()) / 2 - t0;
+            rtc_ck.after[rtc_ck.n] = after;
+            rtc_ck.s[rtc_ck.n++] = i;
+            aim += (after ? -0.3 : 0.3) * wide * 1e-3; /* towards the moment, and after it */
+        }
+        if (rtc_raw() - said < 10 || rtc_ck.n < 20)
+            continue;
+        said = rtc_raw();
+        pthread_mutex_lock(&rtc_lock);
+        ok = ok && rtc_sx.n >= 0;
+        if (ok && rtc_sx.n > 8) {
+            const double gc = 1 / rtc_fit(&uc), gs = rtc_line(rtc_sx.t, rtc_sx.v, rtc_sx.n, &us);
+            /* a correction of -0.1 ppm: the crystal is 0.1 ppm high */
+            ppm = (gc / gs * (1 - cfg.ppm * 1e-6) - 1) * 1e6;
+        }
+        pthread_mutex_unlock(&rtc_lock);
+        out("CAL rtc %d %+.2f (%.2f %.2f) %d", (int)(said - begin), ppm, uc * 1e6, us * 1e6, rtc_ck.n);
+    }
+    const bool full = !quit && ok && rtc_ck.n > RTC_S / 2;
+    quit = 1;
+    pthread_join(th, NULL);
+    snd_pcm_close(c);
+    close(fd);
+    if (!full) {
+        out("CAL rtc none");
+        return 1;
+    }
+    const int off = (int8_t)(uint8_t)(x14 << 1) / 2 * (x14 & 0x80 ? 2 : 1);
+    const double have = RTC_STEP * off - RTC_XTCAL * (x1d >> 6), want = have - ppm;
+    /* the nearest step, from its middle: the driver cuts the rest off */
+    const int coarse = want < -RTC_XTCAL ? 1 : 0;
+    const int step = (int)lround((want + RTC_XTCAL * coarse) / RTC_STEP);
+    const double mid = RTC_STEP * (step + (step > 0 ? 0.5 : step < 0 ? -0.5 : 0)) - RTC_XTCAL * coarse;
+    out("CAL rtc temp %.1f", charger("DieTemperature"));
+    out("CAL rtc set now %+.1f ppm, wanted %+.1f", have, want);
+    out("CAL rtc result %+.2f %.2f %.0f", ppm, hypot(uc, 2 * us) * 1e6, RTC_XT_NOM * (1 - mid * 1e-6));
+    return 0;
+}
+
 static void on_signal(int s)
 {
     (void)s;
@@ -1906,7 +2185,7 @@ static void on_signal(int s)
 static void usage(const char *p)
 {
     fprintf(stderr,
-            "usage: %s lo|rxdc|iq|freq [-x PPM] [-l LNA] [-p PGA] [-M MIX] [-d DAC] [-o DC]\n"
+            "usage: %s lo|rxdc|iq|freq|rtc [-x PPM] [-l LNA] [-p PGA] [-M MIX] [-d DAC] [-o DC]\n"
             "  lo    the LO leakage correction for each mixer gain -37.5..-7.5 dB, through\n"
             "        the chip's loopback, the board PA off (about 20 s)\n"
             "  rxdc  the receiver's DC offset, 10 points 360-510 MHz (about 14 s)\n"
@@ -1914,6 +2193,8 @@ static void usage(const char *p)
             "        (420-450 MHz, then over the mixer gain), through the chip's loopback,\n"
             "        the board PA off (about 90 s)\n"
             "  freq  the frequency correction on air: GNSS, DVB-T/T2 (about 20 s)\n"
+            "  rtc   the speed of the battery-backed clock against the crystal of the\n"
+            "        SX1255, -x its frequency correction (100 s)\n"
             "  txresp  the transmitter's response over the band through the loopback, and\n"
             "        with the compensation of txcomp.h (linht-cari UL), about 30 s\n"
             "  dpd   the PA's predistortion, the board PA ON: a dummy load on the antenna!\n"
@@ -1924,7 +2205,7 @@ static void usage(const char *p)
             "      to test with)\n"
             "  -l -p  LNA and PGA gain, dB (20, 24), -M -d mixer and DAC gain, -o the TX\n"
             "      DC correction (0.04+0.03j)\n"
-            "stdout: CAL ... lines, the last CAL ... done (lo, rxdc, iq), result or none (freq)\n",
+            "stdout: CAL ... lines, the last CAL ... done (lo, rxdc, iq), result or none (freq, rtc)\n",
             p);
 }
 
@@ -1933,7 +2214,7 @@ int main(int argc, char **argv)
     int c, r;
 
     if (argc < 2 || (strcmp(argv[1], "lo") && strcmp(argv[1], "rxdc") && strcmp(argv[1], "iq") &&
-                     strcmp(argv[1], "freq") && strcmp(argv[1], "dpd") &&
+                     strcmp(argv[1], "freq") && strcmp(argv[1], "dpd") && strcmp(argv[1], "rtc") &&
                      strcmp(argv[1], "txresp"))) {
         usage(argv[0]);
         return argc > 1 && !strcmp(argv[1], "-h") ? 0 : 1;
@@ -1980,6 +2261,7 @@ int main(int argc, char **argv)
         : !strcmp(what, "iq")   ? cal_iqbal()
         : !strcmp(what, "dpd")  ? cal_dpd()
         : !strcmp(what, "txresp") ? cal_txresp()
+        : !strcmp(what, "rtc")  ? cal_rtc()
                                 : cal_freq();
     rf_off();
     sx1255_enable_rx(false);
