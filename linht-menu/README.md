@@ -140,7 +140,9 @@ picture, so they can be tested on a PC without raylib.
   - Tracks (table `trk`): SOTA HILLS, DXPEDITION (islands, piers, a jump),
     GREYLINE (a highway that crosses itself, boosts), AURORA (hairpins, a
     frozen lake), MOONBOUNCE (low gravity, crevasses), CONTEST CITY (streets,
-    three crossings) and WATERFALL (a road in space without edges). A track is a list of points with the radius of the corner, the
+    three crossings) and WATERFALL (a road in space without edges). On
+    PILE-UP the others drive the racing line, work together, and a hit by a
+    shell takes all coins. A track is a list of points with the radius of the corner, the
     width and what the road is from there on.
   - Levels (table `lev`), up and down next to the driver: QRP (easy), QSO,
     CONTEST and PILE-UP. On the last two the others get ammunition over time,

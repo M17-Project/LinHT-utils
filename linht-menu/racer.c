@@ -347,6 +347,7 @@ static struct {
     float w;          /* half the width */
     uint8_t t, pad;   /* T_, a boost is here */
     uint8_t cross;    /* on a crossing 1, the stripes in front of it 2 */
+    float o, lx, ly, lc; /* the racing line: beside the middle, where, how much it turns */
 } tr[TMAX];
 static int tn; /* points, 4 units apart */
 static int ramp[4], ramps;        /* the points where a gap begins */
@@ -493,6 +494,58 @@ static void track_make(void)
                     if (v && tr[ti(j + q)].cross != 1)
                         tr[ti(j + q)].cross = v;
                 }
+}
+
+static float bend(float ax, float ay, float bx, float by, float cx, float cy)
+{
+    const float l = hypotf(bx - ax, by - ay) * hypotf(cx - bx, cy - by) * hypotf(cx - ax, cy - ay);
+
+    return l > 1e-3f ? 2 * ((bx - ax) * (cy - by) - (by - ay) * (cx - bx)) / l : 0;
+}
+
+/* The racing line for the drivers of PILE-UP: each point goes to where the line
+ * bends as much as at the points before and after it, first in long steps, then
+ * in short ones (the method K1999 by Remi Coulom). */
+static void line_make(void)
+{
+    for (int step = 64; step; step /= 2) {
+        const int n = tn / step;
+        for (int it = 0; it < 60; it++)
+            for (int j = 0; j < n; j++) {
+                int at[5];
+                for (int q = 0; q < 5; q++)
+                    at[q] = (j + q - 2 + n) % n * tn / n;
+                float x[5], y[5];
+                for (int q = 0; q < 5; q++) {
+                    x[q] = tr[at[q]].x - sinf(tr[at[q]].a) * tr[at[q]].o;
+                    y[q] = tr[at[q]].y + cosf(tr[at[q]].a) * tr[at[q]].o;
+                }
+                const int i = at[2];
+                const float nx = -sinf(tr[i].a), ny = cosf(tr[i].a), dx = x[3] - x[1], dy = y[3] - y[1];
+                const float c0 = bend(x[0], y[0], x[1], y[1], x[2], y[2]), c1 = bend(x[2], y[2], x[3], y[3], x[4], y[4]);
+                const float l0 = hypotf(x[2] - x[1], y[2] - y[1]), l1 = hypotf(x[3] - x[2], y[3] - y[2]);
+                const float want = (l1 * c0 + l0 * c1) / (l0 + l1 + 1e-6f), cr = dx * ny - dy * nx;
+                if (fabsf(cr) < 1e-3f)
+                    continue;
+                float o = -(dx * (tr[i].y - y[1]) - dy * (tr[i].x - x[1])) / cr; /* straight between its neighbours */
+                const float one = bend(x[1], y[1], tr[i].x + nx * (o + 0.1f), tr[i].y + ny * (o + 0.1f), x[3], y[3]) * 10;
+                if (fabsf(one) > 1e-9f)
+                    o += want / one;
+                const float most = tr[i].w - (tr[i].t == T_GAP || tr[i].t == T_WOOD ? 22 : trk[theme].water == W_VOID ? 17 : 13);
+                tr[i].o = fmaxf(-most, fminf(most, o));
+            }
+        for (int j = 0; j < n && step > 1; j++) { /* the points between */
+            const int a = j * tn / n, b = (j + 1) * tn / n;
+            for (int i = a + 1; i < b; i++)
+                tr[i].o = tr[a].o + (tr[b % tn].o - tr[a].o) * (i - a) / (b - a);
+        }
+    }
+    for (int i = 0; i < tn; i++) {
+        tr[i].lx = tr[i].x - sinf(tr[i].a) * tr[i].o;
+        tr[i].ly = tr[i].y + cosf(tr[i].a) * tr[i].o;
+    }
+    for (int i = 0; i < tn; i++)
+        tr[i].lc = 4 * bend(tr[ti(i - 5)].lx, tr[ti(i - 5)].ly, tr[i].lx, tr[i].ly, tr[ti(i + 5)].lx, tr[ti(i + 5)].ly);
 }
 
 /* the distance to the road everywhere, coarse: one value for each 8 x 8 units,
@@ -1048,6 +1101,7 @@ static bool world_make(void)
     }
     atomic_store(&rows_done, 0);
     track_make();
+    line_make();
     rdist_make();
     things_make();
     struct rows up = { 0, TEX / 2 }, low = { TEX / 2, TEX };
@@ -1133,6 +1187,14 @@ static const struct {
 
 /* the levels. Everything that makes it harder is here */
 #define LEVELS 4
+#ifndef RACER_PRO /* the tests compare both */
+#define RACER_PRO true
+#define RACER_FAIR 1.0f
+#define RACER_PULL 0.08f /* faster when they are behind */
+#endif
+#ifndef RACER_PAY
+#define RACER_PAY 3.0f /* 1.9 as before was too much for drivers who use it well */
+#endif
 static const struct {
     const char *name, *about;
     float fair;             /* how fast the others are, 1: as the player */
@@ -1143,11 +1205,12 @@ static const struct {
     float gap;              /* seconds from one disturbance to the next, 0: none */
     int kinds;              /* how many of EV_ */
     bool block;             /* they get in the way of who wants to pass */
+    bool pro;               /* they drive the racing line, work together, and a hit takes all coins */
 } lev[LEVELS] = {
-    { "QRP", "QRP: take it easy", 0.80f, 0, 0.3f, 2, 1, 0, 0, 0, false },
-    { "QSO", "QSO: the normal race", 0.86f, 0, 1, 2, 1, 0, 0, 0, false },
-    { "CONTEST", "CONTEST: oil, QRM, QSB", 0.91f, 4.5f, 3, 3, 2, 5, 13, 3, true },
-    { "PILE-UP", "PILE-UP: good luck, OM", 0.97f, 1.9f, 6, 3, 2, 9, 7, 4, true },
+    { "QRP", "QRP: take it easy", 0.80f, 0, 0.3f, 2, 1, 0, 0, 0, false, false },
+    { "QSO", "QSO: the normal race", 0.86f, 0, 1, 2, 1, 0, 0, 0, false, false },
+    { "CONTEST", "CONTEST: oil, QRM, QSB", 0.91f, 4.5f, 3, 3, 2, 5, 13, 3, true, false },
+    { "PILE-UP", "PILE-UP: good luck, OM", RACER_FAIR, RACER_PAY, 6, 3, 2, 9, 7, 4, true, RACER_PRO },
 };
 static int level = 1;
 
@@ -1174,6 +1237,7 @@ struct kart {
     float z, vz, wet, pad;  /* in the air, in the water, on a boost */
     float pay, safe;        /* ammunition of the others, after a hit */
     float slide, way; /* on oil, and to which side it turns */
+    float tow;        /* in the slipstream, seconds */
     float spin, blind, light; /* hit by a shell, blinded, the own flashlight is on */
     double lap_t, best, end; /* end: the time of its race, 0 not there yet */
 };
@@ -1518,6 +1582,8 @@ static bool target(int i, float dist, float angle)
 {
     const int n = in_front(i, dist, angle);
 
+    if (lev[level].pro && i)
+        return n == 0; /* they do not shoot at each other */
     return n == 0 || (n > 0 && (!i || !lev[level].pay || frand() < 0.25f));
 }
 
@@ -1542,7 +1608,7 @@ static void shells_step(float dt)
         float gx = tr[ti(at + 14)].x, gy = tr[ti(at + 14)].y, near_ = 105;
         for (int i = 0; i < 3; i++) {
             const float d = hypotf(k[i].x - shell[j].x, k[i].y - shell[j].y);
-            if (i == shell[j].by && shell[j].age < 1.2f)
+            if ((i == shell[j].by && shell[j].age < 1.2f) || (lev[level].pro && i && shell[j].by && !demo))
                 continue;
             if (d < near_ && fabsf(wrap(atan2f(k[i].y - shell[j].y, k[i].x - shell[j].x) - shell[j].a)) < 1.2f) {
                 near_ = d;
@@ -1559,9 +1625,14 @@ static void shells_step(float dt)
                 k[i].v *= 0.5f;
                 for (int n = 0; n < 5; n++)
                     smoke(k[i].x, k[i].y, 9, 0.6f, -1);
+                const int lost = lev[level].pro ? k[i].coins : 0; /* for who has hit */
+                k[i].coins -= lost;
+                k[shell[j].by].coins = k[shell[j].by].coins + lost > 4 ? 4 : k[shell[j].by].coins + lost;
                 if (!i || !shell[j].by) {
+                    char t[16];
                     atomic_fetch_add(&rs.hit, 1);
-                    tell(i ? "HIT! QRM" : "QRM!", 1.0);
+                    snprintf(t, sizeof(t), i ? "HIT! +%d" : "QRM! -%d", lost);
+                    tell(lost ? t : i ? "HIT! QRM" : "QRM!", 1.0);
                 }
             }
         }
@@ -1572,11 +1643,58 @@ static void shells_step(float dt)
     }
 }
 
+/* oil on the racing line: x, y is where the kart wants to go, 'ahead' points
+ * from here. A point beside the oil instead, counted along the road, so it works
+ * in a bend as well */
+static void around_oil(const struct kart *q, int ahead, float *x, float *y)
+{
+    int first = ahead + 16;
+
+    for (int j = 0; j < OILS; j++) {
+        if (!oil_on(j) || hypotf(oil[j].x - q->x, oil[j].y - q->y) > 4.5f * (ahead + 16))
+            continue;
+        int m = 0;
+        float d = 1e9f;
+        for (int n = 0; n <= ahead + 16; n++) {
+            const float e = hypotf(oil[j].x - tr[ti(q->at + n)].x, oil[j].y - tr[ti(q->at + n)].y);
+            if (e < d) {
+                d = e;
+                m = n;
+            }
+        }
+        if (m < 2 || m >= first)
+            continue;
+        const int t = ti(q->at + m), a = ti(q->at + (m > ahead ? ahead : m)); /* steer for it early */
+        const float at = (oil[j].y - tr[t].y) * cosf(tr[t].a) - (oil[j].x - tr[t].x) * sinf(tr[t].a);
+        if (fabsf(at - tr[t].o) > 24)
+            continue;
+        float to = at + (tr[t].o > at ? 26 : -26); /* the side of the racing line, if there is road */
+        if (fabsf(to) > tr[t].w - 8)
+            to = at + (tr[t].o > at ? -26 : 26);
+        to = fmaxf(-tr[a].w + 8, fminf(tr[a].w - 8, to));
+        *x = tr[a].x - sinf(tr[a].a) * to;
+        *y = tr[a].y + cosf(tr[a].a) * to;
+        first = m;
+    }
+}
+
+/* somebody is close in front and goes the same way */
+static bool in_tow(int i)
+{
+    for (int j = 0; j < 3; j++) {
+        const float dx = k[j].x - k[i].x, dy = k[j].y - k[i].y, f = dx * cosf(k[i].va) + dy * sinf(k[i].va);
+        if (j != i && f > 18 && f < 95 && fabsf(dy * cosf(k[i].va) - dx * sinf(k[i].va)) < 15 && fabsf(wrap(k[j].va - k[i].va)) < 0.35f)
+            return true;
+    }
+    return false;
+}
+
 static void kart_step(int i, const struct racer_held *h, float dt)
 {
     struct kart *q = &k[i];
     float steer = 0, fac = 1;
     bool brake = false, fire = false;
+    const bool pro = lev[level].pro && i;
 
     /* where on the track */
     float bd = 1e9f;
@@ -1617,6 +1735,7 @@ static void kart_step(int i, const struct racer_held *h, float dt)
         const int t = ti(q->at + ahead);
         const float room = tr[t].t == T_WOOD || tr[t].t == T_GAP ? 0.15f : fminf(1.3f, tr[t].w / 40);
         float lane = (q->lane + 8 * sinf(q->at * 0.02f + i * 2)) * room * (trk[theme].water == W_VOID ? 0.7f : 1);
+        bool way_in = false;
         if (lev[level].block && i) { /* in front of the player: in the way */
             const float dx = k[0].x - q->x, dy = k[0].y - q->y, d = hypotf(dx, dy);
             if (d < 120 && cosf(q->a) * dx + sinf(q->a) * dy < 0) {
@@ -1624,23 +1743,33 @@ static void kart_step(int i, const struct racer_held *h, float dt)
                 lane = (k[0].y - tr[p].y) * cosf(tr[p].a) - (k[0].x - tr[p].x) * sinf(tr[p].a);
                 const float most = tr[p].w - (trk[theme].water == W_VOID ? 18 : 12);
                 lane = fmaxf(-most, fminf(most, lane));
+                way_in = true;
             }
         }
-        const float gx = tr[t].x + cosf(tr[t].a + PI / 2) * lane, gy = tr[t].y + sinf(tr[t].a + PI / 2) * lane;
+        if (pro && !way_in)
+            lane = tr[t].o + fmaxf(-tr[t].w - tr[t].o + 12, fminf(tr[t].w - tr[t].o - 12, 0.2f * q->lane));
+        float gx = tr[t].x + cosf(tr[t].a + PI / 2) * lane, gy = tr[t].y + sinf(tr[t].a + PI / 2) * lane;
+        if (pro)
+            around_oil(q, ahead, &gx, &gy);
         const float e = wrap(atan2f(gy - q->y, gx - q->x) - q->va);
         steer = e * 4 > 1 ? 1 : e * 4 < -1 ? -1 : e * 4;
         brake = fabsf(e) > 0.45f && q->v > 95;
         /* what the sharpest corner ahead allows */
         for (int j = 2; j < 4 + (int)(q->v * 0.16f); j += 2) {
-            const float c = fabsf(tr[ti(q->at + j)].c);
+            const float c = fabsf(pro && !way_in ? tr[ti(q->at + j)].lc : tr[ti(q->at + j)].c);
             const float can = c > 0.02f ? 4 / c * drv[q->d].turn * (0.80f + 0.35f * trk[theme].grip) * 0.98f : 1e3f;
             brake |= q->v > can + j * 3.2f;
         }
         fire = q->coins == 4 && fabsf(tr[ti(q->at + 12)].c) < 0.012f && fabsf(tr[ti(q->at + 30)].c) < 0.02f;
+        if (pro) {
+            fire = q->coins == 4;
+            for (int j = 4; j < 46; j += 3)
+                fire &= fabsf(tr[ti(q->at + j)].lc) < 0.022f;
+        }
         /* not faster than fair: a little help for who is behind */
         const float gap = (progress(&k[0]) - progress(q)) / tn;
         if (i)
-            fac = lev[level].fair + fmaxf(-0.045f, fminf(0.04f, gap * 0.35f));
+            fac = lev[level].fair + (pro ? fmaxf(0, fminf(RACER_PULL, gap * 0.8f)) : fmaxf(-0.045f, fminf(0.04f, gap * 0.35f)));
     }
 
     /* the others, and the demo, use them when somebody is in front or behind */
@@ -1650,14 +1779,26 @@ static void kart_step(int i, const struct racer_held *h, float dt)
             q->pay = 0;
             q->coins += q->coins < 4;
         }
-        if (q->coins >= lev[level].shell && frand() < 0.55f * p && target(i, 340, 0.8f)) {
+        float shells = 0.55f, lights = lev[level].pay > 0 ? 0.10f : 0.30f, spill = 0.16f;
+        if (pro) {
+            /* the other one is in front of the player: he is between the two */
+            const struct kart *o = &k[3 - i];
+            const float lead = (progress(o) - progress(&k[0])) * 4;
+            shells = lead > 0 && lead < 350 ? 0.7f : 0.25f;
+            /* the light just before a corner */
+            lights = 0;
+            for (int j = 10; j < 28; j += 3)
+                lights = fabsf(tr[ti(k[0].at + j)].c) > 0.035f ? 0.5f : lights;
+            spill = 0.4f;
+        }
+        if (q->coins >= lev[level].shell && frand() < shells * p && target(i, 340, 0.8f)) {
             shoot(i);
-        } else if (q->coins >= lev[level].light && frand() < (lev[level].pay > 0 ? 0.10f : 0.30f) * p && target(i, 120, 0.35f)) {
+        } else if (q->coins >= lev[level].light && frand() < lights * p && target(i, 120, 0.35f)) {
             flash(i);
-        } else if (q->coins >= OIL_COINS && frand() < 0.16f * p) {
+        } else if (q->coins >= OIL_COINS && frand() < spill * p) {
             for (int j = 0; j < 3; j++) {
                 const float dx = k[j].x - q->x, dy = k[j].y - q->y, d = hypotf(dx, dy);
-                if (j != i && d > 45 && d < 190 && cosf(q->a) * dx + sinf(q->a) * dy < -0.85f * d) {
+                if (j != i && (!pro || !j) && d > 45 && d < 190 && cosf(q->a) * dx + sinf(q->a) * dy < -0.85f * d) {
                     drop(i);
                     break;
                 }
@@ -1716,6 +1857,8 @@ static void kart_step(int i, const struct racer_held *h, float dt)
         q->pad = 0.75f;
     }
     q->pad -= dt;
+    q->tow = lev[level].pro && !air && q->spin <= 0 && in_tow(i) ? fminf(1, q->tow + dt) : fmaxf(0, q->tow - 2 * dt);
+    vm *= 1 + 0.07f * q->tow;
     if (q->turbo > 0)
         vm *= 1.42f;
     else if (q->pad > 0)
