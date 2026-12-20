@@ -45,6 +45,7 @@
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
+#include <sys/timex.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -416,6 +417,7 @@ static struct {
     char iq_rx[640], iq_tx[640]; /* IQ correction tables MHZ:RE:IM,... from CAL */
     double freq_corr_temp;       /* degrees C at the last CAL 3, NAN none */
     double rtc_xt, rtc_temp;     /* CAL 6: what RTC_XT gets, mHz (0: not measured), degrees C then */
+    double cpu_ppm;              /* CAL 6: the processor's crystal, it keeps the time while the radio is on, NAN none */
     /* transmit power levels, W, one per mode (caltab.h): set in each mode's
      * window, FM and M17 0.1..5, TETRA and SSB 0.1..2 (2: their top) */
     float fm_w, m17_w, tetra_w, ssb_w;
@@ -542,6 +544,7 @@ static void load_settings(void)
     cfg.freq_corr_temp = yaml_num(t, "freq_corr_temp", NAN); /* null: NAN */
     cfg.rtc_xt = yaml_num(t, "rtc_xt", 0);
     cfg.rtc_temp = yaml_num(t, "rtc_temp", NAN);
+    cfg.cpu_ppm = yaml_num(t, "cpu_ppm", NAN);
     cfg.i_dc = yaml_num(t, "i_dc", 0);
     cfg.q_dc = yaml_num(t, "q_dc", 0);
     cfg.iq_bal = yaml_num(t, "iq_bal", 0);
@@ -3164,7 +3167,7 @@ enum { CAL_NONE, CAL_LO, CAL_RXDC, CAL_FREQ, CAL_DPD, CAL_IQ, CAL_RTC, CAL_CLEAR
 /* The battery-backed clock: the frequency of its crystal, mHz. The driver
  * starts with the one of the device tree, so it is set again at each start. */
 #define RTC_XT "/sys/class/rtc/rtc1/xt_frequency"
-#define RTC_WARM 33 /* degrees C of the charger: warmer than a radio that is off */
+#define RTC_WARM 36 /* degrees C of the charger: warmer than a radio that is off */
 
 static bool rtc_set_xt(double xt)
 {
@@ -3174,6 +3177,14 @@ static bool rtc_set_xt(double xt)
         return false;
     fprintf(f, "%.0f\n", xt);
     return fclose(f) == 0;
+}
+
+/* the system clock against a crystal that is ppm too fast */
+static bool clock_set_rate(double ppm)
+{
+    struct timex t = { .modes = ADJ_FREQUENCY, .freq = lround(-ppm * 65536) };
+
+    return fabs(ppm) < 400 && adjtimex(&t) != -1;
 }
 
 static struct {
@@ -3205,6 +3216,7 @@ static struct {
     int qpn, qmn;       /* IQ over the PGA and over the mixer gain */
     float qpg[16], qpre[16], qpim[16], qmx[16], qmre[16], qmim[16];
     float rppm, runc;   /* RTC: how fast it is now, the uncertainty */
+    float rcpu;         /* RTC: the processor's crystal, NAN none */
     double rxt;         /* RTC: what RTC_XT gets */
     int rsec;           /* RTC: seconds measured */
     char note[32];
@@ -3321,7 +3333,7 @@ static void cal_rtc_start(void)
     snprintf(ppm, sizeof(ppm), "%.3f", cfg.freq_corr);
     char *const argv[] = { CAL_BIN, "rtc", "-x", ppm, "-l", CAL_LNA, NULL };
     cal_spawn(CAL_RTC, 120, argv);
-    cal.ftemp = NAN;
+    cal.ftemp = cal.rcpu = NAN;
 }
 
 /* the measuring program ended or is ended: back to the idle state */
@@ -3470,6 +3482,8 @@ static void cal_line(char *l)
             snprintf(cal.note, sizeof(cal.note), cal.ok ? "" : "not steady");
         } else if (sscanf(l, "CAL rtc temp %f", &p) == 1) {
             cal.ftemp = p;
+        } else if (sscanf(l, "CAL rtc cpu %f", &p) == 1) {
+            cal.rcpu = p;
         } else if (sscanf(l, "CAL rtc %d %f", &n, &p) == 2) {
             cal.rsec = n;
             cal.rppm = p;
@@ -3721,10 +3735,18 @@ static void cal_save(void)
     }
     if (cal.what == CAL_RTC) {
         char v[16];
-        ok = rtc_set_xt(cal.rxt);
+        const bool warm = cal.ftemp > RTC_WARM;
+        ok = !isnan(cal.rcpu) && clock_set_rate(cal.rcpu);
         if (ok) {
+            snprintf(v, sizeof(v), "%.2f", cal.rcpu);
+            ok = yaml_set_sub("rf", "cpu_ppm", v, "#crystal of the processor, ppm, from CAL: the time while the radio is on") == 0;
+            cfg.cpu_ppm = cal.rcpu;
+        }
+        if (!warm)
+            ok = rtc_set_xt(cal.rxt) && ok;
+        if (ok && !warm) {
             snprintf(v, sizeof(v), "%.0f", cal.rxt);
-            ok = yaml_set_sub("rf", "rtc_xt", v, "#crystal of the battery-backed clock, mHz, from CAL, 0 not measured") == 0;
+            ok &= yaml_set_sub("rf", "rtc_xt", v, "#crystal of the battery-backed clock, mHz, from CAL, 0 not measured") == 0;
             snprintf(v, sizeof(v), isnan(cal.ftemp) ? "null" : "%.1f", (double)cal.ftemp);
             ok &= yaml_set_sub("rf", "rtc_temp", v, "#degrees C at its calibration (charger die)") == 0;
             cfg.rtc_xt = cal.rxt;
@@ -3923,7 +3945,7 @@ static void draw_cal(void)
        cfg.iq_rx[0] && cfg.iq_tx[0] ? "RX, TX tables" : "not set");
     if (!cal.what) { /* else the measurement has this row */
         if (cfg.rtc_xt <= 0)
-            kv(5, false, "6 Clock", C_DIM, "not measured");
+            kv(5, false, "6 Clock", isnan(cfg.cpu_ppm) ? C_DIM : C_WARN, "%s", isnan(cfg.cpu_ppm) ? "not measured" : "again when cold");
         else if (isnan(cfg.rtc_temp))
             kv(5, false, "6 Clock", C_VAL, "%+.0f ppm", (cfg.rtc_xt / 32768000 - 1) * 1e6);
         else
@@ -3999,16 +4021,17 @@ static void draw_cal(void)
         text(2, 14 + 12 * 6, cal.fmeas ? C_OK : C_DIM, cal.fline[0][0] ? cal.fline[0] : "# - start calibration");
         text(2, 14 + 12 * 7, cal.fmeas ? C_OK : C_DIM, cal.fline[1][0] ? cal.fline[1] : "(antenna connected)");
     } else if (cal.what == CAL_RTC) {
-        snprintf(b, sizeof(b), "%+.1f ppm, %.1f s/day %s", cal.rppm, fabsf(cal.rppm) * 0.0864f, cal.rppm < 0 ? "slow" : "fast");
+        /* what is left with the corrections that are set now */
+        const float on = cal.rcpu - (isnan(cfg.cpu_ppm) ? 0 : (float)cfg.cpu_ppm);
+        snprintf(b, sizeof(b), "Off %+.1f ppm %+.1f s/day", cal.rppm, cal.rppm * 0.0864f);
         text(2, 14 + 12 * 5, C_OK, b);
-        if (cal.ftemp > RTC_WARM) { /* the crystal will be faster when it is cold */
-            snprintf(b, sizeof(b), "The radio is warm: %.0f\u00b0C", cal.ftemp);
-            text(2, 14 + 12 * 6, C_WARN, b);
-            text(2, 14 + 12 * 7, C_WARN, "Better again when cold");
-        } else {
-            snprintf(b, sizeof(b), "\u00b1%.1f ppm%s", cal.runc, isnan(cfg.freq_corr_temp) ? ", 3 not done" : "");
-            text(2, 14 + 12 * 6, isnan(cfg.freq_corr_temp) ? C_WARN : C_DIM, b);
-        }
+        snprintf(b, sizeof(b), "On %+.1f ppm %+.1f s/day", on, on * 0.0864f);
+        text(2, 14 + 12 * 6, C_OK, b);
+        if (cal.ftemp > RTC_WARM) /* the crystal of the clock will be faster when it is cold */
+            snprintf(b, sizeof(b), "Warm, %.0f\u00b0C: saves only On", cal.ftemp);
+        else
+            snprintf(b, sizeof(b), isnan(cfg.freq_corr_temp) ? "3 is not done: do it first" : "\u00b1%.1f ppm", cal.runc);
+        text(2, 14 + 12 * 7, cal.ftemp > RTC_WARM || isnan(cfg.freq_corr_temp) ? C_WARN : C_DIM, b);
     } else if (cal.what == CAL_CLEAR) {
         text(2, 14 + 12 * 6, C_WARN, "Clear 1, 2, 3 and 5?");
         text(2, 14 + 12 * 7, C_DIM, "DPD and the clock stay");
@@ -7063,7 +7086,7 @@ int main(void)
     /* a crash while TETRA, FM or SSB ran leaves the proxy stopped */
     system("systemctl --no-block start linht-zmq-proxy.service");
     load_settings();
-    if (cfg.rtc_xt > 0 && !rtc_set_xt(cfg.rtc_xt))
+    if ((cfg.rtc_xt > 0 && !rtc_set_xt(cfg.rtc_xt)) || (!isnan(cfg.cpu_ppm) && !clock_set_rate(cfg.cpu_ppm)))
         fprintf(stderr, "linht-menu: the clock's correction cannot be set\n");
     mkdir(RING_DIR, 0755); /* for the file manager of linht-web */
     load_state();

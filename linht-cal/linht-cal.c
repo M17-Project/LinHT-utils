@@ -1927,6 +1927,10 @@ end:
  * A watch crystal is slower when it is warm, by 4 ppm 11 degrees above its best
  * temperature: measure with the radio at the temperature it has when it is off.
  *
+ * While the radio is on the crystal of the processor keeps the time, nothing
+ * corrects it (-39 ppm on one radio, 3.4 s a day). The samples give its error on
+ * the way: "CAL rtc cpu PPM", negative when it is slow.
+ *
  * Out: "CAL rtc N PPM" while it measures, "CAL rtc temp C" (the charger's die), then "CAL rtc result PPM UNC XT": how
  * fast the clock is now and what to write to RTC_XT.
  */
@@ -2083,7 +2087,7 @@ static int cal_rtc(void)
     snd_pcm_sw_params_t *sw;
     pthread_t th;
     uint8_t b[2], x14, x1d;
-    double t0, aim = 0, uc = 0, us = 0, ppm = 0;
+    double t0, aim = 0, uc = 0, us = 0, ppm = 0, cpu = 0;
     bool ok = true;
 
     if (fd < 0 || rtc_read(fd, 0x14, &x14, 1) != 0 || rtc_read(fd, 0x1d, &x1d, 1) != 0) {
@@ -2151,6 +2155,7 @@ static int cal_rtc(void)
             const double gc = 1 / rtc_fit(&uc), gs = rtc_line(rtc_sx.t, rtc_sx.v, rtc_sx.n, &us);
             /* a correction of -0.1 ppm: the crystal is 0.1 ppm high */
             ppm = (gc / gs * (1 - cfg.ppm * 1e-6) - 1) * 1e6;
+            cpu = ((1 - cfg.ppm * 1e-6) / gs - 1) * 1e6;
         }
         pthread_mutex_unlock(&rtc_lock);
         out("CAL rtc %d %+.2f (%.2f %.2f) %d", (int)(said - begin), ppm, uc * 1e6, us * 1e6, rtc_ck.n);
@@ -2171,6 +2176,7 @@ static int cal_rtc(void)
     const int step = (int)lround((want + RTC_XTCAL * coarse) / RTC_STEP);
     const double mid = RTC_STEP * (step + (step > 0 ? 0.5 : step < 0 ? -0.5 : 0)) - RTC_XTCAL * coarse;
     out("CAL rtc temp %.1f", charger("DieTemperature"));
+    out("CAL rtc cpu %+.2f", cpu);
     out("CAL rtc set now %+.1f ppm, wanted %+.1f", have, want);
     out("CAL rtc result %+.2f %.2f %.0f", ppm, hypot(uc, 2 * us) * 1e6, RTC_XT_NOM * (1 - mid * 1e-6));
     return 0;

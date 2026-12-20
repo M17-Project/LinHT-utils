@@ -66,7 +66,13 @@ time -3.8.
 
 A watch crystal is slower when it is warm. That radio had 44 degrees at the
 charger after hours of work. The evening before it was at -0.2 ppm, the
-temperature is the likely reason (not measured in a cold radio yet). So measure before the radio gets warm, the menu warns above 33 degrees.
+temperature is the likely reason (not measured in a cold radio yet). So measure before the radio gets warm. Above 36 degrees the menu does not save
+the value of the clock.
+
+While the radio is on the crystal of the processor keeps the time, the AB1805
+is only read at the start. CAL 6 measures that crystal as well (-39 ppm on the
+first radio, 3.4 s a day) and saves it as `cpu_ppm`, at any temperature.
+linht-menu sets the rate of the system clock with it at each start.
 
 The AB1805 does not change its registers while they are read. Reading it often
 makes its seconds late by 0.5 ms and more, so there is only one read in each
