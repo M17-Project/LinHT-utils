@@ -99,7 +99,7 @@ void m17_rx_iq(struct m17_rx *rx, const int32_t *iq, unsigned frames);
 /* lock lost or the stream stopped: end what is going on */
 void m17_rx_reset(struct m17_rx *rx);
 
-/* the log line format of gr-m17, gui_test reads "[M17_DEC] RX start",
+/* the log line format of gr-m17: "[M17_DEC] RX start",
  * "[M17_DEC] FN xxxx ... e=" and "[M17_DEC] RX end" */
 void say(const char *tag, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 extern int verbose;

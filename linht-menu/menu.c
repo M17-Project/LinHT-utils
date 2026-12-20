@@ -712,7 +712,7 @@ static void load_state(void)
         if (f >= F_MIN && f <= F_MAX)
             st.freq[i] = f;
     }
-    /* M17: vfo_0 of settings.yaml, which gui_test uses as well */
+    /* M17: vfo_0 of settings.yaml */
     if (cfg.m17_freq >= F_MIN && cfg.m17_freq <= F_MAX)
         st.freq[M_M17] = cfg.m17_freq;
     long fs = (long)yaml_num(t, "f_spec", st.f_spec);
@@ -826,7 +826,7 @@ static struct {
     double cpu_temp;
 } sysd;
 
-/* messages of gui_test: unread ones, -1 without a database */
+/* the messages: unread ones, -1 without a database */
 #define MSG_DB "/var/lib/linht/messages.db"
 static int msg_unread = -1;
 
@@ -1185,7 +1185,7 @@ static void say(const char *s);
 /* something changed: the next frame is drawn at once (else once a second) */
 static bool need_draw = true;
 
-/* text messages go to the database of gui_test, protocol TETRA or M17 */
+/* text messages go to the database, protocol TETRA or M17 */
 static void msg_store(const char *proto, const char *src, const char *dst, const char *text,
                       bool read)
 {
@@ -3726,7 +3726,7 @@ static void cal_save(void)
         cfg.freq_corr_temp = cal.fmeas ? cal.ftemp : NAN;
         ok &= yaml_set_sub("rf", "freq_corr_temp", v,
                            "#degrees C at the calibration (charger die), null by hand") == 0;
-        /* from the next tuning on: the menu, the radio programs, gui_test */
+        /* from the next tuning on: the menu, the radio programs */
         if (ok)
             cfg.freq_corr = cal.fc / 100.0;
         say(ok ? "saved" : "saving failed");
@@ -4511,7 +4511,7 @@ static void sats_tick(void)
     }
 }
 
-/* ---- MSG: the messages of M17 and TETRA, in the database of gui_test --- */
+/* ---- MSG: the messages of M17 and TETRA, in the database ---- */
 
 #define ML_MAX 50  /* newest messages in the list */
 #define ML_ROWS 8
@@ -5956,7 +5956,7 @@ static void draw_rx(void)
 
 /*
  * Set "key: value" in the vfo_0 block of settings.yaml (channels), in
- * place: the indentation and the comment stay, as gui_test does it.
+ * place: the indentation and the comment stay.
  */
 static int yaml_set_vfo0(const char *key, const char *value)
 {
@@ -6088,8 +6088,8 @@ static void set_freq(long hz)
     state_dirty_at = now_s();
 }
 
-/* the frequencies to menu-state (and M17's to vfo_0 of settings.yaml, which
- * gui_test uses as well), if they changed */
+/* the frequencies to menu-state (and M17's to vfo_0 of settings.yaml), if they
+ * changed */
 static void state_flush(void)
 {
     if (!state_dirty_at)
@@ -7105,7 +7105,7 @@ int main(void)
     font = make_bitmap_font();
     sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
     /* the backlight comes on after the first frame (below), so the change
-     * from gui_test shows black, not the white of the idle panel */
+     * from another program shows black, not the white of the idle panel */
     bool first_frame = true;
     double wd_last = 0, last_blink = 0;
 

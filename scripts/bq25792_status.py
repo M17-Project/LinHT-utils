@@ -7,7 +7,7 @@ Defaults: /dev/i2c-2, address 0x6b. --no-adc reads status without ANY writes.
 
 Normal mode temporarily changes only REG2E to request a 15-bit one-shot ADC
 conversion, then restores it (also on Ctrl-C/errors). Charging limits are never
-changed. An ADC already running continuously (gui_test enables it for the
+changed. An ADC already running continuously (linht-chargerd enables it for the
 battery display) is read without any writes. Disabled ADC channels and a
 running one-shot conversion are left untouched: stop its owner or use --no-adc. Do not run alongside another charger controller.
 The advisory bus lock coordinates copies of this tool, not kernel drivers or
@@ -46,7 +46,7 @@ class I2C:
         self.fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR | os.O_CLOEXEC)
         self.address = address
         try:
-            # gui_test holds this lock for a single read, so wait up to 1 s
+            # another program holds this lock for a single read, so wait up to 1 s
             deadline = time.monotonic() + 1.0
             while True:
                 try:
@@ -107,7 +107,7 @@ def word(data, offset, signed=False):
 def measure(bus):
     original = bus.read(0x2e)[0]
     if original & 0x80 and not original & 0x40:
-        # continuous conversion already running (e.g. gui_test), just read it
+        # continuous conversion already running (e.g. linht-chargerd), just read it
         return bus.read(0x31, 22)
     if original & 0x80:
         raise RuntimeError("ADC one-shot conversion in progress, stop its owner or use --no-adc")

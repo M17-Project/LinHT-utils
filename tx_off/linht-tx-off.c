@@ -3,8 +3,8 @@
  * linht-tx-off: turn the LinHT transmitter off, whoever left it on.
  *
  * The board PA, the TX stage and PA driver of the SX1255, the RF switch to
- * RX and the red LED. Run by systemd when gui_test has ended (ExecStopPost),
- * also after a crash or SIGKILL, where gui_test cannot clean up itself.
+ * RX and the red LED. Run by systemd when linht-menu has ended (ExecStopPost),
+ * also after a crash or SIGKILL, where it cannot clean up itself.
  * Every step is tried even if another one fails.
  */
 #include <fcntl.h>

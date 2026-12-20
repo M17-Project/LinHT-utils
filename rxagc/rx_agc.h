@@ -1,11 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * rx_agc.h: the receive AGC of the LinHT. It runs in the program that holds
- * the SX1255 and the attenuators (linht-tetra, linht-menu, gui_test): the
+ * the SX1255 and the attenuators (linht-tetra, linht-menu and others): the
  * libraries keep their GPIO lines while a program runs, so no other program
  * can set the gains. The level comes from rx_level.h, from whichever program
- * reads the samples (for M17 that is zmq_proxy, while gui_test holds the
- * chip).
+ * reads the samples.
  *
  * The gains of settings.yaml are the most sensitive setting. The AGC takes
  * gain away in this order: PGA down to 24 dB (if it is set higher), LNA down

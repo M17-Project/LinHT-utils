@@ -2,8 +2,8 @@
 
 M17 voice and SMS for the LinHT in C, in place of the GNU Radio flowgraph
 `som_m17_ptt.py` and its launcher `linht-m17-fg`. It takes the same
-options and talks the same ZMQ messages, so `gui_test` runs it as it ran
-the flowgraph. Which one runs is set by `fg` of the channel in
+options and talks the same ZMQ messages, so a program that ran the
+flowgraph (`gui_test`, removed in December 2026) can run it in the same way. Which one runs is set by `fg` of the channel in
 `settings.yaml`: a `.py` file is a GNU Radio flowgraph, anything else a
 program such as `/usr/bin/linht-m17`.
 
@@ -71,11 +71,11 @@ off), the ALSA writes pace the transmitter to the SX1255 clock.
 |---|---|---|
 | `ipc:///tmp/bsb_rx` | from `zmq_proxy` | I/Q, int32, 125 kS/s |
 | `ipc:///tmp/bsb_tx` | to `zmq_proxy` | I/Q, 1024 frames a message |
-| `ipc:///tmp/fg_aux_data_in` | from `gui_test` | PMT `SOT`, `EOT`, `("SMS" . text)` |
-| `ipc:///tmp/fg_aux_data_out` | to `gui_test` | PMT dict `src dst type meta [sms]` |
+| `ipc:///tmp/fg_aux_data_in` | from that program | PMT `SOT`, `EOT`, `("SMS" . text)` |
+| `ipc:///tmp/fg_aux_data_out` | to that program | PMT dict `src dst type meta [sms]` |
 
 The log on stderr has the lines of gr-m17 (`[M17_DEC] RX start`,
-`FN xxxx ... e=`, `RX end`): `gui_test` follows the calls in it.
+`FN xxxx ... e=`, `RX end`), to follow the calls in it.
 
 ## Transmitting
 

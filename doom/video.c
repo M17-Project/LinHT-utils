@@ -3,7 +3,7 @@
  * higher than wide (4:3 on a monitor of 1993), so it becomes 160 x 120, each
  * pixel the mean of the area below it. */
 #include "port.h"
-#include "../tests/gui_test/lcd_backlight.h"
+#include "../linht-menu/lcd_backlight.h"
 
 #include <raylib.h>
 

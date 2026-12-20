@@ -2,14 +2,14 @@
 /*
  * linht-m17: M17 for the LinHT in C, in place of the GNU Radio flowgraph
  * som_m17_ptt.py and its launcher linht-m17-fg. The same options and the
- * same ZMQ messages, so gui_test runs it as it ran the flowgraph:
+ * same ZMQ messages, for a program that ran the flowgraph before:
  *
  *   ipc:///tmp/bsb_rx            I/Q from zmq_proxy, int32, 125 kS/s
  *   ipc:///tmp/bsb_tx            I/Q to zmq_proxy, 1024 frames a message
- *   ipc:///tmp/fg_aux_data_in    "SOT", "EOT" and ("SMS" . text) from gui_test
+ *   ipc:///tmp/fg_aux_data_in    "SOT", "EOT" and ("SMS" . text) from it
  *   ipc:///tmp/fg_aux_data_out   the decoder's fields (src dst type meta sms)
  *
- * The log on stderr has gr-m17's lines, gui_test follows the calls in it.
+ * The log on stderr has gr-m17's lines, to follow the calls in it.
  *
  * Before each transmission CAN, destination and META come from
  * settings.yaml (channels.vfo_0.extra): META NONE, TEXT (the text in
@@ -525,7 +525,7 @@ static void *speaker(void *arg)
 
 /* ---- receiver ------------------------------------------------------------ */
 
-static void *zout; /* fields to gui_test, used by the receive thread only */
+static void *zout; /* fields to fg_aux_data_out, used by the receive thread only */
 static void radio_sms(const lsf_t *l, const char *sms);
 
 static size_t pmt_sym(uint8_t *b, const char *s)
@@ -816,7 +816,7 @@ static void *transmitter(void *arg)
     return NULL;
 }
 
-/* ---- control from gui_test ----------------------------------------------- */
+/* ---- control over ZMQ ---------------------------------------------------- */
 
 static void control(const uint8_t *b, int n)
 {

@@ -14,7 +14,7 @@
  * display has the brightness of the display section (lcd_backlight_config,
  * 16 to 255: never so dark that it looks off).
  *
- * Used by linht-menu and gui_test: each switches the backlight off before
+ * Used by linht-menu and linht-doom: each switches the backlight off before
  * it releases the display and on after its first frame, so the change
  * between them shows black instead of the white of the idle panel.
  */

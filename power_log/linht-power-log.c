@@ -143,7 +143,7 @@ static void menu_mode(char *m, size_t n)
 /* which of the radio programs run: a short list, "-" for none */
 static void programs(char *out, size_t n)
 {
-    static const char *const names[] = { "linht-analog", "linht-m17", "linht-tetra", "zmq_proxy" };
+    static const char *const names[] = { "linht-analog", "linht-m17", "linht-tetra", "linht-zmq-proxy" };
     static const char *const shown[] = { "analog", "m17", "tetra", "zmq_proxy" };
     bool on[5] = { 0 };
     DIR *d = opendir("/proc");

@@ -10,7 +10,7 @@ its M17 Encoder up to date between transmissions:
     last known one when there is no fix)
 
 Every transmission starts with values at most UPDATE_S old and keeps them
-until it ends: nothing is changed between SOT and EOT. gui_test sends those
+until it ends: nothing is changed between SOT and EOT. Another program sends those
 on ipc:///tmp/ptt_msg.
 
   linht-m17-fg FLOWGRAPH.py [flowgraph options]

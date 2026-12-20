@@ -18,7 +18,7 @@ build/%.o: $(DG)/%.c | build
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(DEF) -w -c -o $@ $<
 build/linht-doom.o: linht-doom.c port.h | build
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(DEF) -Wall -Wextra -c -o $@ $<
-build/video.o: video.c port.h ../tests/gui_test/lcd_backlight.h | build
+build/video.o: video.c port.h ../linht-menu/lcd_backlight.h | build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -std=gnu11 -Wall -Wextra -c -o $@ $<
 build/lkeypad.o: keypad.c port.h | build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -std=gnu11 -Wall -Wextra -c -o $@ $<
