@@ -700,7 +700,7 @@ static void *receive(void *arg)
         if (now_s() != last) {
             last = now_s();
             if (rxd.sync)
-                ev("STAT rx snr %.0f offset %.0f", rxd.snr, rxd.hz);
+                ev("STAT rx snr %ld offset %ld", lroundf(rxd.snr), lroundf(rxd.hz)); // no "-0"
             else
                 ev("STAT idle");
         }
