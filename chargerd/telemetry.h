@@ -131,9 +131,11 @@ long long tel_time_to_full_s(const struct telemetry *t, int charging);
 unsigned long long tel_since(double since, double now);
 
 void tel_save(const struct telemetry *t, struct tel_saved *s);
-// vbat: present voltage, for the 15 % agreement check. Returns 1 when the
+// vbat, ibat (positive = charging): present values, for the 15 % agreement
+// check. Returns 1 when the
 // saved counter was reused, 0 when it was dropped. A learning discharge is
 // then evaluated with its last rest point (learned is then set).
-int tel_restore(struct telemetry *t, const struct tel_saved *s, double vbat);
+int tel_restore(struct telemetry *t, const struct tel_saved *s, double vbat,
+                double ibat);
 
 #endif

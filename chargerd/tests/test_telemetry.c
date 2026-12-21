@@ -143,25 +143,40 @@ static void restore(void)
     // The voltage agrees (7.6 V is 50 %): the counter and the learning
     // discharge continue.
     tel_init(&t, &cfg);
-    CHECK(tel_restore(&t, &s, 7.62) == 1);
+    CHECK(tel_restore(&t, &s, 7.62, 0) == 1);
     CHECK(t.anchored && t.learn_active && t.learn_rest && !t.learned);
     CHECK_NEAR(t.soc, 50, 0.2);
 
     // It does not (8.3 V is about 93 %): back to the voltage table, and the
     // discharge is evaluated at its last rest point, 7.4 Wh for 50 %.
     tel_init(&t, &cfg);
-    CHECK(tel_restore(&t, &s, 8.3) == 0);
+    CHECK(tel_restore(&t, &s, 8.3, 0) == 0);
     CHECK(!t.anchored && !t.soc_from_counter && !t.learn_active);
     CHECK(t.soc > 90);
     CHECK(t.learned && t.learn_result == TEL_LEARN_USED && t.learn_n == 1);
     CHECK_NEAR(t.learn_est, 14.8, 0.2);
+
+    // Restarted while it charges (2026-12-21): 7.81 V with +0.64 A is 68 % in
+    // the table, the counter at 40 % is right and stays. At rest, or with a
+    // counter far below what the current explains, it is dropped.
+    struct tel_saved c = s;
+    c.cap_wh = 9.545;
+    c.e_wh = -5.699;
+    tel_init(&t, &cfg);
+    CHECK(tel_restore(&t, &c, 7.81, 0.64) == 1);
+    CHECK_NEAR(t.soc, 40.3, 0.2);
+    tel_init(&t, &cfg);
+    CHECK(tel_restore(&t, &c, 7.81, 0) == 0);
+    c.e_wh = -9.5;
+    tel_init(&t, &cfg);
+    CHECK(tel_restore(&t, &c, 7.81, 0.64) == 0);
 
     // A state file without the learning weight (older daemon): the saved
     // capacity with the weight of the prior, not reliable.
     memset(&s, 0, sizeof(s));
     s.cap_wh = 14.8;
     tel_init(&t, &cfg);
-    tel_restore(&t, &s, 7.6);
+    tel_restore(&t, &s, 7.6, 0);
     CHECK(t.cap_wh == 14.8 && t.learn_n == 0 && !tel_capacity_reliable(&t));
 }
 
@@ -450,13 +465,13 @@ static void field_learning(void)
     tel_save(&t, &sv);
     CHECK(sv.learn_active && sv.learn_rest && sv.learn_rest_e > 0);
     tel_init(&t, &cfg);
-    tel_restore(&t, &sv, 8.3);
+    tel_restore(&t, &sv, 8.3, 0);
     CHECK(t.learned && t.learn_result == TEL_LEARN_USED && t.learn_n == 1);
     CHECK_NEAR(t.learn_est, cap, 0.07 * cap);
 
     // Switched on again unchanged: it goes on and ends at the next charge.
     tel_init(&t, &cfg);
-    CHECK(tel_restore(&t, &sv, in.vbat) == 1);
+    CHECK(tel_restore(&t, &sv, in.vbat, 0) == 1);
     CHECK(t.learn_active && !t.learned);
     b_idle(cap, 1800, 0);
     b_charge(cap, 5);

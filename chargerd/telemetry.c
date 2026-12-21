@@ -32,6 +32,10 @@
 #define LEARN_EST_LO     0.4    // an estimate outside 0.4 to 1.6 times rated
 #define LEARN_EST_HI     1.6    //   is dropped as implausible
 
+// Ohm, both cells with the slow part of the polarisation: 7.42 V at rest and
+// 7.81 V with +0.64 A on 2026-12-21. Only for the check of a saved counter.
+#define RESTORE_R        0.6
+
 // Per cell open circuit points of a generic NMC cell, the table of
 // field-log.py, 100 % at 4.20 V. Under load and while charging it is off by
 // 10 to 20 %. The daemon scales it so that 100 % is the configured charge
@@ -468,7 +472,7 @@ void tel_save(const struct telemetry *t, struct tel_saved *s)
     s->learn_rest_socv = s->learn_rest ? t->learn_rest_socv : NAN;
 }
 
-int tel_restore(struct telemetry *t, const struct tel_saved *s, double vbat)
+int tel_restore(struct telemetry *t, const struct tel_saved *s, double vbat, double ibat)
 {
     const struct chargerd_config *cfg = t->cfg;
     double rated = cfg->capacity_rated_wh;
@@ -494,7 +498,12 @@ int tel_restore(struct telemetry *t, const struct tel_saved *s, double vbat)
     {
         double soc_c = clamp(100.0 * (1.0 + s->e_wh / tel_capacity_wh(t)), 0, 100);
         double soc_v = tel_soc_from_voltage(t, vbat);
-        reuse = !isnan(soc_v) && fabs(soc_c - soc_v) <= 15.0;
+        // The table is for a battery at rest. While it charges the voltage
+        // is higher and under load lower, so the counter may be anywhere
+        // between the table at VBAT and at VBAT without the drop.
+        double soc_r = tel_soc_from_voltage(t, vbat - (isnan(ibat) ? 0 : ibat) * RESTORE_R);
+        reuse = !isnan(soc_v) && !isnan(soc_r) &&
+                soc_c >= fmin(soc_v, soc_r) - 15.0 && soc_c <= fmax(soc_v, soc_r) + 15.0;
     }
     if (reuse)
     {

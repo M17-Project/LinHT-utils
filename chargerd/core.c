@@ -391,7 +391,7 @@ void core_poll(struct core *c, double now, double wall)
     if (c->restore_pending && c->valid)
     {
         c->restore_pending = 0;
-        int reused = tel_restore(&c->tel, &c->saved, c->m.vbat);
+        int reused = tel_restore(&c->tel, &c->saved, c->m.vbat, c->m.ibat);
         core_log(6, "state file: learned %.2f Wh from %d discharges (weight %.2f), counter %s",
                  c->tel.cap_wh, c->tel.learn_n, c->tel.learn_w,
                  reused ? "reused" : "dropped (voltage disagrees or no anchor)");
