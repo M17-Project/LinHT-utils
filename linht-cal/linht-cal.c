@@ -217,6 +217,9 @@ static double charger(const char *name)
 #define FC_N 524288  /* 1.05 s, 2^19 for one FFT over it */
 #define FC_SEG 100000 /* 0.2 s, shorter than a DVB-T2 frame */
 #define FC_FOUND 0.3  /* the prefix's correlation: noise reaches 0.16 */
+/* dB. 2026-12-21, channel 22 with the attenuators: found down to 24 to 30 dB
+ * weaker, with 18 dB (the -l 20 of the menu) only down to 12 dB weaker */
+#define FC_LNA 48
 
 /* x - its mean, n samples at FC_RATE after tuning to f */
 static int fc_grab(snd_pcm_t *c, uint64_t f, double complex *x, int n)
@@ -406,7 +409,7 @@ static int cal_freq(void)
     /* 2 DVB-T/T2 */
     out("CAL freq try dvbt");
     par.rate = FC_RATE;
-    par.lna = cfg.lna / 6 * 6;
+    par.lna = FC_LNA;
     par.ppm = cfg.ppm; /* -x: 0 for the error itself, else a detuning to test with */
     pthread_mutex_lock(&sx_lock);
     sx_rx_config();
@@ -416,7 +419,18 @@ static int cal_freq(void)
         out("ERR capture");
         return 1;
     }
-    for (int ch = 21; ch <= 25 && !quit; ch++) { /* 26 (514 MHz) is beyond the receiver */
+    /* 21-25 (26, 514 MHz, is beyond the receiver), then once more with the
+     * gain of -l: a transmitter nearby may be too much for FC_LNA */
+    for (int i = 0; i < 10 && !quit; i++) {
+        int ch = 21 + i % 5;
+        if (i == 5) {
+            if (best_k >= 0 || cfg.lna / 6 * 6 == FC_LNA)
+                break;
+            par.lna = cfg.lna / 6 * 6;
+            pthread_mutex_lock(&sx_lock);
+            sx_rx_config();
+            pthread_mutex_unlock(&sx_lock);
+        }
         uint64_t f = 474000000ull + 8000000ull * (ch - 21) + 1000000;
         if (fc_grab(c, f, x, FC_N / 4) != 0)
             break;
