@@ -646,7 +646,12 @@ static void *radio_rx(void *arg)
     double pw = 0;
     long pcnt = 0;
     struct rx_meter meter;
-    const float sq_thr[10] = { 9, 0.80f, 0.60f, 0.45f, 0.33f, 0.25f, 0.18f, 0.13f, 0.09f, 0.06f };
+    /* the noise measure below which the squelch opens, by level. Measured
+     * against the audio S+N/N (B210, 1 kHz at 1.5 kHz deviation, 2026-12-22):
+     * 0.01 17 dB, 0.03 11 dB, 0.07 10 dB, 0.25 4.5 dB, 0.38 2 dB, 0.7 below
+     * 1 dB, no signal 1.1. The levels open from about 2, 3, 4.5, 6, 8, 10, 12,
+     * 15 and 18 dB (they were 0.5 to 10.5 dB, and 3 opened on noise) */
+    const float sq_thr[10] = { 9, 0.38f, 0.30f, 0.21f, 0.15f, 0.10f, 0.07f, 0.035f, 0.02f, 0.01f };
 
     (void)arg;
     rx_agc_reapply(&agc);
