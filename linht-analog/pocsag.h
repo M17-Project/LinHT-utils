@@ -9,14 +9,29 @@
  * bit/s runs on it, each with both polarities (a 1 is the lower frequency in
  * the standard, some transmitters are the other way round).
  *
- * Bits: a moving average over half a bit, a clock that moves 1/8 of the
- * way to each zero crossing, the bit taken in the middle. A batch is the
+ * Bits: the carrier offset taken out (a mean of about 100 ms: a 2 kHz offset
+ * moved the zero line by 40 % of the deviation, the crossings with it, and
+ * no page came through, B210 2026-12-22), a moving average over a whole bit
+ * (the matched filter of NRZ), a clock that moves 1/8 of the way to each
+ * zero crossing, the bit taken half a bit after a crossing. Chosen on the same
+ * I/Q signals against the half bit without the offset taken out: about 2 dB
+ * more sensitive (19 instead of 1 of 20 pages at 1 dB carrier to noise in 16
+ * kHz), 17 instead of 10 of 20 in 10 Hz fading; 30 ms followed the noise
+ * spikes of the fades (materials/rftest/pocbench). A batch is the
  * sync word 0x7CD215D8 and 16 codewords (8 frames of 2), at most 2 bit
  * errors in the sync word. A codeword is 31 bits of BCH(31,21) (generator
- * 0x769, up to 2 errors corrected) and an even parity bit. In noise the
+ * 0x769) and an even parity bit: 2 errors corrected, 3 seen. In noise the
  * sync word turns up by chance every few minutes, and a quarter of random
- * codewords look correctable: pages are handed on only from batches with
- * at least 14 of 16 codewords correctable. An address
+ * codewords look correctable: a page is handed on when its own codewords are
+ * all right and its batch has at least 8 of 16 (noise gives about 4), so a
+ * fade or a gap elsewhere in the batch does not take it along. A page ends
+ * with an idle codeword or the next address (transmitters fill the last batch
+ * with idle codewords): one that only stops with the transmission was read
+ * from noise or is cut, and is dropped, as is an alphanumeric page without
+ * text. In the last batch (no sync word after it) only pages that ended
+ * before its first broken codeword count: after the end of the signal the
+ * rest of the batch is noise, and a quarter of noise looks like codewords.
+ * An address
  * codeword (first bit 0) has 18 address bits, the frame gives the 3 low
  * bits of the RIC, and 2 function bits. The message codewords (first bit 1)
  * that follow carry 20 bits each: 7-bit characters (LSB first) for
@@ -40,6 +55,12 @@
 #define POCSAG_BCH_GEN 0x769u /* x^10 + x^9 + x^8 + x^6 + x^5 + x^3 + 1 */
 #define POCSAG_MAX_CW 80      /* message codewords of one page: 228 characters */
 #define POCSAG_TEXT 1024      /* UTF-8 bytes of a page */
+#ifndef POCSAG_AVG            /* the average over this part of a bit */
+#define POCSAG_AVG 1.0
+#endif
+#ifndef POCSAG_DC_S           /* the carrier offset over this many seconds, 0: not taken out */
+#define POCSAG_DC_S 0.1
+#endif
 
 /* a page as it is handed on */
 struct pocsag_page {
@@ -71,34 +92,38 @@ static inline uint32_t pocsag_encode_cw(uint32_t data21)
     return cw | (uint32_t)(__builtin_popcount(cw) & 1);
 }
 
-/* the codeword corrected in place: the bits changed, -1 if the BCH part has
- * more than 2 errors. The parity bit is made right, not checked: after up
- * to 2 corrections it adds nothing that the batch check does not. */
+/* the codeword corrected in place: the bits changed (0 to 2), -1 if it cannot
+ * be. The 32 bits (BCH(31,21) and even parity) have a distance of 6: 2 errors
+ * are corrected and 3 are seen. 2 BCH corrections with a wrong parity are 3
+ * errors: with them taken as 2, a word was "repaired" into another one (a page
+ * with a wrong character marked ok, B210 at -105 dBm, 2026-12-22). */
 static inline int pocsag_correct(uint32_t *cw)
 {
     uint32_t c = *cw >> 1;
+    int k = 0;
 
     if (pocsag_bch_rem(c)) {
-        bool ok = false;
-        for (int i = 0; i < 31 && !ok; i++)
+        for (int i = 0; i < 31 && !k; i++)
             if (!pocsag_bch_rem(c ^ (1u << i))) {
                 c ^= 1u << i;
-                ok = true;
+                k = 1;
             }
-        for (int i = 0; i < 31 && !ok; i++)
-            for (int j = i + 1; j < 31 && !ok; j++)
+        for (int i = 0; i < 31 && !k; i++)
+            for (int j = i + 1; j < 31 && !k; j++)
                 if (!pocsag_bch_rem(c ^ (1u << i) ^ (1u << j))) {
                     c ^= (1u << i) | (1u << j);
-                    ok = true;
+                    k = 2;
                 }
-        if (!ok)
+        if (!k)
             return -1;
     }
     uint32_t out = c << 1;
     out |= (uint32_t)(__builtin_popcount(out) & 1);
-    int n = __builtin_popcount(out ^ *cw);
+    const int parity_wrong = (int)((out ^ *cw) & 1);
+    if (k + parity_wrong > 2 || out == 0)
+        return -1; /* 0 is a codeword too, but what an unmodulated carrier gives */
     *cw = out;
-    return n;
+    return k + parity_wrong;
 }
 
 /* one character of the German 7-bit variant as UTF-8 */
@@ -173,8 +198,10 @@ struct pocsag_dec {
     int cw_bits;   /* bits of the codeword being read */
     int cw_index;  /* 0..15 in the batch */
     int bad_cw;    /* codewords of this batch that could not be corrected */
+    int bad_first; /* the index of the first of them, 16 none */
+    int done_at[8]; /* where each page of done[] ended */
     /* pages that ended in this batch, handed on when it proves good */
-    struct pocsag_page done[4];
+    struct pocsag_page done[8]; /* up to one per frame */
     int ndone;
     /* the page being received */
     bool in_page;
@@ -189,7 +216,7 @@ struct pocsag_dec {
 struct pocsag_clk {
     int baud;
     double fs, phase, step;
-    float avg[64];
+    float avg[64];    /* a whole bit: 49 samples at 512 bit/s and 25 kS/s */
     int avg_n, avg_i;
     float sum, last;
     struct pocsag_dec dec[2];
@@ -197,6 +224,7 @@ struct pocsag_clk {
 
 struct pocsag {
     struct pocsag_clk clk[3];
+    float dc, dc_a; /* the carrier offset, and its step per sample */
 };
 
 /* the page received so far is complete: it waits for the end of its batch */
@@ -206,21 +234,26 @@ static inline void pocsag_page_end(struct pocsag_dec *d)
         return;
     d->in_page = false;
     pocsag_text(&d->page, d->msg, d->nmsg);
-    if (d->ndone < 4)
+    if (d->page.func == 3 && !d->page.text[0])
+        return; /* a stray address: no alphanumeric page is empty */
+    if (d->ndone < 8) {
+        d->done_at[d->ndone] = d->cw_index;
         d->done[d->ndone++] = d->page;
+    }
 }
 
 /* the end of a batch: its pages handed on if it was good, else dropped with
  * the page that runs on (it began in garbage or in noise) */
-static inline void pocsag_batch_end(struct pocsag_dec *d)
+static inline void pocsag_batch_end(struct pocsag_dec *d, bool last)
 {
-    bool good = d->bad_cw <= 2;
+    bool good = d->bad_cw <= 8;
 
     for (int i = 0; good && i < d->ndone; i++)
-        if (d->cb)
+        if (d->cb && !d->done[i].damaged && (!last || d->done_at[i] <= d->bad_first))
             d->cb(d->user, &d->done[i]);
     d->ndone = 0;
     d->bad_cw = 0;
+    d->bad_first = 16;
     if (!good)
         d->in_page = false;
 }
@@ -230,7 +263,8 @@ static inline void pocsag_codeword(struct pocsag_dec *d, uint32_t cw)
     int e = pocsag_correct(&cw);
 
     if (e < 0) {
-        d->bad_cw++;
+        if (!d->bad_cw++)
+            d->bad_first = d->cw_index;
         if (d->in_page)
             d->page.damaged = true;
         return; /* its place in the page stays empty */
@@ -265,6 +299,7 @@ static inline void pocsag_bit(struct pocsag_dec *d, int bit)
             d->cw_bits = 0;
             d->cw_index = 0;
             d->bad_cw = 0;
+            d->bad_first = 16;
             d->ndone = 0;
         }
         return;
@@ -274,11 +309,11 @@ static inline void pocsag_bit(struct pocsag_dec *d, int bit)
     d->cw_bits = 0;
     if (d->cw_index == 16) { /* where the next sync word belongs */
         if (__builtin_popcount(d->sr ^ POCSAG_SYNC) <= 2) {
-            pocsag_batch_end(d);
+            pocsag_batch_end(d, false);
             d->cw_index = 0;
-        } else { /* the transmission is over: a page still open ends here */
-            pocsag_page_end(d);
-            pocsag_batch_end(d);
+        } else { /* the transmission is over: a page still open was cut */
+            d->in_page = false;
+            pocsag_batch_end(d, true);
             d->state = 0;
         }
         return;
@@ -292,12 +327,13 @@ static inline void pocsag_init(struct pocsag *p, double fs, pocsag_cb cb, void *
     static const int bauds[3] = { 512, 1200, 2400 };
 
     memset(p, 0, sizeof(*p));
+    p->dc_a = POCSAG_DC_S > 0 ? (float)(1.0 / (POCSAG_DC_S * fs)) : 0;
     for (int i = 0; i < 3; i++) {
         struct pocsag_clk *c = &p->clk[i];
         c->baud = bauds[i];
         c->fs = fs;
         c->step = bauds[i] / fs;
-        c->avg_n = (int)(fs / bauds[i] / 2);
+        c->avg_n = (int)(POCSAG_AVG * fs / bauds[i] + 0.5);
         if (c->avg_n < 1)
             c->avg_n = 1;
         if (c->avg_n > 64)
@@ -314,6 +350,8 @@ static inline void pocsag_init(struct pocsag *p, double fs, pocsag_cb cb, void *
 /* one discriminator sample */
 static inline void pocsag_push(struct pocsag *p, float f)
 {
+    p->dc += p->dc_a * (f - p->dc);
+    f -= p->dc;
     for (int i = 0; i < 3; i++) {
         struct pocsag_clk *c = &p->clk[i];
         c->sum += f - c->avg[c->avg_i];
@@ -331,8 +369,8 @@ static inline void pocsag_push(struct pocsag *p, float f)
         c->phase += c->step;
         if (c->phase >= 1)
             c->phase -= 1;
-        /* the middle of the bit: the average delays the crossings and the
-         * middle alike, half a bit after a crossing */
+        /* averaged over a bit, the crossings fall in the middle of the bits
+         * and the sum is largest at their ends: half a bit after a crossing */
         if (was < 0.5 && c->phase >= 0.5) {
             int b = v < 0; /* a 1 is the lower frequency */
             pocsag_bit(&c->dec[0], b);
@@ -347,9 +385,9 @@ static inline void pocsag_flush(struct pocsag *p)
     for (int i = 0; i < 3; i++)
         for (int k = 0; k < 2; k++) {
             struct pocsag_dec *d = &p->clk[i].dec[k];
-            if (d->state) { /* a batch cut short: judged on what came */
-                pocsag_page_end(d);
-                pocsag_batch_end(d);
+            if (d->state) { /* a batch cut short: the pages that ended in it */
+                d->in_page = false;
+                pocsag_batch_end(d, true);
             }
             d->state = 0;
         }

@@ -130,6 +130,7 @@ static void build(const uint32_t *ric, const int *func, const char *const *text,
     }
 }
 
+static int gap_at, gap_len; /* bits sent as nothing */
 static uint32_t rng = 12345;
 static double urand(void)
 {
@@ -167,6 +168,8 @@ static void send(int baud, bool invert, double dc, double noise, int flips)
         } else
             bit = 0;
         double level = (bit ? -1.0 : 1.0) * (invert ? -1 : 1);
+        if (gap_len && b >= gap_at && b < gap_at + gap_len)
+            level = 0;
         for (; t < (b + 1) * spb; t += 1)
             pocsag_push(&dec, (float)(1.8 * level + dc + noise * grand()));
     }
@@ -207,6 +210,10 @@ int main(void)
 
     send(1200, false, 0.4, 0.6, 0);
     check(one(1234567, 3, hello), "carrier offset (0.4 of the deviation) and noise");
+    send(1200, false, 0.8, 0.6, 0);
+    check(one(1234567, 3, hello), "carrier offset (0.8 of the deviation, 2 kHz on the air) and noise");
+    send(512, false, -0.8, 0.6, 0);
+    check(one(1234567, 3, hello), "512 bit/s, offset -0.8 of the deviation");
 
     const char *num[] = { "0170 123 4567" };
     uint32_t r2[] = { 2504 };
@@ -227,6 +234,69 @@ int main(void)
     check(ngot == 3 && got[0].ric == 8 && !strcmp(got[0].text, "first") && got[1].ric == 1007 &&
               !strcmp(got[1].text, longt) && got[2].ric == 4520 && !strcmp(got[2].text, "third"),
           "three pages, one over several batches");
+
+    /* 3 bit errors in one codeword of the text: the page must not come out
+     * as ok with a wrong character (it did before the parity was checked) */
+    {
+        const char *t4[] = { "ABCDEFGHIJKLMNOPQRSTUVWXYZ" };
+        uint32_t r4[] = { 1234567 };
+        build(r4, f3, t4, 1);
+        for (int k = 0; k < ncw; k++)
+            if (bits_cw[k] != POCSAG_SYNC && (bits_cw[k] & 0x80000000u)) { /* the first message codeword */
+                bits_cw[k] ^= (1u << 5) | (1u << 13) | (1u << 22);
+                break;
+            }
+        send(1200, false, 0, 0, 0);
+        bool wrong = false;
+        for (int i = 0; i < ngot; i++)
+            wrong |= strcmp(got[i].text, t4[0]) != 0;
+        check(!wrong, "3 errors in one codeword: no page with a wrong text");
+    }
+
+    /* a 50 ms gap in the middle of the second of three pages (60 bits): the
+     * first and the third still come out */
+    {
+        uint32_t r5[] = { 8, 1000 + 7, 4520 };
+        build(r5, f3b, t3, 3);
+        gap_at = 576 + 32 * 20; gap_len = 60;
+        send(1200, false, 0, 0.3, 0);
+        gap_len = 0;
+        bool first = false, third = false;
+        for (int i = 0; i < ngot; i++) {
+            first |= got[i].ric == 8 && !strcmp(got[i].text, "first");
+            third |= got[i].ric == 4520 && !strcmp(got[i].text, "third");
+        }
+        check(first && third, "a 50 ms gap: the pages beside it come out");
+    }
+
+    /* the end of a transmission in the middle of a batch, then noise: no
+     * page without text */
+    {
+        build(r1, f3, t1, 1);
+        ncw -= 8; /* the last 8 codewords of the batch never come */
+        send(1200, false, 0, 1.0, 0);
+        bool stray = false;
+        for (int i = 0; i < ngot; i++) {
+            stray |= !got[i].text[0];
+            if (!got[i].text[0])
+                printf("     stray: RIC %u func %d baud %d errors %d\n", got[i].ric, got[i].func, got[i].baud, got[i].errors);
+        }
+        check(!stray, "noise after a cut transmission: no empty pages");
+    }
+
+    /* weak: the share of 20 pages that come out right at a lot of noise */
+    {
+        int right = 0;
+        uint32_t r6[] = { 1234567 };
+        const char *t6[] = { "weak signal test page" };
+        build(r6, f3, t6, 1);
+        for (int k = 0; k < 20; k++) {
+            send(1200, false, 0, 2.2, 0);
+            right += one(1234567, 3, t6[0]);
+        }
+        printf("     noise 2.2: %d of 20 pages right\n", right);
+        check(right >= 10, "a weak signal (noise 2.2 times the deviation)");
+    }
 
     /* noise: 5 minutes, nothing may come out */
     {
