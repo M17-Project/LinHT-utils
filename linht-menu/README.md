@@ -22,7 +22,7 @@ T9 (`#` switches the mode).
 |---|---|
 | 1 RADIO | the radio modes, see below |
 | 2 FART | the IP packet network FART, with its own screen |
-| 3 MSG | the M17 SMS and TETRA SDS received and sent, `/var/lib/linht/messages.db` |
+| 3 MSG | the M17 SMS, TETRA SDS and DAPNET pages received and sent, `/var/lib/linht/messages.db` (the menu makes its table at the first message). New message asks the mode it goes out with (M17, TETRA DMO, TETRA TMO, DAPNET not yet), the last choice is kept. ENT on a received SMS or SDS replies in its mode |
 | 4 GNSS | the receiver, fix, position and altitude, from linht-gnssd |
 | 5 SPECTR | a spectrum and waterfall over 500, 250 or 125 kHz, 10 dB per division, 15 while a signal needs it |
 | 6 APRS | not yet |
@@ -44,6 +44,7 @@ The header shows the satellite icon only when GNSS is on in Setup, and
 | M17 | `linht-m17 -R` | voice, SMS (`#`), stream signing |
 | TETRA DMO, TETRA TMO | `linht-tetra` | voice, SDS (`#`) |
 | RADE2 | `linht-rade` | RADE V2, the neural speech modem of FreeDV, shows the SNR and the frequency error of what it receives, `*` sets the power |
+| DAPNET | `linht-analog -m dapnet` | receives the pages of the amateur paging network (POCSAG, 439.9875 MHz in most of Europe), does not transmit. Pages to the own RICs and to the chosen news rubrics go to MSG, the others are only counted |
 
 All of them open `hw:SX1255` themselves, so `linht-zmq-proxy` is stopped
 while they run. The menu sends one command a line on their stdin (`ptt 1`,
@@ -57,18 +58,26 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
 
 - FM SET: width, squelch, repeater shift, RX and TX tone (CTCSS, DCS),
   TX power, pre- and de-emphasis, microphone gain. `#` held sends
-  1750 Hz (3 s at most), also without PTT.
+  1750 Hz (3 s at most), also without PTT. Squelch 0 is always open, 1 to 9
+  open from about 2, 3, 4.5, 6, 8, 10, 12, 15 and 18 dB of audio S+N/N
+  (see `../linht-analog`).
 - M17 SET: CAN, destination, META (none, text, GNSS), META text, TX
   power, FARGAN (the neural voice for received speech) on or off, signing
   on or off, New key (ENT twice: a new key replaces the one others trust).
 - TETRA SET: MCC, MNC, colour code, own ISSI (0: the DMR ID of Setup),
   group, TMO timeslot, TX power.
+- DAPNET SET: the own RICs (pager addresses) and the news rubrics (1 to
+  95, sent to RIC 1000 + rubric) whose pages are kept, numbers with `*` as
+  the comma, `settings: dapnet: rics, rubrics`.
 - AM, USB, LSB and RADE2 have no window: `*` steps through what the mode has of
   the low and high edge of the audio filter, the TX power and the noise
   reduction, left and right change it, ESC undoes.
 
 Ringtones: Setup > SMS ringtone is the sound of a message that arrives (M17 SMS,
-TETRA SDS), also while the display is off. During a call it waits for the end,
+TETRA SDS, a DAPNET page), also while the display is off. The display lights up,
+an envelope stays in the header until the message is read, and the bottom line
+of the mode window says "new message, ENT read": ENT opens it, ESC goes back to
+the mode. During a call it waits for the end,
 a new call, PTT or any key stops it. Own ones are files in
 `/var/lib/linht/ringtones`, the file manager of the web interface
 (http://10.17.17.17) can put them there: MP3, OGG or WAV (up to 5 MB, the first
