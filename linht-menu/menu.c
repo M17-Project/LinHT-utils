@@ -433,6 +433,7 @@ static struct {
     int fm_sq, fm_shift, fm_mic; /* 0..9, Hz, dB */
     char fm_rxtone[8], fm_txtone[8];
     int nr[5], nr_saved[5]; /* noise reduction, NR_RX | NR_TX, by nr_group() */
+    bool fargan;            /* settings.m17.fargan: the neural voice, "F" in the M17 title */
 } cfg;
 
 /*
@@ -631,6 +632,11 @@ static void load_settings(void)
             cfg.nr_saved[i] = cfg.nr[i];
         }
         free(nb);
+    }
+    {
+        char *mb = t ? yaml_block(t, "m17") : NULL, mv[8];
+        cfg.fargan = mb && yaml_first(mb, "fargan", mv, sizeof(mv)) && !strcmp(mv, "true");
+        free(mb);
     }
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
@@ -5764,15 +5770,17 @@ static void keys_lsd(enum key k)
     }
 }
 
-/* the receiver screen of FM, SSB and TETRA */
+/* the receiver screen of the radio modes */
 static void draw_rx(void)
 {
     char f[24];
     long hz = st.freq[st.mode];
 
     {
-        char t[16]; /* "FM NR": the noise reduction is on, for either direction */
-        snprintf(t, sizeof(t), "%s%s", modes[st.mode].name, cfg.nr[nr_group(st.mode)] ? " NR" : "");
+        char t[16]; /* "FM NR": the noise reduction is on, for either direction,
+                     * "M17 F": FARGAN speaks */
+        snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].name, cfg.nr[nr_group(st.mode)] ? " NR" : "",
+                 st.mode == M_M17 && cfg.fargan ? " F" : "");
         header(t);
     }
     if (entry[0]) {
@@ -6384,6 +6392,8 @@ static void mset_save(void)
     ok &= yaml_set_vfo0("signed", mset.sign ? "true" : "false") == 0;
     ok &= yaml_set_sub("m17", "fargan", mset.fargan ? "true" : "false",
                        "#neural voice (FARGAN) for received speech, 16 kHz, about half a CPU core") == 0;
+    if (ok)
+        cfg.fargan = mset.fargan;
     if ((f = fopen(M17_META_FILE ".tmp", "w"))) {
         fprintf(f, "%s\n", mset.text);
         ok &= close_synced(f) == 0 && rename(M17_META_FILE ".tmp", M17_META_FILE) == 0;
