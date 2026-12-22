@@ -5483,9 +5483,10 @@ static const struct {
         const char *name, *about;
     } item[4];
 } xpage[] = {
-    /* not yet, linht-siggen has not been measured on air (then 3 items):
-     * { X_SIG, "Signal", "420-450 MHz" }, */
-    { "APPS", 2, { { X_TONE, "Tone", "speaker" }, { X_PICS, "Pictures", "screenshots" } } },
+    /* Signal measured with a B210 behind 70 dB on 2026-12-22: CW 0.1, 1 and
+     * 5 W, FM and the sweep as set */
+    { "APPS", 3, { { X_SIG, "Signal", "420-450 MHz" }, { X_TONE, "Tone", "speaker" },
+                   { X_PICS, "Pictures", "screenshots" } } },
     { "TESTS", 4, { { X_CPU, "CPU A55", "CoreMark" }, { X_M33, "CPU M33", "CoreMark" },
                     { X_MEM, "Memory", "RAM and eMMC" }, { X_STRESS, "Stress", "full load, 3D" } } },
     { "GAMES", 4, { { X_RACER, "FART Racer", "3 laps" }, { X_BLOCKS, "Blocks", "fill the rows" }, { X_SNAKE, "Snake", "eat and grow" },
@@ -5504,14 +5505,8 @@ static double used_power(void)
 static void draw_extra(void)
 {
     header("EXTRA");
-    for (int i = 0; i < XPAGES; i++) {
-        int x = i * W / XPAGES, w = W / XPAGES;
-        if (i == xp)
-            rect(x, 14, w, 12, C_SEL);
-        text(x + (w - FW * (int)strlen(xpage[i].name)) / 2, 14, i == xp ? C_TXT : C_DIM, xpage[i].name);
-    }
     for (int i = 0; i < xpage[xp].n; i++) {
-        int y = 32 + 14 * i;
+        int y = 16 + 14 * i;
         char k[4];
         if (i == xsel[xp])
             rect(0, y - 1, W, 13, C_SEL);
@@ -5520,7 +5515,19 @@ static void draw_extra(void)
         text(2 + 2 * FW, y, C_TXT, xpage[xp].item[i].name);
         rtext(158, y, i == xsel[xp] ? C_TXT : C_DIM, xpage[xp].item[i].about);
     }
-    footer(AR_LR " page  ENT start", NULL);
+    /* the pages as tabs in the footer, as in FART's field UI (P1/P2 change
+     * them), a message in their place while it is shown */
+    if (toast[0] && now_s() < toast_until) {
+        footer("", NULL);
+        return;
+    }
+    rect(0, 116, W, 12, C_BAR);
+    for (int i = 0; i < XPAGES; i++) {
+        int x = i * W / XPAGES, w = W / XPAGES;
+        if (i == xp)
+            rect(x, 116, w, 12, C_SEL);
+        text(x + (w - FW * (int)strlen(xpage[i].name)) / 2, 116, i == xp ? C_TXT : C_DIM, xpage[i].name);
+    }
 }
 
 static void keys_extra(enum key k)
