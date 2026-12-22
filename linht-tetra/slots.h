@@ -29,6 +29,10 @@ struct slots_cfg {
 };
 
 #define SDS_MAX 140 /* characters */
+/* DMO: a text message goes out this many times, with the same message
+ * reference (receivers take the copies as one). 1: more copies would survive
+ * a fade, but take as much more air time, and other radios may show each */
+#define SDS_COPIES 1
 
 struct slots {
     struct slots_cfg c;
@@ -43,6 +47,7 @@ struct slots {
     /* the message, one bit per byte: TMO the MLE PDU, DMO the layer 3 PDU */
     uint8_t l3[64 + 8 * SDS_MAX + 64];
     unsigned l3_bits, sent, nfrag;
+    unsigned copy; /* DMO: the copies of the text message sent */
 };
 
 void slots_init(struct slots *s, const struct slots_cfg *c, speech_cb cb,

@@ -352,6 +352,37 @@ static const char *const call_name[] = {
 static const char *const chan_name[] = { "free", "occupied", "reserved",
                                          "sds" };
 
+#ifndef SDS_DUP_MS
+#define SDS_DUP_MS 30000
+#endif
+
+/* a text message seen for the first time: the same sender, destination and
+ * text within SDS_DUP_MS (30 s) is a copy (the LinHT sends each one SDS_COPIES times in
+ * DMO, other radios repeat too) and goes to the menu only once */
+static bool sds_new(uint32_t src, uint32_t dst, const char *txt)
+{
+    static struct {
+        uint32_t src, dst, hash;
+        int64_t at;
+    } seen[8];
+    static unsigned next;
+    uint32_t h = 2166136261u; /* FNV-1a */
+    const int64_t now = mono_ms();
+
+    for (const char *p = txt; *p; p++)
+        h = (h ^ (uint8_t)*p) * 16777619u;
+    for (unsigned i = 0; i < 8; i++)
+        if (seen[i].at && now - seen[i].at < SDS_DUP_MS && seen[i].src == src && seen[i].dst == dst &&
+            seen[i].hash == h)
+            return false;
+    seen[next].src = src;
+    seen[next].dst = dst;
+    seen[next].hash = h;
+    seen[next].at = now;
+    next = (next + 1) % 8;
+    return true;
+}
+
 static void on_event(void *user, const struct tetra_event *e)
 {
     (void)user;
@@ -381,7 +412,8 @@ static void on_event(void *user, const struct tetra_event *e)
         char txt[512];
 
         if (tetra_sds_parse_text(&e->u.sds, &t) == 0 &&
-            tetra_sds_text_utf8(&t, txt, sizeof(txt)) >= 0)
+            tetra_sds_text_utf8(&t, txt, sizeof(txt)) >= 0 &&
+            sds_new(e->u.sds.src_ssi, e->u.sds.dst_ssi, txt))
             say("TEXT %u > %u %s", e->u.sds.src_ssi, e->u.sds.dst_ssi, txt);
         break;
     }

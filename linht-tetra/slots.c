@@ -7,7 +7,12 @@
 
 #define USAGE 4  /* TMO usage marker */
 
-enum { ST_SETUP, ST_TALK, ST_CEASED, ST_RESERVE, ST_DONE, ST_SDS_SETUP, ST_SDS_FRAG };
+enum { ST_SETUP, ST_TALK, ST_CEASED, ST_RESERVE, ST_DONE, ST_SDS_SETUP, ST_SDS_FRAG, ST_SDS_NEXT };
+
+/* the SDS-TL message reference: a new one for each message, the copies of
+ * one keep it (it was 1 for all, so receivers could not tell a copy from a
+ * new message) */
+static uint8_t msg_ref;
 /* DMO message types */
 enum { DM_RESERVED = 0, DM_SETUP = 8, DM_OCCUPIED = 13, DM_TX_CEASED = 15, DM_SDS_UDATA = 22 };
 
@@ -36,6 +41,7 @@ void slots_init(struct slots *s, const struct slots_cfg *c, speech_cb cb,
         s->fn = 18;
     s->state = ST_SETUP;
     if (c->sds && c->sds[0]) {
+        msg_ref = (uint8_t)(msg_ref % 255 + 1); /* 1..255 */
         sds_build(s);
         s->state = ST_SDS_SETUP;
     }
@@ -63,7 +69,7 @@ static unsigned sdstl_text(uint8_t *b, unsigned pos, const char *t, unsigned n)
     put(b, &pos, 0, 2);    /* no delivery report */
     put(b, &pos, 0, 1);
     put(b, &pos, 0, 1);    /* no storage */
-    put(b, &pos, 1, 8);    /* message reference */
+    put(b, &pos, msg_ref, 8); /* message reference */
     put(b, &pos, 0, 1);    /* no time stamp */
     put(b, &pos, 1, 7);    /* ISO 8859-1 */
     for (unsigned i = 0; i < n; i++)
@@ -475,6 +481,17 @@ static void dnb_stch(struct slots *s, unsigned type, unsigned countdown,
     place(slot, burst);
 }
 
+/* a copy of the text message is out: the next one, or the end */
+static int sds_copy_done(struct slots *s)
+{
+    if (++s->copy >= SDS_COPIES)
+        return ST_DONE;
+    s->count = 0;
+    s->sent = 0;
+    s->nfrag = 0;
+    return ST_SDS_NEXT;
+}
+
 static bool dmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
 {
     uint8_t l3[64];
@@ -498,7 +515,7 @@ static bool dmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
             return true;
         }
         if (s->tn == 4 && ++s->count == 2)
-            s->state = s->sent < s->l3_bits ? ST_SDS_FRAG : ST_DONE;
+            s->state = s->sent < s->l3_bits ? ST_SDS_FRAG : sds_copy_done(s);
         return false;
     }
     case ST_SDS_FRAG: /* slot 1 of the next frames, not frame 18 */
@@ -506,8 +523,13 @@ static bool dmo_slot(struct slots *s, uint8_t slot[SLOT_BITS])
             return false;
         dnb_frag(s, slot);
         if (s->sent >= s->l3_bits)
-            s->state = ST_DONE;
+            s->state = sds_copy_done(s);
         return true;
+    case ST_SDS_NEXT: /* the next copy starts with a frame */
+        if (!first)
+            return false;
+        s->state = ST_SDS_SETUP;
+        return dmo_slot(s, slot);
     case ST_SETUP: /* slots 1 and 3 of two frames */
         if (s->tn % 2) {
             dsb(s, DM_SETUP, 1 - s->count, l3, l3_setup(l3), slot);
