@@ -141,6 +141,63 @@ static int32_t full(float v)
 
 /* ---- speech to I/Q at 125 kHz ---------------------------------------------- */
 
+/* a band-pass at the modem's 8 kHz, centred on its band (1.1 to 1.9 kHz above
+ * the dial): the modem's OFDM symbols meet without a soft transition, and each
+ * change splattered up to -22 dBc into the next 1.2 kHz for a few ms, every 20
+ * ms or a multiple of it (B210, 10 ms windows, 2026-12-22). With it: -68 dBc,
+ * the decoded speech as close to the original as without. 257 taps, a Kaiser
+ * window (beta 8), -6 dB at +-480 Hz, 16 ms of delay */
+#define BPF_N 257
+#define BPF_HZ 1500.0
+#define BPF_HALF 480.0
+
+static double bessel_i0(double x)
+{
+    double s = 1, t = 1;
+
+    for (int k = 1; k < 30; k++) {
+        t *= (x / (2 * k)) * (x / (2 * k));
+        s += t;
+    }
+    return s;
+}
+
+struct bpf {
+    float complex h[BPF_N], x[BPF_N];
+    int i;
+};
+
+static void bpf_init(struct bpf *b)
+{
+    const double fs = 8000, fc = BPF_HALF / fs, beta = 8;
+    double sum = 0, w[BPF_N];
+
+    memset(b, 0, sizeof(*b));
+    for (int n = 0; n < BPF_N; n++) {
+        const double m = n - (BPF_N - 1) / 2.0, r = 2 * m / (BPF_N - 1);
+        const double sinc = m == 0 ? 2 * fc : sin(2 * M_PI * fc * m) / (M_PI * m);
+        w[n] = sinc * bessel_i0(beta * sqrt(1 - r * r)) / bessel_i0(beta);
+        sum += w[n];
+    }
+    for (int n = 0; n < BPF_N; n++) {
+        const double m = n - (BPF_N - 1) / 2.0;
+        b->h[n] = (float)(w[n] / sum) * cexpf(I * (float)(2 * M_PI * BPF_HZ / fs * m));
+    }
+}
+
+static float complex bpf_run(struct bpf *b, float complex x)
+{
+    float complex y = 0;
+
+    b->x[b->i] = x;
+    for (int n = 0, k = b->i; n < BPF_N; n++) {
+        y += b->h[n] * b->x[k];
+        k = k ? k - 1 : BPF_N - 1;
+    }
+    b->i = (b->i + 1) % BPF_N;
+    return y;
+}
+
 struct enc {
     struct rade *r;
     rade_speech_enc *sp;
@@ -154,6 +211,7 @@ struct enc {
     int16_t s[160 * BLOCK_MAX];
     int n;                     /* samples in s */
     struct txcor cor;
+    struct bpf bpf;
     float mix;
     double ph;                 /* of the drift correction, turns */
 };
@@ -177,6 +235,7 @@ static bool enc_open(struct enc *e)
     dsp_rs_init(&e->ui, 125, 8, up, 125 * 24);
     dsp_rs_init(&e->uq, 125, 8, up, 125 * 24);
     vagc_init(&e->agc);
+    bpf_init(&e->bpf);
     e->nr = nr_open(16000);
     /* 80 Hz, Butterworth */
     const double w = 2 * M_PI * 80 / MIC_RATE, c = cos(w), al = sin(w) / M_SQRT2, a0 = 1 + al;
@@ -205,6 +264,16 @@ static void enc_set(struct enc *e, float watt, float mic_db)
         e->cor.dc = dc0;
 }
 
+/* the end of an over, and the band-pass's last 16 ms after it: zeros push them out */
+static int enc_eoo(struct enc *e, RADE_COMP *m)
+{
+    int n = rade_tx_eoo(e->r, m);
+
+    for (int i = 0; i < BPF_N / 2 && n < MODEM_MAX; i++)
+        m[n++] = (RADE_COMP){ 0, 0 };
+    return n;
+}
+
 static void enc_close(struct enc *e)
 {
     if (e->r)
@@ -227,8 +296,9 @@ static int enc_up(struct enc *e, const RADE_COMP *m, int n, double hz, int32_t *
 
     for (int i = 0; i < n; i++) {
         float a[17], b[17];
-        int c = dsp_rs_push(&e->ui, m[i].real, a);
-        dsp_rs_push(&e->uq, m[i].imag, b);
+        const float complex v = bpf_run(&e->bpf, m[i].real + I * m[i].imag);
+        int c = dsp_rs_push(&e->ui, crealf(v), a);
+        dsp_rs_push(&e->uq, cimagf(v), b);
         for (int j = 0; j < c; j++, k++) {
             float complex x = 0.95f * (a[j] + I * b[j]);
             const float p = cabsf(x);
@@ -846,7 +916,7 @@ static void *transmit(void *arg)
     }
     if (ok && !quit) { /* the end of the over, then 20 ms of nothing */
         const double hz = CENTRE + (no_drift ? 0 : drift_hz(&drift, mono() + 0.1, f));
-        int n = enc_up(&e, m, rade_tx_eoo(e.r, m), hz, iq);
+        int n = enc_up(&e, m, enc_eoo(&e, m), hz, iq);
         if (play(p, iq, n, &under))
             play(p, quiet, TAIL, &under);
         for (int i = 0; i < 200 && !quit; i++) {
@@ -1034,7 +1104,7 @@ static int to_file(const char *wav, const char *out)
             n = enc_up(&e, m, enc_block(&e, m), 0, iq);
             fwrite(iq, 8, (size_t)n, o);
         }
-    n = enc_up(&e, m, rade_tx_eoo(e.r, m), 0, iq);
+    n = enc_up(&e, m, enc_eoo(&e, m), 0, iq);
     fwrite(iq, 8, (size_t)n, o);
     enc_close(&e);
     fclose(f);
