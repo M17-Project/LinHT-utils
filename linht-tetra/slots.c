@@ -313,10 +313,12 @@ static bool fill(uint8_t *b, unsigned pos, unsigned cap)
     return true;
 }
 
+/* DMO addresses: a text message goes to its own destination (an ISSI or a
+ * group), a call to the group of -g */
 static void put_addr(const struct slots *s, uint8_t *b, unsigned *pos)
 {
     put(b, pos, 0, 2); /* true SSI */
-    put(b, pos, s->c.dst, 24);
+    put(b, pos, s->c.sds && s->c.sds[0] ? s->c.sds_dst : s->c.dst, 24);
     put(b, pos, 0, 2);
     put(b, pos, s->c.src, 24);
     put(b, pos, mni(s), 24);

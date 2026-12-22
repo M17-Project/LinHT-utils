@@ -2300,7 +2300,7 @@ static void header(const char *title)
         for (int r = 0; r < 7; r++)
             for (int c = 0; c < 9; c++)
                 if (env_icon[r][c] == '#')
-                    DrawPixel(ex + c, 3 + r, C_WARN);
+                    DrawPixel(ex + c, 3 + r, C_TXT); /* white, as the title and the clock */
         bx = ex;
     }
     /* no icon while GNSS is off: in the settings (gnssd reports "on" for
@@ -5830,7 +5830,13 @@ static void start_mode(int m)
         sms_init_as(&tsms, SMS_MAX, false, tsms.text);
     else if (is_tetra(m) && strlen(tsms.text) > SDS_TEXT_MAX)
         sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
-    tetra_start(m);
+    /* a reply from a message opened in the mode window: its program runs
+     * already. Another one is stopped first, never two on the SX1255 */
+    if (!(tt.pid > 0 && tt.mode == m)) {
+        if (tt.pid > 0)
+            tetra_stop();
+        tetra_start(m);
+    }
     scr = S_RX;
 }
 
@@ -6173,7 +6179,9 @@ static void draw_rx(void)
             return;
         }
     }
-    footer(entry[0] ? "* .  ENT save  ESC cancel" : st.mode == M_M17 ? (tt.heard[0] ? "ENT LSD  # sms  * set" :
+    footer(entry[0] ? "* .  ENT save  ESC cancel" :
+           tt.info_msg && tt.info[3][0] && !tt.tx ? (is_analog(st.mode) ? "ENT read  0-9 freq" : is_tetra(st.mode) ? "ENT read  # sds  * set" : "ENT read  # sms  * set") :
+           st.mode == M_M17 ? (tt.heard[0] ? "ENT LSD  # sms  * set" :
                                                              "PTT  # sms  * set 0-9 freq") :
            is_tetra(st.mode) ? "PTT  # sds  * set 0-9 freq" :
            ssbf_sel == 3 ? AR_LR " change * done ESC undo" :
