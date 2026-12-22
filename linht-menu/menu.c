@@ -445,6 +445,9 @@ static struct {
     char fm_rxtone[8], fm_txtone[8];
     int nr[5], nr_saved[5]; /* noise reduction, NR_RX | NR_TX, by nr_group() */
     bool fargan;            /* settings.m17.fargan: the neural voice, "F" in the M17 title */
+    /* settings.dapnet: the pages kept in MSG, the own RICs and the news
+     * rubrics (1 to 95, RIC 1000 + rubric) */
+    char dap_rics[64], dap_rubs[64];
 } cfg;
 
 /*
@@ -649,6 +652,15 @@ static void load_settings(void)
         cfg.fargan = mb && yaml_first(mb, "fargan", mv, sizeof(mv)) && !strcmp(mv, "true");
         free(mb);
     }
+    {
+        char *db = t ? yaml_block(t, "dapnet") : NULL;
+        cfg.dap_rics[0] = cfg.dap_rubs[0] = '\0';
+        if (db && yaml_first(db, "rics", v, sizeof(v)))
+            snprintf(cfg.dap_rics, sizeof(cfg.dap_rics), "%.63s", v);
+        if (db && yaml_first(db, "rubrics", v, sizeof(v)))
+            snprintf(cfg.dap_rubs, sizeof(cfg.dap_rubs), "%.63s", v);
+        free(db);
+    }
     cfg.m17_freq = (long)yaml_num(t, "rx_freq", 433475000);
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
     {
@@ -670,7 +682,7 @@ static void load_settings(void)
 }
 
 /* in the order of the RADIO list, kept in menu-state by key[] */
-enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_COUNT };
+enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_COUNT };
 #define M_REMOTE M_COUNT /* linht-cari, not a RADIO mode */
 
 static const struct {
@@ -682,6 +694,7 @@ static const struct {
     [M_USB] = { "USB", "USB", "SSB receive", "usb", 500 },
     [M_LSB] = { "LSB", "LSB", "SSB receive", "lsb", 500 },
     [M_RADE] = { "RADE2", "RADE2", "FreeDV voice", "rade", 500 },
+    [M_DAPNET] = { "DAPNET", "DAPNET", "pager receive", "dapnet", 12500 },
     [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
     [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
     [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
@@ -694,7 +707,7 @@ static struct {
 } st = { M_M17,
          { [M_FM] = 433500000, [M_AM] = 433500000, [M_USB] = 432200000, [M_LSB] = 432200000,
            [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000,
-           [M_RADE] = 432200000 },
+           [M_RADE] = 432200000, [M_DAPNET] = 439987500 },
          433475000 };
 
 /* close a file written to replace another, its data on the flash first: a
@@ -1181,6 +1194,9 @@ static struct {
     bool tx, locked;
     bool voice;         /* TETRA: good speech frames arrive */
     long tx_hz;         /* linht-analog: where it transmits ("TX on HZ"), RX + shift in FM */
+    int pages, kept;    /* DAPNET: pages decoded, kept in MSG */
+    long page_ric;      /* the last one heard */
+    int page_func, page_baud;
     float level, offset; /* TETRA, RADE: the received carrier against the LO, Hz */
     float snr;           /* RADE, dB in 3 kHz */
     int mode;            /* the mode it was started for */
@@ -1280,7 +1296,7 @@ static bool is_linear(int m)
 /* a mode run by its own program over pipes: TETRA and M17 */
 static bool is_analog(int m)
 {
-    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB || m == M_RADE;
+    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB || m == M_RADE || m == M_DAPNET;
 }
 
 /* every mode of the RADIO list runs as a program of its own now */
@@ -1657,6 +1673,8 @@ static void tetra_start(int mode)
     char f[16], att[24], ppm[16], lna[8], pga[8];
 
     memset(tt.info, 0, sizeof(tt.info));
+    tt.info_msg = tt.pages = tt.kept = 0;
+    tt.page_ric = -1;
     system("systemctl stop linht-zmq-proxy.service");
     rx_status = -1;
     if (pipe2(a, O_CLOEXEC) != 0)
@@ -2010,8 +2028,59 @@ static void m17_line(char *l)
 }
 
 /* linht-analog: the level, the squelch (tt.locked: open), TX, errors */
+/* is n in the list "1,22,333" */
+static bool in_list(const char *list, long n)
+{
+    for (const char *p = list; *p;) {
+        char *e;
+        long v = strtol(p, &e, 10);
+        if (e == p) {
+            p++;
+            continue;
+        }
+        if (v == n)
+            return true;
+        p = e;
+    }
+    return false;
+}
+
+/* DAPNET: "PAGE RIC FUNC BAUD ERRORS ok|damaged TEXT". Kept: whole pages to
+ * an own RIC or a chosen rubric (RIC 1000 + rubric, plain text) */
+static void page_line(const char *l)
+{
+    unsigned ric;
+    int func, baud, err, n = 0;
+    char st_[12];
+
+    if (sscanf(l, "PAGE %u %d %d %d %11s %n", &ric, &func, &baud, &err, st_, &n) < 5)
+        return;
+    tt.pages++;
+    tt.page_ric = ric;
+    tt.page_func = func;
+    tt.page_baud = baud;
+    bool own = in_list(cfg.dap_rics, ric), rub = ric > 1000 && ric <= 1095 && in_list(cfg.dap_rubs, ric - 1000);
+    const char *text = n ? l + n : "";
+    if (strcmp(st_, "ok") || !(own || rub) || !text[0])
+        return;
+    char a[16];
+    snprintf(a, sizeof(a), "%u", ric);
+    tt.info_msg = msg_store("DAPNET", a, own ? "own" : "rubric", text, false);
+    if (!tt.info_msg)
+        return;
+    tt.kept++;
+    snprintf(tt.info[3], sizeof(tt.info[3]), "message"); /* drawn as the envelope */
+    say("page received");
+    ring_want = now_s();
+    msg_wake = true;
+}
+
 static void analog_line(char *l)
 {
+    if (!strncmp(l, "PAGE ", 5)) {
+        page_line(l);
+        return;
+    }
     if (!strncmp(l, "STAT level", 10)) {
         tt.locked = strstr(l, " sq open") != NULL;
         return;
@@ -2176,7 +2245,7 @@ static void tetra_stop(void)
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_MVIA, S_FSET, S_REMOTE,
-              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS };
+              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -4809,7 +4878,7 @@ static void draw_msg(void)
 {
     char w[24];
 
-    header(mv.proto[0] == 'T' ? "SDS" : "SMS");
+    header(mv.proto[0] == 'T' ? "SDS" : mv.proto[0] == 'D' ? "PAGE" : "SMS");
     when(mv.ts, w, sizeof(w));
     kv(0, false, mv.sent ? "To" : "From", C_VAL, "%s", mv.sent ? mv.dst : mv.src);
     if (mv.sent) {
@@ -5734,11 +5803,13 @@ static void keys_main(enum key k)
 static void draw_modes(void)
 {
     header("RADIO");
-    for (int i = 0; i < M_COUNT; i++) {
+    /* 8 rows: the list scrolls with the selection */
+    const int top = sel_mode > 7 ? sel_mode - 7 : 0;
+    for (int i = top; i < M_COUNT && i < top + 8; i++) {
         char f[24];
         long hz = st.freq[i];
         snprintf(f, sizeof(f), "%ld.%06ld", hz / 1000000, hz % 1000000);
-        kv(i, i == sel_mode, modes[i].name, i == st.mode ? C_OK : C_VAL, "%s", f);
+        kv(i - top, i == sel_mode, modes[i].name, i == st.mode ? C_OK : C_VAL, "%s", f);
     }
     /* the list fills the screen: what the mode does is in the footer */
     char h[27];
@@ -6048,7 +6119,9 @@ static void draw_rx(void)
                 text(2, 14 + 12 * 4, C_TXT, b);
             }
         } else if (tt.pid > 0) {
-            if (st.mode == M_FM && cfg.fm_sq)
+            if (st.mode == M_DAPNET)
+                kv(4, false, "Pages", tt.pages ? C_OK : C_DIM, "%d heard, %d kept", tt.pages, tt.kept);
+            else if (st.mode == M_FM && cfg.fm_sq)
                 kv(4, false, "Squelch", tt.locked ? C_OK : C_DIM, "%d  %s", cfg.fm_sq, tt.locked ? "open" : "closed");
             else if (st.mode == M_FM)
                 kv(4, false, "Squelch", C_OK, "always open");
@@ -6074,6 +6147,13 @@ static void draw_rx(void)
         }
         if (st.mode == M_RADE && tt.pid > 0 && !tt.tx && tt.locked && tt.snr > -50)
             kv(5, false, "Offset", C_VAL, "%+.0f Hz", tt.offset);
+        if (st.mode == M_DAPNET) {
+            if (tt.page_ric >= 0)
+                kv(5, false, "Last", C_VAL, "RIC %ld %c %d", tt.page_ric, 'A' + tt.page_func, tt.page_baud);
+            else
+                kv(5, false, "Last", C_DIM, "--");
+            kv(6, false, "Own RIC", cfg.dap_rics[0] ? C_VAL : C_WARN, "%s", cfg.dap_rics[0] ? cfg.dap_rics : "not set: *");
+        }
         if (is_ssb(st.mode)) {
             kv(5, ssbf_sel == 0, "Low cut", C_VAL, "%d Hz", cfg.ssb_lo);
             kv(6, ssbf_sel == 1, "High cut", C_VAL, "%d Hz", cfg.ssb_hi);
@@ -6101,6 +6181,7 @@ static void draw_rx(void)
            is_ssb(st.mode) && ssbf_sel >= 0 ? AR_LR " 20 Hz  * next  ESC undo" :
            is_ssb(st.mode) ? "PTT  0-9 freq  * set" :
            st.mode == M_RADE ? "PTT  0-9 freq  * set" :
+           st.mode == M_DAPNET ? "0-9 freq  * set" :
            st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  " AR_LR " step  * NR", NULL);
 }
 
@@ -6852,6 +6933,75 @@ static int fm_tone_index(const char *name)
     return 0;
 }
 
+/* DAPNET SET: the own RICs and the rubrics whose pages are kept, lists of
+ * numbers, * a comma, P1 deletes. ENT saves (settings.dapnet), ESC leaves */
+static struct {
+    char v[2][64];
+    int sel;
+} dset;
+
+static void dset_open(void)
+{
+    snprintf(dset.v[0], sizeof(dset.v[0]), "%s", cfg.dap_rics);
+    snprintf(dset.v[1], sizeof(dset.v[1]), "%s", cfg.dap_rubs);
+    dset.sel = 0;
+    scr = S_DSET;
+}
+
+static void draw_dset(void)
+{
+    static const char *const name[2] = { "Own RICs", "Rubrics" };
+    static const char *const about[2] = { "pages to you", "news 1-95" };
+
+    header("DAPNET SET");
+    for (int i = 0; i < 2; i++) {
+        kv(2 * i, i == dset.sel, name[i], C_DIM, "%s", about[i]);
+        char b[40];
+        snprintf(b, sizeof(b), "%s%s", dset.v[i], i == dset.sel ? "_" : "");
+        text(2, 14 + 12 * (2 * i + 1), dset.v[i][0] || i == dset.sel ? C_VAL : C_DIM, dset.v[i][0] || i == dset.sel ? b : "none");
+    }
+    text(2, 14 + 12 * 5, C_DIM, "* comma, P1 delete");
+    text(2, 14 + 12 * 6, C_DIM, "others are only counted");
+    footer("ENT save  ESC cancel", NULL);
+}
+
+static void keys_dset(enum key k)
+{
+    char *v = dset.v[dset.sel];
+    size_t n = strlen(v);
+
+    if (k == K_UP || k == K_DOWN) {
+        dset.sel ^= 1;
+    } else if (k >= K_0 && k <= K_9 && n < 60) {
+        v[n] = (char)('0' + (k - K_0));
+        v[n + 1] = '\0';
+    } else if (k == K_STAR && n && v[n - 1] != ',' && n < 60) {
+        v[n] = ',';
+        v[n + 1] = '\0';
+    } else if (k == K_LEFT && n) {
+        v[n - 1] = '\0';
+    } else if (k == K_ESC) {
+        scr = S_RX;
+    } else if (k == K_ENT) {
+        for (int i = 0; i < 2; i++) { /* no comma at the end */
+            size_t m = strlen(dset.v[i]);
+            if (m && dset.v[i][m - 1] == ',')
+                dset.v[i][m - 1] = '\0';
+        }
+        char a[72], b[72];
+        snprintf(a, sizeof(a), "\"%s\"", dset.v[0]);
+        snprintf(b, sizeof(b), "\"%s\"", dset.v[1]);
+        bool ok = yaml_set_sub("dapnet", "rics", a, "#own pager addresses, comma separated") == 0 &&
+                  yaml_set_sub("dapnet", "rubrics", b, "#news rubrics kept in MSG, 1-95") == 0;
+        if (ok) {
+            snprintf(cfg.dap_rics, sizeof(cfg.dap_rics), "%s", dset.v[0]);
+            snprintf(cfg.dap_rubs, sizeof(cfg.dap_rubs), "%s", dset.v[1]);
+        }
+        say(ok ? "saved" : "save failed");
+        scr = S_RX;
+    }
+}
+
 static void fset_open(void)
 {
     fs_sel = 0;
@@ -6991,7 +7141,7 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_PTT || k == K_PTT_UP) {
-            if (st.mode == M_AM) {
+            if (st.mode == M_AM || st.mode == M_DAPNET) {
                 if (k == K_PTT)
                     say("receive only");
                 return;
@@ -7024,6 +7174,10 @@ static void keys_rx(enum key k)
         }
         if (k == K_STAR && !n && !tt.tx && st.mode == M_FM) {
             fset_open();
+            return;
+        }
+        if (k == K_STAR && !n && st.mode == M_DAPNET) {
+            dset_open();
             return;
         }
         if (k == K_STAR && !n && !tt.tx && !is_analog(st.mode)) {
@@ -7331,6 +7485,7 @@ int main(void)
             case S_SIG: keys_sig(k); break;
             case S_TONE: keys_tone(k); break;
             case S_PICS: keys_pics(k); break;
+            case S_DSET: keys_dset(k); break;
             case S_XRUN:
                 if (!extra_key(k)) {
                     extra_stop();
@@ -7501,6 +7656,7 @@ int main(void)
         case S_SIG: draw_sig(); break;
         case S_TONE: draw_tone(); break;
         case S_PICS: draw_pics(); break;
+        case S_DSET: draw_dset(); break;
         case S_XRUN: draw_xrun(); break;
         }
         if (shot || shot_keep) {

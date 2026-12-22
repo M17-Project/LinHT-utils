@@ -31,6 +31,11 @@
  * code, polynomial 0xC75, data = 0x800 | code, check bits on top, sent
  * LSB first at 134.4 bit/s, repeated. Normal: a 1 is a positive deviation.
  *
+ * DAPNET (-m dapnet): FM receive on a 25 kHz channel, the speaker off, the
+ * POCSAG decoder of pocsag.h on the discriminator (512, 1200 and 2400
+ * bit/s, either polarity), every page as "PAGE RIC FUNC BAUD ERRORS ok|damaged
+ * TEXT". It does not transmit.
+ *
  * Emphasis: 6 dB/octave from 212 Hz (750 us, TIA-603), normalised to 1 kHz.
  * Pre-emphasis on transmit and de-emphasis on receive can be set apart.
  */
@@ -61,6 +66,7 @@
 #include "../nr/nr.h"
 #include "../rxagc/rx_agc.h"
 #include "../rxagc/rx_meter.h"
+#include "pocsag.h"
 
 #define SPI_DEV "/dev/spidev0.0"
 #define GPIO_CHIP "/dev/gpiochip0"
@@ -122,6 +128,19 @@ static struct {
 } set = { .freq = 433500000, .lo = 300, .hi = 3000, .sq = 3, .pre = true, .de = true,
          .mic_db = 12, .txpll = 75 };
 static pthread_mutex_t setl = PTHREAD_MUTEX_INITIALIZER;
+
+/* DAPNET: FM receive with the POCSAG decoder, no speaker, no transmitter */
+static bool pager;
+static struct pocsag pg;
+
+static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+static void on_page(void *user, const struct pocsag_page *p)
+{
+    (void)user;
+    ev("PAGE %u %d %d %d %s %s", p->ric, p->func, p->baud, p->errors, p->damaged ? "damaged" : "ok",
+       p->text);
+}
 
 static struct {
     float ppm, mix, att0, att1;
@@ -696,6 +715,8 @@ static void *radio_rx(void *arg)
             /* the discriminator, in units of the peak deviation */
             float f = cargf(y * conjf(d.prev)) * (IF_RATE / (2 * (float)M_PI)) / d.dev;
             d.prev = y;
+            if (pager)
+                pocsag_push(&pg, f);
 
             /* noise: the second difference, large on noise, small on voice */
             float dd = f - 2 * d.d1 + d.d2;
@@ -780,7 +801,7 @@ static void *radio_rx(void *arg)
             }
         }
         /* the speaker: open while the squelch is, closed 1 s after */
-        bool talk = d.open && d.tone_ok;
+        bool talk = d.open && d.tone_ok && !pager;
         idle = talk ? 0 : idle + 1;
         if (!spk && talk)
             spk = audio_open(SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK), nr_was = false;
@@ -1329,6 +1350,10 @@ static bool radio_command(char *line)
             ev("ERR no TX in AM");
             return true;
         }
+        if (v && pager) {
+            ev("ERR no TX in DAPNET");
+            return true;
+        }
         if (v && !tx_active) {
             pthread_mutex_lock(&setl);
             long f = (long)set.freq + (set.mode == A_FM ? set.shift : 0);
@@ -1364,7 +1389,7 @@ static bool radio_command(char *line)
         for (int k = 0; k < 4; k++)
             if (!strcmp(s, mode_name[k]))
                 m = k;
-        if (m < 0 || tx_active) {
+        if (m < 0 || tx_active || pager) {
             ev("ERR mode %s", s);
             return true;
         }
@@ -1397,7 +1422,7 @@ static bool radio_command(char *line)
         say_settings();
     } else if (sscanf(line, "bw %15s", s) == 1) {
         pthread_mutex_lock(&setl);
-        set.wide = atof(s) > 20;
+        set.wide = atof(s) > 20 || pager; /* DAPNET: 25 kHz, POCSAG deviates 4.5 kHz */
         set.gen++;
         pthread_mutex_unlock(&setl);
         say_settings();
@@ -1605,7 +1630,8 @@ static void usage(const char *p)
             "          [-t TONE] [-e EMPH]\n"
             "          [-g MIC_DB] [-n NR] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
             "          [-o DC] [-a AUDIO] [-C TX_CAL] [-G]\n"
-            "  -m  fm, am, usb or lsb (fm), transmit in fm, usb and lsb\n"
+            "  -m  fm, am, usb, lsb or dapnet (fm), transmit in fm, usb and lsb, dapnet:\n"
+            "      POCSAG pages (PAGE RIC FUNC BAUD ERRORS ok|damaged TEXT), no speaker\n"
             "  -L  loopback test of the transmitter (FM, USB or LSB) into the chip's\n"
             "      receiver, nothing to the antenna: the I/Q to FILE (silence 3 s, 1 kHz\n"
             "      at 60 %% 3 s)\n"
@@ -1650,6 +1676,10 @@ int main(int argc, char **argv)
             for (int k = 0; k < 4; k++)
                 if (!strcmp(optarg, mode_name[k]))
                     set.mode = k;
+            if (!strcmp(optarg, "dapnet")) {
+                set.mode = A_FM;
+                pager = true;
+            }
             if (set.mode < 0) {
                 fprintf(stderr, "linht-analog: bad mode %s\n", optarg);
                 return 1;
@@ -1702,6 +1732,10 @@ int main(int argc, char **argv)
     if (set.freq < F_MIN || set.freq > F_MAX) {
         usage(argv[0]);
         return 1;
+    }
+    if (pager) {
+        set.wide = true;
+        pocsag_init(&pg, IF_RATE, on_page, NULL);
     }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
