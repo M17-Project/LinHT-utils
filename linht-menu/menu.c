@@ -279,6 +279,17 @@ static void rect(int x, int y, int w, int h, Color c)
 }
 
 /* the satellite of the header, drawn diagonally, 10 x 10 */
+/* the envelope of the header while there are unread messages, 9 x 7 */
+static const char *env_icon[7] = {
+    "#########",
+    "##.....##",
+    "#.#...#.#",
+    "#..#.#..#",
+    "#...#...#",
+    "#.......#",
+    "#########",
+};
+
 static const char *sat_icon[10] = {
     "##......#.",
     "###....#..",
@@ -1174,6 +1185,7 @@ static struct {
     float snr;           /* RADE, dB in 3 kHz */
     int mode;            /* the mode it was started for */
     char info[4][64];  /* cell or channel, call, talker, text or error: 26 characters, UTF-8 */
+    int info_msg;      /* info[3] is this received message (its id), ENT opens it */
     long issi, gssi;   /* own identity and the default group */
     char sending[SMS_MAX + 1]; /* text message on its way */
     long sending_dst;
@@ -1203,13 +1215,20 @@ static void say(const char *s);
 static bool need_draw = true;
 
 /* text messages go to the database, protocol TETRA or M17 */
-static void msg_store(const char *proto, const char *src, const char *dst, const char *text,
-                      bool read)
+/* the id of the new row, 0 if it was not stored */
+static int msg_store(const char *proto, const char *src, const char *dst, const char *text,
+                     bool read)
 {
+    int id = 0;
     sqlite3 *db = NULL;
     sqlite3_stmt *q = NULL;
 
+    /* the table is made here: nothing in the image makes it (the columns of
+     * tests/m17-packet-sqlite, which made it before) */
     if (sqlite3_open(MSG_DB, &db) == SQLITE_OK &&
+        sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, "
+                     "timestamp INTEGER, protocol TEXT, source TEXT, destination TEXT, "
+                     "meta BLOB, message TEXT, read INTEGER)", NULL, NULL, NULL) == SQLITE_OK &&
         sqlite3_prepare_v2(db, "INSERT INTO messages (timestamp, protocol, source, destination, "
                            "meta, message, read) VALUES (?, ?, ?, ?, NULL, ?, ?)",
                            -1, &q, NULL) == SQLITE_OK) {
@@ -1219,19 +1238,27 @@ static void msg_store(const char *proto, const char *src, const char *dst, const
         sqlite3_bind_text(q, 4, dst, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 5, text, -1, SQLITE_STATIC);
         sqlite3_bind_int(q, 6, read);
-        sqlite3_step(q);
+        if (sqlite3_step(q) == SQLITE_DONE)
+            id = (int)sqlite3_last_insert_rowid(db);
     }
     sqlite3_finalize(q);
     sqlite3_close(db);
+    if (id && !read)
+        msg_unread = msg_unread > 0 ? msg_unread + 1 : 1; /* the envelope at once */
+    return id;
 }
 
-static void tetra_store(long src, long dst, const char *text, bool read)
+/* a message came in (M17 SMS, TETRA SDS): the main loop lights the display
+ * as a key would, whatever the display timeout */
+static bool msg_wake;
+
+static int tetra_store(long src, long dst, const char *text, bool read)
 {
     char a[16], b[16];
 
     snprintf(a, sizeof(a), "%ld", src);
     snprintf(b, sizeof(b), "%ld", dst);
-    msg_store("TETRA", a, b, text, read);
+    return msg_store("TETRA", a, b, text, read);
 }
 
 static bool is_tetra(int m)
@@ -1963,14 +1990,11 @@ static void m17_line(char *l)
 
         m17_call(from, a);
         m17_call(to, b);
-        msg_store("M17", from, to, l + n, false);
-        {
-            char pv[48];
-            utf8_cut(pv, sizeof(pv), l + n, 15);
-            snprintf(tt.info[3], sizeof(tt.info[3]), "%.9s: %s", from, pv);
-        }
+        tt.info_msg = msg_store("M17", from, to, l + n, false);
+        snprintf(tt.info[3], sizeof(tt.info[3]), "message"); /* drawn as the envelope */
         say("message received");
         ring_want = now_s();
+        msg_wake = true;
     } else if (!strncmp(l, "SENT ", 5)) {
         bool ok = strstr(l, " ok") != NULL;
 
@@ -1979,6 +2003,7 @@ static void m17_line(char *l)
         tt.sending[0] = '\0';
         say(ok ? "message sent" : "sending failed");
     } else if (!strncmp(l, "ERR ", 4)) {
+        tt.info_msg = 0;
         snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
         tt.sending[0] = '\0';
     }
@@ -2007,6 +2032,7 @@ static void analog_line(char *l)
             fprintf(stderr, "linht-menu: %s TX off\n", modes[st.mode].name);
         tt.tx = false;
     } else if (!strncmp(l, "ERR ", 4)) {
+        tt.info_msg = 0;
         snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
     }
 }
@@ -2070,10 +2096,11 @@ static void tetra_line(char *l)
 
         /* TEXT src > dst the text */
         if (sscanf(l + 5, "%ld > %ld %n", &src, &dst, &n) == 2 && n > 0) {
-            tetra_store(src, dst, l + 5 + n, false);
-            snprintf(tt.info[3], sizeof(tt.info[3]), "%ld: %s", src, l + 5 + n);
+            tt.info_msg = tetra_store(src, dst, l + 5 + n, false);
+            snprintf(tt.info[3], sizeof(tt.info[3]), "message"); /* drawn as the envelope */
             say("message received");
             ring_want = now_s();
+            msg_wake = true;
         }
     } else if (!strncmp(l, "SENT ", 5)) {
         bool ok = strstr(l, " ok") != NULL;
@@ -2083,6 +2110,7 @@ static void tetra_line(char *l)
         tt.sending[0] = '\0';
         say(ok ? "message sent" : "sending failed");
     } else if (!strncmp(l, "ERR ", 4)) {
+        tt.info_msg = 0;
         snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
         tt.sending[0] = '\0';
     }
@@ -2119,6 +2147,7 @@ static void tetra_poll(void)
         waitpid(tt.pid, NULL, 0);
         rx_status = 254;
         tetra_gone();
+        tt.info_msg = 0;
         snprintf(tt.info[3], sizeof(tt.info[3]), "no answer, stopped");
     }
 }
@@ -2197,6 +2226,14 @@ static void header(const char *title)
         rtext(bx, 0, C_DIM, "--");
         bx -= 2 * FW;
     }
+    if (msg_unread > 0) { /* left of the battery, the GNSS icon left of it */
+        int ex = bx - 3 - 9;
+        for (int r = 0; r < 7; r++)
+            for (int c = 0; c < 9; c++)
+                if (env_icon[r][c] == '#')
+                    DrawPixel(ex + c, 3 + r, C_WARN);
+        bx = ex;
+    }
     /* no icon while GNSS is off: in the settings (gnssd reports "on" for
      * a moment after its start, until the receiver is in standby), or in
      * standby */
@@ -2208,6 +2245,21 @@ static void header(const char *title)
         for (int c = 0; c < 10; c++)
             if (sat_icon[r][c] == '#')
                 DrawPixel(sx + c, 1 + r, sc);
+}
+
+/* the bottom line of a mode window: a new message as the envelope and a
+ * hint, not its text (that is in MSG), else what info[3] says */
+static void info_line(int y)
+{
+    if (tt.info_msg && tt.info[3][0]) {
+        for (int r = 0; r < 7; r++)
+            for (int c = 0; c < 9; c++)
+                if (env_icon[r][c] == '#')
+                    DrawPixel(2 + c, y + 3 + r, C_WARN);
+        text(2 + 12, y, C_WARN, "new message, ENT read");
+        return;
+    }
+    text(2, y, C_WARN, tt.info[3]);
 }
 
 static void footer(const char *hint, const char *right)
@@ -4613,6 +4665,8 @@ static void msgs_open(void)
 }
 
 /* one message: loaded, and marked read */
+static int msg_back = 0; /* where ESC leaves a message: S_RX if opened from there, else the list */
+
 static bool mv_open(int id)
 {
     sqlite3 *db = NULL;
@@ -4832,6 +4886,12 @@ static void keys_msg(enum key k)
         }
         break;
     case K_ESC:
+        if (msg_back == S_RX && tt.pid > 0) {
+            msg_back = 0;
+            scr = S_RX;
+            break;
+        }
+        msg_back = 0;
         ml_load();
         scr = S_MSGS;
         break;
@@ -4889,8 +4949,13 @@ static void keys_mdel(enum key k)
 {
     if (k == K_ENT) {
         say(mv_delete(mv.id) ? "deleted" : "delete failed");
+        if (mv.id == tt.info_msg) { /* the bottom line of the mode window was it */
+            tt.info_msg = 0;
+            tt.info[3][0] = '\0';
+        }
         ml_load();
-        scr = S_MSGS;
+        scr = msg_back == S_RX && tt.pid > 0 ? S_RX : S_MSGS;
+        msg_back = 0;
     } else if (k == K_ESC) {
         scr = S_MSG;
     }
@@ -5938,7 +6003,7 @@ static void draw_rx(void)
             kv(5, false, "Heard", C_DIM, "--");
         }
         if (tt.info[3][0])
-            text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
+            info_line(14 + 12 * 7);
         if (tt.tx) {
             rect(0, 116, W, 12, C_BAD);
             text(2, 116, C_TXT, "TX");
@@ -5962,7 +6027,7 @@ static void draw_rx(void)
            "%s", tt.info[0][0] ? tt.info[0] : "--");
         kv(6, false, "Call", C_VAL, "%s", tt.info[1][0] ? tt.info[1] : "--");
         if (tt.info[3][0])
-            text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
+            info_line(14 + 12 * 7);
         else if (tt.pid > 0 && tt.issi == 0)
             text(2, 14 + 12 * 7, C_WARN, "No ISSI: * settings");
         else
@@ -6016,7 +6081,7 @@ static void draw_rx(void)
         if (ssbf_sel == 3) {
             kv(7, true, "Noise red.", C_VAL, "\u25c0 %s \u25b6", nr_name(st.mode));
         } else if (tt.info[3][0] && ssbf_sel != 2) {
-            text(2, 14 + 12 * 7, C_WARN, tt.info[3]);
+            info_line(14 + 12 * 7);
         } else if (st.mode == M_FM || is_linear(st.mode)) {
             char w[24];
             txp_label(st.mode, w, sizeof(w));
@@ -6936,7 +7001,12 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_ENT && !n) {
-            if (tt.pid <= 0)
+            if (tt.pid > 0 && !tt.tx && tt.info_msg && tt.info[3][0] && mv_open(tt.info_msg)) {
+                msg_back = S_RX; /* the message just received, ESC back here */
+                tt.info_msg = 0; /* read: the hint goes */
+                tt.info[3][0] = '\0';
+                scr = S_MSG;
+            } else if (tt.pid <= 0)
                 tetra_start(st.mode);
             else if (st.mode == M_M17 && tt.heard[0] && !tt.tx)
                 scr = S_LSD;
@@ -7296,6 +7366,15 @@ int main(void)
                 backlight(true);
                 lit = true;
                 need_draw = true;
+            }
+        }
+        if (msg_wake) {
+            msg_wake = false;
+            last_key = now_s();
+            need_draw = true;
+            if (!lit) {
+                backlight(true);
+                lit = true;
             }
         }
         if ((scr == S_XRUN && extra_awake()) || sig.on)
