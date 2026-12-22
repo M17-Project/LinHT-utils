@@ -695,6 +695,12 @@ static int close_synced(FILE *f)
     return fclose(f) == 0 && r == 0 ? 0 : -1;
 }
 
+/* MSG, New message: the mode a text goes out with. DAPNET is not there yet */
+static const int via_mode[] = { M_M17, M_DMO, M_TETRA, -1 };
+static const char *const via_name[] = { "M17", "TETRA DMO", "TETRA TMO", "DAPNET" };
+#define VIA_N 4
+static int msg_via, via_sel;
+
 static void load_state(void)
 {
     char *t = read_file(STATE_FILE);
@@ -721,6 +727,10 @@ static void load_state(void)
     /* M17: vfo_0 of settings.yaml */
     if (cfg.m17_freq >= F_MIN && cfg.m17_freq <= F_MAX)
         st.freq[M_M17] = cfg.m17_freq;
+    if (yaml_first(t, "msg_via", m, sizeof(m)))
+        for (int i = 0; i < VIA_N; i++)
+            if (via_mode[i] >= 0 && !strcmp(m, modes[via_mode[i]].key))
+                msg_via = i;
     long fs = (long)yaml_num(t, "f_spec", st.f_spec);
     if (fs >= F_MIN && fs <= F_MAX)
         st.f_spec = fs;
@@ -737,6 +747,7 @@ static void save_state(void)
     for (int i = 0; i < M_COUNT; i++)
         fprintf(f, "f_%s: %ld\n", modes[i].key, st.freq[i]);
     fprintf(f, "f_spec: %ld\n", st.f_spec);
+    fprintf(f, "msg_via: %s\n", modes[via_mode[msg_via]].key);
     if (close_synced(f) == 0)
         rename(STATE_FILE ".tmp", STATE_FILE);
 }
@@ -2135,7 +2146,7 @@ static void tetra_stop(void)
 /* ---- screens --------------------------------------------------------- */
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
-              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_FSET, S_REMOTE,
+              S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_MVIA, S_FSET, S_REMOTE,
               S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
@@ -4538,7 +4549,7 @@ static struct {
     int scroll;       /* first line shown */
     bool sent;
 } mv;
-static char reply_to[10]; /* an M17 reply: the destination of the next SMS */
+static char reply_to[10]; /* a reply: the M17 callsign or the TETRA ISSI it goes to */
 
 /* control characters become spaces, UTF-8 stays: the font has Latin and
  * Cyrillic, text_s draws '?' for what it lacks */
@@ -4738,6 +4749,8 @@ static int wrap(const char *t, int first, int rows, int y0)
     return line;
 }
 
+static bool tetra_reply_ok(void);
+
 static void draw_msg(void)
 {
     char w[24];
@@ -4757,7 +4770,7 @@ static void draw_msg(void)
         mv.scroll = lines > 6 ? lines - 6 : 0;
     wrap(mv.text, mv.scroll, 6, 14 + 12 * 2);
     bool more = mv.scroll + 6 < lines;
-    bool m17 = !strcmp(mv.proto, "M17") && !mv.sent;
+    bool m17 = (!strcmp(mv.proto, "M17") && !mv.sent && sms_call_valid(mv.src)) || tetra_reply_ok();
     footer(m17 ? (more ? "ENT reply P1 del \u25bc more" : "ENT reply  P1 del  ESC")
                : (more ? "P1 del  \u25bc more  ESC" : "P1 del  ESC back"), NULL);
 }
@@ -4768,10 +4781,9 @@ static void keys_msgs(enum key k)
     case K_UP: if (ml_sel > 0) ml_sel--; break;
     case K_DOWN: if (ml_sel < ml_n) ml_sel++; break;
     case K_ENT:
-        if (ml_sel == 0) { /* write: M17, to the destination of the settings */
-            reply_to[0] = '\0';
-            start_mode(M_M17);
-            scr = S_TWRITE;
+        if (ml_sel == 0) { /* write: first the mode it goes out with */
+            via_sel = msg_via;
+            scr = S_MVIA;
         } else if (mv_open(ml[ml_sel - 1].id)) {
             scr = S_MSG;
         }
@@ -4783,6 +4795,18 @@ static void keys_msgs(enum key k)
     case K_ESC: scr = S_MAIN; break;
     default: break;
     }
+}
+
+/* an SDS from a station with an ISSI (digits only), not one of ours */
+static bool tetra_reply_ok(void)
+{
+    size_t n = strlen(mv.src);
+    if (strcmp(mv.proto, "TETRA") || mv.sent || !n || n > 8)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (mv.src[i] < '0' || mv.src[i] > '9')
+            return false;
+    return atol(mv.src) > 0;
 }
 
 static void keys_msg(enum key k)
@@ -4797,12 +4821,58 @@ static void keys_msg(enum key k)
             start_mode(M_M17);
             sms_init_as(&tsms, SMS_MAX, false, "");
             scr = S_TWRITE;
+        } else if (tetra_reply_ok()) {
+            /* the TETRA mode it came in is not stored: the one running, else
+             * the last of SEND WITH, else DMO */
+            int m = is_tetra(st.mode) ? st.mode : is_tetra(via_mode[msg_via]) ? via_mode[msg_via] : M_DMO;
+            snprintf(reply_to, sizeof(reply_to), "%.8s", mv.src);
+            start_mode(m);
+            sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
+            scr = S_TWRITE;
         }
         break;
     case K_ESC:
         ml_load();
         scr = S_MSGS;
         break;
+    default: break;
+    }
+}
+
+static void draw_mvia(void)
+{
+    header("SEND WITH");
+    for (int i = 0; i < VIA_N; i++) {
+        int y = 14 + 12 * i;
+        if (i == via_sel)
+            rect(0, y - 1, W, 12, C_SEL);
+        text(2, y, via_mode[i] < 0 ? C_DIM : C_TXT, via_name[i]);
+        if (via_mode[i] < 0)
+            rtext(158, y, C_DIM, "not yet");
+        else if (i == msg_via)
+            rtext(158, y, C_DIM, "last");
+    }
+    footer("ENT write  ESC back", NULL);
+}
+
+/* the mode starts, and the text is written in it: to M17 the destination of
+ * the settings, to TETRA the group, both can be changed before sending */
+static void keys_mvia(enum key k)
+{
+    switch (k) {
+    case K_UP: via_sel = (via_sel + VIA_N - 1) % VIA_N; break;
+    case K_DOWN: via_sel = (via_sel + 1) % VIA_N; break;
+    case K_ENT:
+        if (via_mode[via_sel] < 0) {
+            say("DAPNET: not yet");
+            break;
+        }
+        msg_via = via_sel;
+        reply_to[0] = '\0';
+        start_mode(via_mode[via_sel]); /* saves msg_via with the mode */
+        scr = S_TWRITE;
+        break;
+    case K_ESC: scr = S_MSGS; break;
     default: break;
     }
 }
@@ -6136,6 +6206,8 @@ static void keys_twrite(enum key k)
         sms_commit(&tsms);
         if (tsms.text[0]) {
             snprintf(tsend_to, sizeof(tsend_to), "%ld", tt.gssi);
+            if (is_tetra(st.mode) && reply_to[0]) /* a reply: to the station */
+                snprintf(tsend_to, sizeof(tsend_to), "%.8s", reply_to);
             if (st.mode == M_M17) {
                 mset_load();
                 snprintf(m17_to, sizeof(m17_to), "%s", reply_to[0] ? reply_to : mset.dst);
@@ -6182,6 +6254,7 @@ static void keys_tsend(enum key k)
         snprintf(tt.sending, sizeof(tt.sending), "%s", tsms.text);
         tetra_cmd("sds %ld %s\n", tt.sending_dst, tsms.text);
         sms_init_as(&tsms, SDS_TEXT_MAX, false, "");
+        reply_to[0] = '\0';
         scr = S_RX;
     }
 }
@@ -6868,6 +6941,7 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_HASH && !n && tt.pid > 0 && !is_analog(st.mode)) {
+            reply_to[0] = '\0'; /* a new text, not a reply */
             scr = S_TWRITE;
             return;
         }
@@ -7195,6 +7269,7 @@ int main(void)
             case S_MSGS: keys_msgs(k); break;
             case S_MSG: keys_msg(k); break;
             case S_MDEL: keys_mdel(k); break;
+            case S_MVIA: keys_mvia(k); break;
             case S_FSET: keys_fset(k); break;
             case S_SAT: keys_sat(k); break;
             case S_MEDIT: keys_medit(k); break;
@@ -7328,6 +7403,7 @@ int main(void)
         case S_MSGS: draw_msgs(); break;
         case S_MSG: draw_msg(); break;
         case S_MDEL: draw_mdel(); break;
+        case S_MVIA: draw_mvia(); break;
         case S_FSET: draw_fset(); break;
         case S_SAT: draw_sat(); break;
         case S_MEDIT: draw_medit(); break;
