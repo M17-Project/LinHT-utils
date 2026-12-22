@@ -78,7 +78,11 @@
 #define BLOCK_MAX 12      /* frames of 10 ms that a modem block can have */
 #define MODEM_MAX 2000    /* samples of one, the end of an over included */
 #define LEAD 8750         /* silence before the first block, 70 ms */
-#define TAIL 2500         /* and after the last, 20 ms */
+#define TAIL 7500         /* and after the last, 60 ms: the PA goes off when ALSA
+                           * has less than half of it left, but the samples reach
+                           * the antenna later than it says. With 20 ms the PA cut
+                           * the end of the over at full level, -17 dBc next to the
+                           * band in that 10 ms (2.5 W PEP, B210, 2026-12-22) */
 #define CENTRE 1500       /* Hz, the middle of the signal, see above */
 #define AMP_NOCAL 0.33f   /* without tx_cal.yaml: backed off, no DPD */
 
