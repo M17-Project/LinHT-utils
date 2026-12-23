@@ -11,7 +11,12 @@ linht-tetra: $(SRC) slots.h mod.h dem.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ..
 install: linht-tetra
 	install -D -m 0755 linht-tetra $(DESTDIR)$(PREFIX)/bin/linht-tetra
 
-clean:
-	rm -f linht-tetra
+# the loader of tx_cal.yaml, with a default file of the test
+test: test_txcal.c mod.c mod.h
+	$(CC) -O2 -Wall -Wextra -std=gnu11 -DTX_CAL_DEFAULT='"test_txcal_default.yaml"' -o test_txcal test_txcal.c mod.c -lm
+	./test_txcal
 
-.PHONY: install clean
+clean:
+	rm -f linht-tetra test_txcal
+
+.PHONY: install clean test

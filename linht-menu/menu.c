@@ -3293,7 +3293,9 @@ static void draw_setup(void)
  *      uncertainty below 0.1 ppm lands in the editor, ENT saves it (the only
  *      place to set it).
  * The DPD of the transmitters is per unit in factory/tx_cal.yaml (first
- * measured with a B210, now by CAL 4).
+ * measured with a B210, now by CAL 4). A radio without that file uses the
+ * DPD of one unit, /usr/share/linht/tx_cal.yaml (LinHT-share), with no LO
+ * correction, until CAL 4 writes its own.
  */
 #define CAL_RXDC_N 10 /* as RXDC_POINTS of linht-cari */
 #define CAL_IQ_RX_N 10 /* as IQ_RX_POINTS */
@@ -3829,8 +3831,10 @@ static bool tx_cal_write_dpd(void)
     for (int i = 0; i < cal.dn; i++)
         if (!done[i]) {
             float complex dc = cal_tx_dc(&ctab, cal.dmix[i], 0);
-            fprintf(o, "  - mix_gain: %.1f\n    amplitude: %.2f\n    i_dc: %.4f\n    q_dc: %.4f\n",
-                    cal.dmix[i], cal.damp[i], crealf(dc), cimagf(dc));
+            fprintf(o, "  - mix_gain: %.1f\n    amplitude: %.2f\n", cal.dmix[i], cal.damp[i]);
+            /* no CAL 1: no LO correction (a 0 would stop TETRA's coarse LO round) */
+            if (ctab.txdc_mix.n)
+                fprintf(o, "    i_dc: %.4f\n    q_dc: %.4f\n", crealf(dc), cimagf(dc));
             tx_cal_dpd_lines(o, i);
         }
     if (in)

@@ -264,7 +264,7 @@ static void enc_set(struct enc *e, float watt, float mic_db)
     if (!have)
         ev("ERR no TX calibration: no DPD");
     txcor_init(&e->cor, have ? &cal : NULL, AMP_NOCAL);
-    if (!have)
+    if (!have || !cal.has_dc) /* none, or the default file: DPD only */
         e->cor.dc = dc0;
 }
 

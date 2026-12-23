@@ -530,7 +530,7 @@ static void *radio_tx(void *arg)
     txcomp_init(&tc);
     if (have_cal)
         mix = tmix;
-    else
+    if (!have_cal || !cal.has_dc) /* none, or the default file: DPD only */
         cor.dc = cfg.dc;
     cor.dc = cal_tx_dc(&cfg.tab, mix, cor.dc); /* CAL 1 at this mixer gain */
     if (!par.dc)

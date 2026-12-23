@@ -1072,6 +1072,9 @@ static void *tx_thread(void *arg)
         say("ERR no TX calibration for mixer %.1f amplitude %.1f", cfg.mix,
             cfg.amplitude);
     mod_init(&m, have_cal ? &cal : NULL, have_cal ? cfg.amplitude : 0.5f);
+    /* the default file (TX_CAL_DEFAULT): DPD only, the LO from the start */
+    if (have_cal && !cal.has_dc)
+        have_cal = false;
     m.iq = cal_tx_iq(&ctab, cfg.s.freq, cfg.mix); /* CAL 5 at this mixer gain */
     /* CAL 1 at this mixer gain: the start of the LO calibration below */
     if (ctab.txdc_mix.n) {

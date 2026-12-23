@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "mod.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,8 @@ bool tx_cal_load(const char *path, float mix_gain, float amplitude,
     float v[3];
     float re[3] = { 0 }, im[3] = { 0 };
 
+    if (!f && errno == ENOENT)
+        f = fopen(TX_CAL_DEFAULT, "r");
     if (!f)
         return false;
     memset(&e, 0, sizeof(e));
@@ -48,6 +51,7 @@ bool tx_cal_load(const char *path, float mix_gain, float amplitude,
             e.amplitude = g;
         } else if (sscanf(line, " i_dc: %f", &g) == 1) {
             e.i_dc = g;
+            e.has_dc = true;
         } else if (sscanf(line, " q_dc: %f", &g) == 1) {
             e.q_dc = g;
         } else if (sscanf(line, " dpd_re: [%f, %f, %f]", v, v + 1, v + 2) == 3) {

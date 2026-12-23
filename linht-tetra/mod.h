@@ -21,10 +21,18 @@
 struct tx_cal {
     float mix_gain, amplitude, i_dc, q_dc;
     bool has_dpd;
+    bool has_dc; /* i_dc and q_dc of this unit, not in the default file */
     float complex c[3]; /* G(a) = 1 + c0*a^2 + c1*a^4 + c2*a^6 */
 };
 
-/* the entry for a mixer gain and amplitude, false if there is none */
+/* the DPD of one unit for a radio without its own tx_cal.yaml (LinHT-share),
+ * with no LO correction (the chip's own) */
+#ifndef TX_CAL_DEFAULT
+#define TX_CAL_DEFAULT "/usr/share/linht/tx_cal.yaml"
+#endif
+
+/* the entry for a mixer gain and amplitude, false if there is none. A path
+ * that does not exist: the entry of TX_CAL_DEFAULT (has_dc false) */
 bool tx_cal_load(const char *path, float mix_gain, float amplitude,
                  struct tx_cal *cal);
 
