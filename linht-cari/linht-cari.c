@@ -9,7 +9,13 @@
  *   Modulation mode I/Q only (demodulation and modulation are the master's).
  *   Receive 356-512 MHz at 125, 250 or 500 kS/s, transmit 420-450 MHz at
  *   125 kS/s only (a start at another rate is refused with status 8).
- *   Signal formats CF32, CS16, CS8. LNA gain 0-48 dB in 6 dB steps (rounded),
+ *   Signal formats CF32, CS16, CS8. Baseband compression (device capability
+ *   0x00, parameter 0x0D): FLAC frames without the stream header, I and Q
+ *   as 2 channels of 16 (CS16) or 8 (CS8) bits, the sample rate and the bit
+ *   depth in every frame header. DL: one frame per ALSA period (1024, 2048 or
+ *   4096 samples, 8.2 ms at every rate), one frame per message, libFLAC
+ *   compression level -z (1). UL: every message decoded on its own. Not with
+ *   CF32 (a start is refused with status 8). LNA gain 0-48 dB in 6 dB steps (rounded),
  *   the PGA as given with -p. Frequency correction (ppm). DC offset
  *   correction (0x09, on by default): on receive the SX1255's own offset,
  *   from the rx_dc table of settings.yaml (CAL 2, linht-cal rxdc, read with
@@ -62,6 +68,8 @@
 #include <complex.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <FLAC/stream_decoder.h>
+#include <FLAC/stream_encoder.h>
 #include <getopt.h>
 #include <ifaddrs.h>
 #include <liblinht-ctrl.h>
@@ -110,7 +118,7 @@
 
 #define CARI_VERSION 0x21
 #define IDENT "LinHT (M17 Project), SX1255, CARI 2.1 slave: 1 subdevice, I/Q, " \
-              "RX 356-512 MHz, TX 420-450 MHz"
+              "RX 356-512 MHz, TX 420-450 MHz, FLAC baseband"
 
 enum { ST_OK = 0, ST_MALFORMED = 1, ST_UNSUP = 2, ST_BIND = 3, ST_RANGE = 5,
        ST_ADDR = 6, ST_RO = 7, ST_STATE = 8 };
@@ -131,8 +139,9 @@ static struct {
     bool daemon; /* stdin not read (started by hand or by a unit) */
     bool flat_off; /* -F: DL and UL without the corrections of the chip's responses */
     float txw;     /* -P: the transmit power level, W (rf: tx_levels_lin), 0 = TETRA's */
+    int flac_level; /* -z: libFLAC compression level of DL, 0-8 */
     struct cal_tables tab; /* the CAL tables of settings.yaml (caltab.h) */
-} cfg = { .mix = -13.5f, .lna = 20, .pga = 24, .cal = TX_CAL, .port = CTRL_PORT };
+} cfg = { .mix = -13.5f, .lna = 20, .pga = 24, .cal = TX_CAL, .port = CTRL_PORT, .flac_level = 1 };
 
 /* the subdevice's parameters, written by the main thread only */
 static struct {
@@ -142,6 +151,7 @@ static struct {
     float ppm;
     bool dc;
     uint8_t fmt;
+    bool comp; /* 0x0D: FLAC baseband */
 } par;
 
 static pthread_mutex_t sx_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -326,13 +336,65 @@ static const float rx_comp[3][RX_COMP_N] = {
       0.40344415f, -0.39128343f, 0.37382016f, -0.35257018f, 0.32868546f, -0.30309614f, 0.27654437f,
       -0.24965920f, 0.22295023f, -0.19685795f, 0.17173225f, -0.14787355f, 0.12550566f, -0.10481354f,
       0.08591441f, -0.06889464f, 0.05378060f, -0.04057564f, 0.02923126f, -0.01968443f, 0.01182908f },
-};static void *radio_rx(void *arg)
+};/* ---- FLAC baseband (CARI "Compressed baseband") ------------------------------ */
+
+struct flac_out {
+    uint8_t *b;
+    size_t n, cap;
+};
+
+/* the encoder's output: frames kept for the next message, the stream header
+ * (fLaC, STREAMINFO: samples == 0) dropped */
+static FLAC__StreamEncoderWriteStatus dl_flac_write(const FLAC__StreamEncoder *e, const FLAC__byte *b,
+                                                    size_t bytes, uint32_t samples, uint32_t frame, void *cd)
+{
+    struct flac_out *o = cd;
+    (void)e;
+    (void)frame;
+    if (samples == 0)
+        return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
+    if (o->n + bytes > o->cap) {
+        size_t c = (o->n + bytes) * 2;
+        uint8_t *nb = realloc(o->b, c);
+        if (!nb)
+            return FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR;
+        o->b = nb;
+        o->cap = c;
+    }
+    memcpy(o->b + o->n, b, bytes);
+    o->n += bytes;
+    return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
+}
+
+static FLAC__StreamEncoder *dl_flac_open(int bits, int rate, int block, struct flac_out *o)
+{
+    FLAC__StreamEncoder *e = FLAC__stream_encoder_new();
+    if (!e)
+        return NULL;
+    FLAC__stream_encoder_set_channels(e, 2);
+    FLAC__stream_encoder_set_bits_per_sample(e, (uint32_t)bits);
+    FLAC__stream_encoder_set_sample_rate(e, (uint32_t)rate);
+    FLAC__stream_encoder_set_compression_level(e, (uint32_t)cfg.flac_level);
+    FLAC__stream_encoder_set_blocksize(e, (uint32_t)block); /* after the level, which sets it too */
+    FLAC__stream_encoder_set_streamable_subset(e, false); /* 500 kS/s, block sizes over 4608 */
+    if (FLAC__stream_encoder_init_stream(e, dl_flac_write, NULL, NULL, NULL, o) !=
+        FLAC__STREAM_ENCODER_INIT_STATUS_OK) {
+        FLAC__stream_encoder_delete(e);
+        return NULL;
+    }
+    return e;
+}
+
+static void *radio_rx(void *arg)
 {
     snd_pcm_uframes_t per = (snd_pcm_uframes_t)(1024 * (par.rate / 125000));
     snd_pcm_t *p = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, per, per * 16, 1);
     uint8_t fmt = par.fmt;
     int32_t *raw = malloc(per * 8);
     uint8_t *buf = malloc(per * 8);
+    FLAC__int32 *fl = par.comp ? malloc(per * 2 * sizeof(FLAC__int32)) : NULL;
+    struct flac_out fo = { 0 };
+    FLAC__StreamEncoder *enc = NULL;
     bool running = false;
     const float *h = rx_comp[par.rate == 500000 ? 2 : par.rate == 250000 ? 1 : 0];
     float complex hist[2 * RX_COMP_N] = { 0 }; /* doubled: a window without wrapping */
@@ -347,6 +409,13 @@ static const float rx_comp[3][RX_COMP_N] = {
     if (!p || !raw || !buf) {
         out("L3 DL: no capture device");
         goto end;
+    }
+    if (par.comp) { /* checked at the start: CS16 or CS8 */
+        enc = fl ? dl_flac_open(fmt == F_CS16 ? 16 : 8, par.rate, (int)per, &fo) : NULL;
+        if (!enc) {
+            out("L3 DL: no FLAC encoder");
+            goto end;
+        }
     }
     while (atomic_load(&rx_run)) {
         if (atomic_load(&rx_pause)) { /* the transmitter has the chip */
@@ -421,15 +490,44 @@ static const float rx_comp[3][RX_COMP_N] = {
                         b = (int16_t)lrintf(fmaxf(-32768, fminf(32767, im * 32768)));
                 memcpy(buf + 4 * i, &a, 2);
                 memcpy(buf + 4 * i + 2, &b, 2);
+                if (enc) {
+                    fl[2 * i] = a;
+                    fl[2 * i + 1] = b;
+                }
             } else {
-                buf[2 * i] = (uint8_t)(int8_t)lrintf(fmaxf(-128, fminf(127, re * 128)));
-                buf[2 * i + 1] = (uint8_t)(int8_t)lrintf(fmaxf(-128, fminf(127, im * 128)));
+                int8_t a = (int8_t)lrintf(fmaxf(-128, fminf(127, re * 128))),
+                       b = (int8_t)lrintf(fmaxf(-128, fminf(127, im * 128)));
+                buf[2 * i] = (uint8_t)a;
+                buf[2 * i + 1] = (uint8_t)b;
+                if (enc) {
+                    fl[2 * i] = a;
+                    fl[2 * i + 1] = b;
+                }
             }
         }
         /* the slave never waits for a slow or absent master */
-        zmq_send(dl, buf, (size_t)n * (size_t)bps(fmt), ZMQ_DONTWAIT);
+        if (enc) { /* complete frames only: a short read waits for the rest of its block */
+            if (!FLAC__stream_encoder_process_interleaved(enc, fl, (uint32_t)n)) {
+                out("L3 DL: FLAC encoder failed");
+                break;
+            }
+            if (fo.n) {
+                zmq_send(dl, fo.b, fo.n, ZMQ_DONTWAIT);
+                fo.n = 0;
+            }
+        } else {
+            zmq_send(dl, buf, (size_t)n * (size_t)bps(fmt), ZMQ_DONTWAIT);
+        }
     }
 end:
+    if (enc) { /* the last, shorter frame */
+        FLAC__stream_encoder_finish(enc);
+        if (fo.n)
+            zmq_send(dl, fo.b, fo.n, ZMQ_DONTWAIT);
+        FLAC__stream_encoder_delete(enc);
+    }
+    free(fo.b);
+    free(fl);
     if (p) {
         snd_pcm_drop(p);
         snd_pcm_close(p);
@@ -498,6 +596,64 @@ static float complex ul_out(const struct txcor *cor, struct txcomp *tc, float co
     return txcor_post(cor, y);
 }
 
+/* a UL message of FLAC frames to unit-scale samples */
+struct ul_flac {
+    const uint8_t *in;
+    size_t len, off;
+    float complex *o;
+    int n, cap, bad;
+};
+
+static FLAC__StreamDecoderReadStatus ul_flac_read(const FLAC__StreamDecoder *d, FLAC__byte *b, size_t *bytes,
+                                                  void *cd)
+{
+    struct ul_flac *u = cd;
+    size_t k = u->len - u->off;
+    (void)d;
+    if (k == 0) {
+        *bytes = 0;
+        return FLAC__STREAM_DECODER_READ_STATUS_END_OF_STREAM;
+    }
+    if (k > *bytes)
+        k = *bytes;
+    memcpy(b, u->in + u->off, k);
+    u->off += k;
+    *bytes = k;
+    return FLAC__STREAM_DECODER_READ_STATUS_CONTINUE;
+}
+
+static FLAC__StreamDecoderWriteStatus ul_flac_write(const FLAC__StreamDecoder *d, const FLAC__Frame *f,
+                                                    const FLAC__int32 *const ch[], void *cd)
+{
+    struct ul_flac *u = cd;
+    uint32_t bs = f->header.blocksize, bits = f->header.bits_per_sample;
+    float s;
+    (void)d;
+    if (f->header.channels != 2 || bits < 4 || bits > 32) { /* not I/Q: dropped */
+        u->bad++;
+        return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+    }
+    if (u->n + (int)bs > u->cap) {
+        int c = (u->n + (int)bs) * 2;
+        float complex *no = realloc(u->o, (size_t)c * sizeof(*no));
+        if (!no)
+            return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+        u->o = no;
+        u->cap = c;
+    }
+    s = 1.0f / (float)(1u << (bits - 1));
+    for (uint32_t i = 0; i < bs; i++)
+        u->o[u->n++] = (float)ch[0][i] * s + I * ((float)ch[1][i] * s);
+    return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+}
+
+static void ul_flac_error(const FLAC__StreamDecoder *d, FLAC__StreamDecoderErrorStatus st, void *cd)
+{
+    (void)d;
+    (void)st;
+    ((struct ul_flac *)cd)->bad++;
+}
+
 static void *radio_tx(void *arg)
 {
     enum { FIFO = TX_RATE * TX_FIFO_MS / 1000, HOLD = TX_RATE * TX_HOLD_MS / 1000,
@@ -507,6 +663,9 @@ static void *radio_tx(void *arg)
     zmq_msg_t pm; /* a UL message of any size, taken as room comes */
     bool have_pm = false;
     size_t pm_off = 0;
+    FLAC__StreamDecoder *dec = NULL; /* with FLAC baseband: the decoded message in uf.o */
+    struct ul_flac uf = { 0 };
+    int uf_off = 0, bad_said = 0;
     uint8_t fmt = par.fmt;
     uint64_t f = par.tx_freq;
     int head = 0, n = 0, end_state = TX_IDLE;
@@ -536,6 +695,15 @@ static void *radio_tx(void *arg)
     if (!par.dc)
         cor.dc = 0;
     cor.iq = cal_tx_iq(&cfg.tab, (double)f, mix); /* CAL 5, applied in txcor_apply */
+    if (par.comp) {
+        dec = FLAC__stream_decoder_new();
+        if (!dec || FLAC__stream_decoder_init_stream(dec, ul_flac_read, NULL, NULL, NULL, NULL, ul_flac_write, NULL,
+                                                     ul_flac_error, &uf) != FLAC__STREAM_DECODER_INIT_STATUS_OK) {
+            out("L5 UL: no FLAC decoder");
+            end_state = TX_TRIPPED;
+            goto done;
+        }
+    }
 
     while (!atomic_load(&tx_abort) && !quit) {
         atomic_store(&beat_tx, now_s());
@@ -548,7 +716,21 @@ static void *radio_tx(void *arg)
                     int got = zmq_msg_recv(&pm, ul, ZMQ_DONTWAIT);
                     if (got == 0)
                         atomic_store(&tx_eot, true);
-                    if (got > 0) {
+                    if (got > 0 && dec) { /* its frames at once, the message is free again */
+                        uf.in = zmq_msg_data(&pm);
+                        uf.len = (size_t)got;
+                        uf.off = 0;
+                        uf.n = 0;
+                        uf_off = 0;
+                        FLAC__stream_decoder_reset(dec);
+                        FLAC__stream_decoder_process_until_end_of_stream(dec);
+                        if (uf.bad != bad_said) {
+                            out("L4 UL: FLAC: %d bad frames or lost syncs", uf.bad);
+                            bad_said = uf.bad;
+                        }
+                        zmq_msg_close(&pm);
+                        have_pm = uf.n > 0;
+                    } else if (got > 0) {
                         have_pm = true;
                         pm_off = 0;
                     } else {
@@ -556,7 +738,17 @@ static void *radio_tx(void *arg)
                     }
                 }
             }
-            if (have_pm) {
+            if (have_pm && dec) {
+                int k = uf.n - uf_off;
+                if (k > FIFO - n)
+                    k = FIFO - n;
+                for (int i = 0; i < k; i++)
+                    fifo[(head + n + i) % FIFO] = uf.o[uf_off + i];
+                n += k;
+                uf_off += k;
+                if (uf_off >= uf.n)
+                    have_pm = false;
+            } else if (have_pm) {
                 size_t len = zmq_msg_size(&pm);
                 int k = (int)((len - pm_off) / (size_t)bps(fmt));
                 if (k > FIFO - n)
@@ -684,8 +876,12 @@ static void *radio_tx(void *arg)
         snd_pcm_drop(p);
         snd_pcm_close(p);
     }
-    if (have_pm) /* not transmitted: discarded */
+    if (have_pm && !dec) /* not transmitted: discarded */
         zmq_msg_close(&pm);
+done:
+    if (dec)
+        FLAC__stream_decoder_delete(dec);
+    free(uf.o);
     atomic_store(&tx_state, end_state);
     atomic_store(&tx_done, true);
     return NULL;
@@ -778,6 +974,7 @@ static void defaults(void)
     par.ppm = cfg.ppm;
     par.dc = true;
     par.fmt = F_CF32;
+    par.comp = false;
 }
 
 static void device_reset(void)
@@ -844,6 +1041,7 @@ static int get_param(uint8_t id, uint8_t *o, int *n)
     case 0x09: o[0] = par.dc; *n = 1; return ST_OK;
     case 0x0A: o[0] = par.fmt; *n = 1; return ST_OK;
     case 0x0B: o[0] = 0; *n = 1; return ST_OK;
+    case 0x0D: o[0] = par.comp; *n = 1; return ST_OK;
     case 0x0E: b = (uint8_t)atomic_load(&tx_state); o[0] = b; *n = 1; return ST_OK;
     default: return ST_UNSUP;
     }
@@ -926,9 +1124,16 @@ static int set_param(uint8_t id, const uint8_t *v)
         if (streaming)
             return ST_STATE;
         return ST_OK;
+    case 0x0D: /* FLAC baseband: checked with the format at the start */
+        if (v[0] > 1)
+            return ST_RANGE;
+        if (streaming)
+            return ST_STATE;
+        par.comp = v[0];
+        return ST_OK;
     case 0x0E:
         return ST_RO;
-    default: /* 0x03 power, 0x04 width, 0x07 AGC, 0x08 AFC, 0x0C deviation, 0x0D */
+    default: /* 0x03 power, 0x04 width, 0x07 AGC, 0x08 AFC, 0x0C deviation */
         return ST_UNSUP;
     }
 }
@@ -949,6 +1154,8 @@ static int action(uint8_t a)
             return ST_STATE;
         if (rx_alive)
             return ST_OK;
+        if (par.comp && par.fmt == F_CF32) /* FLAC: integer formats only */
+            return ST_STATE;
         atomic_store(&rx_run, true);
         rx_alive = pthread_create(&rx_t, NULL, radio_rx, NULL) == 0;
         return rx_alive ? ST_OK : ST_STATE;
@@ -956,7 +1163,8 @@ static int action(uint8_t a)
         rx_stop();
         return ST_OK;
     case 0x03:
-        if (!ul || atomic_load(&tx_state) == TX_TRIPPED || par.rate != TX_RATE)
+        if (!ul || atomic_load(&tx_state) == TX_TRIPPED || par.rate != TX_RATE ||
+            ( par.comp && par.fmt == F_CF32 ))
             return ST_STATE;
         if (tx_running())
             return atomic_load(&tx_eot) ? ST_STATE : ST_OK;
@@ -1125,10 +1333,11 @@ static int command(const uint8_t *m, int len, bool multipart, uint8_t *r)
         d[0] = 0x00; d[1] = 0x01; d[2] = 0x02;
         dn = 3;
         break;
-    case 0x85: /* device capabilities: supervision */
+    case 0x85: /* device capabilities: baseband compression, supervision */
         if (len != 3) { st = ST_MALFORMED; break; }
-        d[0] = 0x01; d[1] = 0;
-        dn = 2;
+        d[0] = 0x00; d[1] = 0;
+        d[2] = 0x01; d[3] = 0;
+        dn = 4;
         break;
     default:
         st = ST_UNSUP;
@@ -1268,6 +1477,7 @@ static void usage(const char *p)
             "  -C  TX calibration (" TX_CAL ")\n"
             "  -P  transmit power level, W (0.1 0.2 0.5 1 2 5, at most 1.2 W average,\n"
             "      rf: tx_levels_lin): the UL's full scale is the peak of that level\n"
+            "  -z  FLAC compression level of a compressed DL, 0-8 (1)\n"
             "  -T  test: the board PA off, the transmitter into the chip's receiver\n"
             "      (RX = TX + 20 kHz), nothing to the antenna\n"
             "  -D  do not read stdin (by hand, or from a unit): SIGTERM ends it\n"
@@ -1281,7 +1491,7 @@ int main(int argc, char **argv)
 {
     int c;
 
-    while ((c = getopt(argc, argv, "c:x:l:p:A:M:d:o:C:P:TDFh")) != -1) {
+    while ((c = getopt(argc, argv, "c:x:l:p:A:M:d:o:C:P:z:TDFh")) != -1) {
         switch (c) {
         case 'c': cfg.port = atoi(optarg); break;
         case 'x': cfg.ppm = (float)atof(optarg); break;
@@ -1300,6 +1510,13 @@ int main(int argc, char **argv)
         case 'T': cfg.loop = true; break;
         case 'D': cfg.daemon = true; break;
         case 'P': cfg.txw = (float)atof(optarg); break;
+        case 'z':
+            cfg.flac_level = atoi(optarg);
+            if (cfg.flac_level < 0 || cfg.flac_level > 8) {
+                usage(argv[0]);
+                return 2;
+            }
+            break;
         case 'F': cfg.flat_off = true; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }

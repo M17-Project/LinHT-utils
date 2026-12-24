@@ -22,6 +22,7 @@ One subdevice, `0x00`, the SX1255, half duplex:
 | Frequency | 356 to 511.999969 MHz | 420 to 450 MHz |
 | Sample rate | 125, 250 or 500 kS/s | 125 kS/s |
 | Formats | CF32, CS16, CS8 | CF32, CS16, CS8 |
+| FLAC baseband | CS16, CS8 | CS16, CS8 |
 | Gain | LNA 0 to 48 dB in 6 dB steps | fixed, see Transmitting |
 
 | Parameter | |
@@ -33,10 +34,32 @@ One subdevice, `0x00`, the SX1255, half duplex:
 | `0x09` | DC offset correction, 1 on (the default), 0 off |
 | `0x0A` | sample format, not while a stream runs |
 | `0x0B` | modulation mode, only 0 (I/Q) |
+| `0x0D` | baseband compression (FLAC), 1 on, 0 off (the default), not while a stream runs |
 | `0x0E` | state of the transmitter, read only: 0 idle, 1 on, 2 tripped |
 
 The others (power, filter width, AGC, AFC, deviation) are answered with
-"unsupported".
+"unsupported". The device capabilities (CID `0x85`) are `0x00` baseband
+compression and `0x01` supervision.
+
+## FLAC baseband
+
+With parameter `0x0D` on, both streams carry FLAC frames as CARI 2.1
+"Compressed baseband" describes: no `fLaC` marker and no STREAMINFO, I and Q
+as 2 channels of 16 bits (CS16) or 8 bits (CS8), the sample rate and the bit
+depth in every frame header. CF32 cannot be compressed: a start with it is
+refused with status 8.
+
+- DL: one frame per ALSA period, 1024, 2048 or 4096 samples at 125, 250 or
+  500 kS/s (8.2 ms at every rate), one frame in each message. libFLAC
+  compression level `-z` (1).
+- UL: every message is decoded on its own, so it must hold complete frames.
+  Frames with other than 2 channels are dropped. `L4 UL: FLAC: N bad frames`
+  on the screen counts bad frames and lost syncs.
+
+Measured on the radio (2026-12-24, CS16, the receiver's noise only): 6.4x at
+125 kS/s, 5.4x at 250 kS/s, 4.7x at 500 kS/s, for about 2 to 5 % more of one
+core. Strong signals compress much less. A test tone of 0.5 FS on UL: 1.36x,
+the same level at the receiver as without FLAC.
 
 After the start, and after a device reset (register `0x00`): 433.5 MHz,
 125 kS/s, CF32, no stream bound.
@@ -93,7 +116,7 @@ leakage correction (CAL 1).
 
 ```
 linht-cari [-c PORT] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]
-           [-o DC] [-C TX_CAL] [-P W] [-T] [-D] [-F]
+           [-o DC] [-C TX_CAL] [-P W] [-z LEVEL] [-T] [-D] [-F]
 ```
 
 - `-c` CTRL port (17017)
@@ -104,6 +127,7 @@ linht-cari [-c PORT] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]
 - `-C` another `tx_cal.yaml`
 - `-P` transmit power level in W: 0.1, 0.2, 0.5, 1, 2 or 5. At most 1.2 W
   average, as for TETRA (`rf: tx_levels_lin`)
+- `-z` libFLAC compression level of a compressed DL, 0 to 8 (1)
 - `-T` test: the board PA off, the transmitter into the chip's own
   receiver, nothing goes to the antenna. Set RX to TX + 20 kHz
 - `-D` do not read stdin: started by hand or from a unit, SIGTERM ends it
