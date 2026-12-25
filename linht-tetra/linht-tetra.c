@@ -387,6 +387,30 @@ static bool tmo_cck(void *user, const struct tetra_cell *c, uint8_t cck[TETRA_TE
     memcpy(cck, k->k, TETRA_TEA_KEY_BYTES);
     return true;
 }
+
+/* DMO (DM-2-A, DM-2-B): the SCK of the number sent on the air. The air also
+ * names the algorithm: a key stored for another one is the second choice */
+static bool dmo_key(void *user, unsigned sck_no, enum tetra_tea_algorithm alg,
+                    uint8_t ck[TETRA_TEA_KEY_BYTES])
+{
+    const struct tetra_key *k = NULL;
+    (void)user;
+    for (int i = 0; i < nkeys; i++)
+        if (keys[i].type == TK_SCK && keys[i].num == (int)sck_no &&
+            (!k || tea_alg(keys[i].alg) == alg))
+            k = &keys[i];
+    if (!k)
+        return false;
+    memcpy(ck, k->k, TETRA_TEA_KEY_BYTES);
+    return true;
+}
+
+/* the carrier number of a frequency, which enters the DMO key (TB6):
+ * f = band * 100 MHz + CN * 25 kHz + offset, |offset| <= 12.5 kHz */
+static uint16_t dmo_cn(uint32_t hz)
+{
+    return (uint16_t)(((hz % 100000000u) + 12500u) / 25000u % 4000u);
+}
 #endif
 static struct tetra_speech_ws speech_ws;
 static oa_dec_t voice;
@@ -533,6 +557,8 @@ static void *rx_thread(void *arg)
     if (nkeys) {
         tetra_tmo_set_key_provider(&tmo, tmo_key, NULL);
         tetra_tmo_set_cck_provider(&tmo, tmo_cck, NULL);
+        tetra_dmo_set_key_provider(&dmo, dmo_key, NULL);
+        tetra_dmo_set_carrier(&dmo, dmo_cn(cfg.s.freq));
     }
 #endif
     oa_dec_init(&voice, &oa_tables_tetra);
