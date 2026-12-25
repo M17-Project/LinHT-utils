@@ -3,6 +3,7 @@
 
 #include <string.h>
 #include <tetra/tetra_coding.h>
+#include <tetra/tetra_crypto.h>
 #include <tetra/tetra_tx.h>
 
 #define USAGE 4  /* TMO usage marker */
@@ -59,6 +60,32 @@ void slots_init(struct slots *s, const struct slots_cfg *c, speech_cb cb,
             s->offset = (uint8_t)i;
         }
     }
+#if TETRA_ENABLE_CRYPTO
+    /* the key of this transmission: carrier number, own SSI */
+    if (c->dmo && c->sck_no &&
+        !tetra_tb6(c->sck, (uint16_t)(s->carrier % 4000), c->src & 0xffffff, s->eck))
+        s->c.sck_no = 0;
+    s->tvp = c->tvp0 & 0x1fffffff;
+#else
+    s->c.sck_no = 0;
+#endif
+}
+
+/* encryption: XOR KSS(kss ..) of this slot's TVP into n bits, one per byte */
+static void cipher(const struct slots *s, uint8_t *b, unsigned n, unsigned kss)
+{
+#if TETRA_ENABLE_CRYPTO
+    uint8_t ks[432];
+
+    if (!s->c.sck_no || !n || kss + n > sizeof(ks) ||
+        !tetra_tea_keystream_bits((enum tetra_tea_algorithm)s->c.alg, s->tvp, s->eck, kss + n, ks))
+        return;
+    for (unsigned i = 0; i < n; i++)
+        b[i] ^= ks[kss + i];
+    memset(ks, 0, sizeof(ks));
+#else
+    (void)s; (void)b; (void)n; (void)kss;
+#endif
 }
 
 /* SDS-TL text (EN 300 392-2 clause 29), ISO 8859-1 */
@@ -125,6 +152,20 @@ static void speech_slot(struct slots *s, uint8_t t4[432])
 
     s->cb(s->user, a);
     s->cb(s->user, b);
+#if TETRA_ENABLE_CRYPTO
+    if (s->c.dmo && s->c.sck_no) {
+        uint8_t ks[353];
+
+        if (tetra_tea_keystream_bits((enum tetra_tea_algorithm)s->c.alg, s->tvp, s->eck,
+                                     sizeof(ks), ks)) {
+            tetra_speech_encode_slot_cipher(a, b, ks, t4);
+            memset(ks, 0, sizeof(ks));
+            return;
+        }
+        memset(t4, 0, 432); /* never in clear */
+        return;
+    }
+#endif
     tetra_speech_encode_slot(a, b, t4);
 }
 
@@ -330,6 +371,37 @@ static void put_addr(const struct slots *s, uint8_t *b, unsigned *pos)
     put(b, pos, mni(s), 24);
 }
 
+/* where the DM-SDU starts after the message type, the part that is
+ * encrypted (EN 300 396-3 clause 9.4), -1: none */
+static int sdu_off(unsigned type)
+{
+    switch (type) {
+    case DM_SETUP:
+    case DM_OCCUPIED:
+        return 21;
+    case DM_SDS_UDATA:
+        return 8;
+    case DM_TX_CEASED:
+        return 13;
+    default:
+        return -1;
+    }
+}
+
+/* the encryption elements of SCH/S */
+static void put_aie(const struct slots *s, uint8_t *b, unsigned *pos)
+{
+    if (!s->c.sck_no) {
+        put(b, pos, 0, 2 + 29 + 1 + 4 + 5); /* clear */
+        return;
+    }
+    put(b, pos, 2, 2); /* DM-2-A */
+    put(b, pos, s->tvp, 29);
+    put(b, pos, 0, 1);
+    put(b, pos, s->c.alg - 1u, 4);   /* KSG number */
+    put(b, pos, s->c.sck_no - 1u, 5); /* key number */
+}
+
 /* layer 3 elements of DM-SETUP and DM-OCCUPIED */
 static unsigned l3_setup(uint8_t *b)
 {
@@ -392,9 +464,7 @@ static unsigned dsb_frag(struct slots *s, unsigned type, unsigned countdown,
     put(b, &pos, 0, 1 + 1 + 2);
     put(b, &pos, s->tn - 1u, 2);
     put(b, &pos, s->fn, 5);
-    put(b, &pos, 0, 2); /* clear */
-    put(b, &pos, 0, 32);
-    put(b, &pos, 0, 7);
+    put_aie(s, b, &pos);
     put(b, &pos, 0, 10); /* SCH/H from here */
     fillpos = pos;
     put(b, &pos, 0, 1);
@@ -407,6 +477,8 @@ static unsigned dsb_frag(struct slots *s, unsigned type, unsigned countdown,
     if (n > 184 - pos)
         n = 184 - pos;
     memcpy(b + pos, l3, n);
+    if (sdu_off(type) >= 0 && n > (unsigned)sdu_off(type))
+        cipher(s, b + pos + sdu_off(type), n - (unsigned)sdu_off(type), 0);
     pos += n;
     b[fillpos] = fill(b, pos, 184);
     tetra_encode_sch(TETRA_SCH_S, b, zero, sb);
@@ -429,6 +501,7 @@ static void dnb_frag(struct slots *s, uint8_t slot[SLOT_BITS])
     put(b, &pos, end, 1);
     put(b, &pos, 0, 1); /* fill, set below */
     memcpy(b + pos, s->l3 + s->sent, n);
+    cipher(s, b + pos, n, 0); /* all but the header, not the fill bits */
     pos += n;
     s->sent += n;
     b[3] = fill(b, pos, 268);
@@ -449,7 +522,7 @@ static void dnb_speech(struct slots *s, uint8_t slot[SLOT_BITS])
 }
 
 static void data_half(struct slots *s, unsigned type, unsigned countdown,
-                      const uint8_t *l3, unsigned n, bool half2,
+                      const uint8_t *l3, unsigned n, bool half2, unsigned kss,
                       uint8_t out[216])
 {
     uint8_t b[124];
@@ -460,10 +533,12 @@ static void data_half(struct slots *s, unsigned type, unsigned countdown,
     put(b, &pos, half2, 1);
     put(b, &pos, 0, 2);
     put(b, &pos, countdown, 2);
-    put(b, &pos, 0, 2);
+    put(b, &pos, s->c.sck_no ? 2 : 0, 2); /* encryption: DM-2-A or clear */
     put_addr(s, b, &pos);
     put(b, &pos, type, 5);
     memcpy(b + pos, l3, n);
+    if (sdu_off(type) >= 0 && n > (unsigned)sdu_off(type))
+        cipher(s, b + pos + sdu_off(type), n - (unsigned)sdu_off(type), kss);
     pos += n;
     b[2] = fill(b, pos, 124);
     tetra_encode_sch(TETRA_SCH_H, b, dcc(s), out);
@@ -475,8 +550,8 @@ static void dnb_stch(struct slots *s, unsigned type, unsigned countdown,
 {
     uint8_t b1[216], b2[216], burst[470];
 
-    data_half(s, type, countdown, l3, n, true, b1);
-    data_half(s, type, countdown, l3, n, false, b2);
+    data_half(s, type, countdown, l3, n, true, 0, b1);    /* KSS(0..) */
+    data_half(s, type, countdown, l3, n, false, 216, b2); /* KSS(216..) */
     tetra_dmo_build_dnb(burst, b1, b2, true);
     place(slot, burst);
 }
@@ -584,6 +659,10 @@ bool slots_next(struct slots *s, uint8_t bits[SLOT_BITS], bool *active)
         if (s->state == ST_DONE)
             return false;
         *active = dmo_slot(s, bits);
+        /* the TVP counts the slots, but stays over the repetitions of
+         * DM-SETUP: slot 1 of the frame after them has TVPS + 1 */
+        if (s->state != ST_SETUP)
+            s->tvp = (s->tvp + 1) & 0x1fffffff;
     } else {
         if (s->tn == 1 && (s->stop || s->state == ST_DONE))
             return false;

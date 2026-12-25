@@ -433,6 +433,7 @@ static struct {
     /* transmit power levels, W, one per mode (caltab.h): set in each mode's
      * window, FM and M17 0.1..5, TETRA and SSB 0.1..2 (2: their top) */
     float fm_w, m17_w, tetra_w, ssb_w;
+    int tetra_sck; /* TETRA SET, TX cipher: DMO TX encrypted with this SCK, 0 clear */
     bool tx_cal_ok; /* rf: calibrated: true, the TX DC of CAL 1 */
     bool gnss_on;   /* gnss: enabled, the header's satellite icon only then */
     long m17_freq;
@@ -593,6 +594,9 @@ static void load_settings(void)
         char *tb = t ? yaml_block(t, "tetra") : NULL;
         cfg.m17_w = (float)yaml_num(mb, "tx_power", 5);
         cfg.tetra_w = (float)yaml_num(tb, "tx_power", 2);
+        cfg.tetra_sck = (int)yaml_num(tb, "tx_cipher", 0);
+        if (cfg.tetra_sck < 0 || cfg.tetra_sck > 30)
+            cfg.tetra_sck = 0;
         free(mb);
         free(tb);
     }
@@ -1774,12 +1778,14 @@ static void tetra_start(int mode)
     if (tt.pid == 0) {
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        char pw[16], nr[4];
+        char pw[16], nr[4], sck[4];
         snprintf(nr, sizeof(nr), "%d", cfg.nr[nr_group(mode)]);
         snprintf(pw, sizeof(pw), "%g", (double)cfg.tetra_w); /* TETRA SET */
+        snprintf(sck, sizeof(sck), "%d", cfg.tetra_sck);      /* TX cipher, 0: clear */
         execl(TETRA_BIN, "linht-tetra", "-w", pw, "-m", mode == M_DMO ? "dmo" : "tmo",
               "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, "-c", cell,
-              "-u", issi, "-g", gssi, "-t", tn, "-n", nr, agc.enabled ? (char *)NULL : "-G", (char *)NULL);
+              "-u", issi, "-g", gssi, "-t", tn, "-n", nr, "-k", sck,
+              agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
     close(a[0]);
@@ -2246,7 +2252,7 @@ static void tetra_stop(void)
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_MVIA, S_FSET, S_REMOTE,
-              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET, S_TKEYS, S_TKEY };
+              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET, S_TKEYS, S_TKEY, S_TCWARN };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -6115,8 +6121,13 @@ static void draw_rx(void)
         else
             kv(7, false, "Talk", C_VAL, "%s", tt.info[2][0] ? tt.info[2] : "--");
         if (tt.tx) {
+            char b[32];
             rect(0, 116, W, 12, C_BAD);
-            text(2, 116, C_TXT, "TX");
+            if (st.mode == M_DMO && cfg.tetra_sck) /* TETRA SET, TX cipher */
+                snprintf(b, sizeof(b), "TX encrypted, SCK %d", cfg.tetra_sck);
+            else
+                snprintf(b, sizeof(b), "TX");
+            text(2, 116, C_TXT, b);
             return;
         }
     } else {
@@ -6470,15 +6481,37 @@ static void draw_tsend(void)
 }
 
 /* TETRA settings: the identity and the TMO timeslot, saved on ESC */
-#define TS_ROWS (TI_N + 3) /* the identity, TX power, noise reduction, cipher keys */
+#define TS_ROWS (TI_N + 4) /* the identity, TX power, noise reduction, cipher keys, TX cipher */
 #define TS_KEYS (TI_N + 2)
+#define TS_TXC (TI_N + 3)
 static void tkeys_open(void);
 static struct {
     char v[TI_N][10];
     int sel;    /* TI_N: the TX power */
     bool typed;
     float w0;   /* the power when opened */
+    int sck0;   /* the TX cipher when opened */
+    int pend;   /* TX cipher on: the SCK, until the warning is confirmed */
 } tset;
+
+/* TX cipher: the next SCK number of the key file (1-30) up or down, 0 off */
+static int txc_step(int cur, int dir)
+{
+    struct tetra_key k[TK_MAX];
+    int n = tk_load(TETRA_KEYS_FILE, k, TK_MAX), best = 0;
+
+    for (int i = 0; i < n; i++) {
+        int x = k[i].type == TK_SCK && k[i].num <= 30 ? k[i].num : 0;
+        if (!x || x == cur)
+            continue;
+        if (dir > 0 && x > cur && (!best || x < best))
+            best = x;
+        if (dir < 0 && (cur == 0 || x < cur) && (!best || x > best))
+            best = x;
+    }
+    memset(k, 0, sizeof(k));
+    return best; /* past the last one: off */
+}
 
 static void tset_open(void)
 {
@@ -6488,7 +6521,35 @@ static void tset_open(void)
     tset.sel = tetra_issi() ? 0 : TI_ISSI;
     tset.typed = false;
     tset.w0 = cfg.tetra_w;
+    tset.sck0 = cfg.tetra_sck;
     scr = S_TSET;
+}
+
+/* TX cipher on: a warning to confirm, each time */
+static void keys_tcwarn(enum key k)
+{
+    if (k == K_ENT)
+        cfg.tetra_sck = tset.pend;
+    if (k == K_ENT || k == K_ESC)
+        scr = S_TSET;
+}
+
+static void draw_tcwarn(void)
+{
+    static const char *const l[] = {
+        "Encrypted transmissions",
+        "may be illegal where you",
+        "are, for example on the",
+        "amateur bands of many",
+        "countries.",
+        "You are responsible for",
+        "checking the local rules.",
+    };
+
+    header("TX CIPHER");
+    for (int i = 0; i < 7; i++)
+        text(2, 14 + 12 * i + (i >= 5 ? 6 : 0), i >= 5 ? C_TXT : C_WARN, l[i]);
+    footer("ENT I understand  ESC no", NULL);
 }
 
 static void keys_tset(enum key k)
@@ -6505,6 +6566,14 @@ static void keys_tset(enum key k)
         txp_step(st.mode, k == K_RIGHT ? 1 : -1);
     } else if (tset.sel == TI_N + 1 && (k == K_LEFT || k == K_RIGHT)) {
         nr_step(st.mode, 1);
+    } else if (tset.sel == TS_TXC && (k == K_LEFT || k == K_RIGHT)) {
+        int x = txc_step(cfg.tetra_sck, k == K_RIGHT ? 1 : -1);
+        if (x && !cfg.tetra_sck) { /* off to on: the warning first */
+            tset.pend = x;
+            scr = S_TCWARN;
+        } else {
+            cfg.tetra_sck = x;
+        }
     } else if (tset.sel >= TI_N && k != K_ESC) {
         return;
     } else if (k >= K_0 && k <= K_9) {
@@ -6542,6 +6611,13 @@ static void keys_tset(enum key k)
             changed = true;
             ok = yaml_set("tetra", "tx_power", w, "#TX power level: 0.1 0.2 0.5 1 2 (2: 1.2 W)") == 0;
         }
+        if (ok && cfg.tetra_sck != tset.sck0) {
+            char v[8];
+            snprintf(v, sizeof(v), "%d", cfg.tetra_sck);
+            changed = true;
+            ok = yaml_set("tetra", "tx_cipher", v,
+                          "#DMO TX encryption with this SCK, 0 clear. May be illegal: check the local rules") == 0;
+        }
         const int nrs = ok ? nr_save() : 0;
         ok &= nrs >= 0;
         changed |= nrs != 0;
@@ -6559,6 +6635,7 @@ static void keys_tset(enum key k)
             bool ident = false;
             for (int i = 0; i < TI_N; i++)
                 ident |= atol(tset.v[i]) != tid.v[i];
+            ident |= cfg.tetra_sck != tset.sck0; /* linht-tetra -k */
             if (ident && tt.pid > 0 && !tt.tx) { /* takes the new identity */
                 tetra_stop();
                 tetra_start(st.mode);
@@ -6597,7 +6674,14 @@ static void draw_tset(void)
         memset(k, 0, sizeof(k));
         kv(TS_KEYS - top, tset.sel == TS_KEYS, "Cipher keys", n ? C_VAL : C_DIM, n ? "%d" : "none", n);
     }
+    if (TS_TXC - top <= 7) {
+        if (cfg.tetra_sck)
+            kv(TS_TXC - top, tset.sel == TS_TXC, "TX cipher", C_WARN, "\u25c0 SCK %d \u25b6", cfg.tetra_sck);
+        else
+            kv(TS_TXC - top, tset.sel == TS_TXC, "TX cipher", C_DIM, "\u25c0 off \u25b6");
+    }
     footer(tset.sel == TI_ISSI && !tset.typed ? "0: the DMR ID of Setup" : tset.sel == TS_KEYS ? "ENT open  ESC save"
+           : tset.sel == TS_TXC ? AR_LR " DMO only  ESC save"
            : tset.sel >= TI_N ? AR_LR " change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
 }
 
@@ -7761,6 +7845,7 @@ int main(void)
             case S_TSET: keys_tset(k); break;
             case S_TKEYS: keys_tkeys(k); break;
             case S_TKEY: keys_tkey(k); break;
+            case S_TCWARN: keys_tcwarn(k); break;
             case S_MSET: keys_mset(k); break;
             case S_SATS: keys_sats(k); break;
             case S_CAL: keys_cal(k); break;
@@ -7906,6 +7991,7 @@ int main(void)
         case S_TSET: draw_tset(); break;
         case S_TKEYS: draw_tkeys(); break;
         case S_TKEY: draw_tkey(); break;
+        case S_TCWARN: draw_tcwarn(); break;
         case S_MSET: draw_mset(); break;
         case S_SATS: draw_sats(); break;
         case S_CAL: draw_cal(); break;

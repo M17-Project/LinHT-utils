@@ -40,6 +40,19 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
   transmitted. linht-menu takes the ISSI from `settings: tetra_issi` of
   settings.yaml (0: `settings: dmr_id`), the others from its `tetra:`
   section. DMO: a group call.
+- Encryption (TEA1 to TEA3, the keys in `/var/lib/linht/tetra-keys`, mode
+  0600, entered in TETRA SET > Cipher keys): received TMO (CCK, SCK) and
+  DMO (DM-2-A, DM-2-B, the SCK of the number sent on the air) is
+  decrypted. Option -k N (TETRA SET > TX cipher) encrypts the DMO
+  transmissions with SCK N, class DM-2-A: the addresses stay clear. With
+  -k and no such key nothing is transmitted, and TMO is not transmitted
+  with -k. Tested against libtetra's receiver only, not yet with another
+  radio.
+
+  **Disclaimer: encrypted transmissions may be illegal where you are, for
+  example on the amateur radio bands of many countries, and between
+  countries (ITU Radio Regulations 25.2A). You are responsible for
+  checking the local rules before you use -k.**
 - Receives from 356 MHz (where the SX1255 PLL still locks) to 510 MHz,
   transmits only from 420 to 450 MHz.
 - The transmitter goes off at the end, on SIGTERM, after 180 s, when a

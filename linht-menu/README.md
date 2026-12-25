@@ -65,7 +65,13 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   power, FARGAN (the neural voice for received speech) on or off, signing
   on or off, New key (ENT twice: a new key replaces the one others trust).
 - TETRA SET: MCC, MNC, colour code, own ISSI (0: the DMR ID of Setup),
-  group, TMO timeslot, TX power.
+  group, TMO timeslot, TX power, noise reduction, the cipher keys for
+  receiving (`/var/lib/linht/tetra-keys`) and TX cipher: DMO transmissions
+  encrypted with one of the SCKs (`tetra: tx_cipher`, 0 off). Switching TX
+  cipher on shows a warning to confirm, and the TX bar says "TX encrypted".
+  **Encrypted transmissions may be illegal where you are, for example on
+  the amateur bands of many countries: you are responsible for checking
+  the local rules.**
 - DAPNET SET: the own RICs (pager addresses) and the news rubrics (1 to
   95, sent to RIC 1000 + rubric) whose pages are kept, numbers with `*` as
   the comma, `settings: dapnet: rics, rubrics`.

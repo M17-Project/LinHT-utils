@@ -11,7 +11,13 @@
  *   mode tmo | dmo
  *   sds SSI TEXT      send a text message (SDS) to SSI, an ISSI or a group
  *   quit              also the end of the input
- * Lines on stdout: RX, TX, SYNC, CELL, CALL, CHANNEL, TALK, TEXT, STAT, ERR.
+ * Lines on stdout: RX, TX, SYNC, CELL, CALL, CHANNEL, TALK, TEXT, STAT, KEYS,
+ * TXKEY, ERR.
+ *
+ * -k N encrypts DMO transmissions with SCK number N of the key file
+ * (DM-2-A). Encryption on the air is not allowed in many countries and on
+ * the amateur radio bands of many: the user is responsible for checking the
+ * local rules before using it.
  *
  * The transmitter is switched off when the program ends, on SIGTERM, after
  * TX_MAX_S, when one of its threads hangs, and at a press of any key of the
@@ -23,6 +29,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <complex.h>
 #include <errno.h>
 #include <math.h>
@@ -78,6 +85,8 @@ static struct {
     bool nogate; /* DMO: board PA on between bursts too */
     bool noagc;  /* the gains of -l -p -a, no receive AGC */
     const char *wav; /* speech from a file instead of the microphone */
+    int tx_sck;      /* -k: DMO TX encryption with this SCK, 0 in clear */
+    bool tx_nokey;   /* -k without such a key: nothing is transmitted */
 } cfg = {
     /* MNI 260-1717, group 1000, speech in timeslot 2. The ISSI (by
      * convention the DMR ID) is not set: no transmitting until -u gives it.
@@ -1182,6 +1191,8 @@ static void *tx_thread(void *arg)
     pthread_mutex_lock(&mic.lock);
     mic.head = mic.n = mic.empty = mic.dropped = mic.used = 0;
     pthread_mutex_unlock(&mic.lock);
+    if (getrandom(&cfg.s.tvp0, sizeof(cfg.s.tvp0), 0) != sizeof(cfg.s.tvp0))
+        cfg.s.tvp0 = (uint32_t)mono_us(); /* the first TVP */
     slots_init(&s, &cfg.s, next_speech, NULL);
     if (!cfg.nocal)
         lo_cal(&m, have_cal);
@@ -1314,6 +1325,10 @@ static bool command(char *line)
     if (sscanf(line, "ptt %u", &v) == 1) {
         if (v && !tx_active && cfg.s.src == 0) {
             say("ERR no ISSI set");
+        } else if (v && !tx_active && cfg.tx_nokey) {
+            say("ERR no TX key: SCK %d", cfg.tx_sck); /* never in clear instead */
+        } else if (v && !tx_active && cfg.tx_sck && !cfg.s.dmo) {
+            say("ERR TX cipher: DMO only");
         } else if (v && !tx_active && (cfg.s.freq < F_MIN_TX || cfg.s.freq > F_MAX_TX)) {
             say("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
         } else if (v && !tx_active) {
@@ -1338,6 +1353,10 @@ static bool command(char *line)
             say("ERR sds");
         } else if (cfg.s.src == 0) {
             say("ERR no ISSI set");
+        } else if (cfg.tx_nokey) {
+            say("ERR no TX key: SCK %d", cfg.tx_sck);
+        } else if (cfg.tx_sck && !cfg.s.dmo) {
+            say("ERR TX cipher: DMO only");
         } else if (cfg.s.freq < F_MIN_TX || cfg.s.freq > F_MAX_TX) {
             say("ERR TX only %u-%u MHz", F_MIN_TX / 1000000, F_MAX_TX / 1000000);
         } else {
@@ -1395,6 +1414,9 @@ static void usage(const char *p)
             "          [-M mixer_db] [-A amplitude] [-w watts] [-C tx_cal.yaml]\n"
             "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T] [-W file] [-K] [-P] [-G]\n"
             "  -u  own ISSI, without it nothing is transmitted\n"
+            "  -k  DMO: encrypt the transmissions with SCK number N of the key file (DM-2-A).\n"
+            "      Encryption may be illegal where you are (amateur bands in many countries):\n"
+            "      you are responsible for checking the local rules\n"
             "  -t  TMO speech timeslot, 2 to 4\n"
             "  -T  1 kHz tone instead of the microphone\n"
             "  -K  no LO leakage calibration before each transmission\n"
@@ -1416,7 +1438,7 @@ int main(int argc, char **argv)
     bool go = true;
     pthread_t wt, st, kt;
 
-    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:n:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:n:k:")) != -1) {
         unsigned a, b, c;
 
         switch (opt) {
@@ -1451,6 +1473,11 @@ int main(int argc, char **argv)
         case 'P': cfg.nogate = true; break;
         case 'G': cfg.noagc = true; break;
         case 'W': cfg.wav = optarg; break;
+        case 'k':
+            cfg.tx_sck = atoi(optarg);
+            if (cfg.tx_sck < 0 || cfg.tx_sck > 30)
+                usage(argv[0]);
+            break;
         default: usage(argv[0]);
         }
     }
@@ -1489,6 +1516,24 @@ int main(int argc, char **argv)
     nkeys = tk_load(TETRA_KEYS_FILE, keys, TK_MAX); /* TETRA SET, Cipher keys */
     if (nkeys)
         say("KEYS %d", nkeys);
+    if (cfg.tx_sck) { /* DMO TX encryption: the SCK of that number */
+        cfg.tx_nokey = true;
+#if TETRA_ENABLE_CRYPTO
+        for (int i = 0; i < nkeys; i++) {
+            if (keys[i].type != TK_SCK || keys[i].num != cfg.tx_sck)
+                continue;
+            cfg.s.sck_no = (uint8_t)cfg.tx_sck;
+            cfg.s.alg = (uint8_t)keys[i].alg;
+            memcpy(cfg.s.sck, keys[i].k, sizeof(cfg.s.sck));
+            cfg.tx_nokey = false;
+            break;
+        }
+#endif
+        if (cfg.tx_nokey)
+            say("ERR no TX key: SCK %d", cfg.tx_sck);
+        else
+            say("TXKEY SCK %d TEA%d", cfg.tx_sck, cfg.s.alg);
+    }
     rx_start();
 
     while (go && !quit_sig) {

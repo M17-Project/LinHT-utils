@@ -3,6 +3,10 @@
  * TETRA transmit slots, one at a time: a TMO downlink with speech in
  * timeslot 2, 3 or 4, or a DMO group call (DM-SETUP, speech, DM-TX CEASED,
  * reservation). After tetra_tmo_gen and dmo_scenario of libtetra.
+ *
+ * DMO can be encrypted (EN 300 396-6, class DM-2-A): with an SCK, the
+ * DM-SDU of each message, the fragments of a text message and the speech.
+ * The addresses stay clear.
  */
 #ifndef SLOTS_H
 #define SLOTS_H
@@ -26,6 +30,11 @@ struct slots_cfg {
     const char *sds;
     uint32_t sds_dst;
     uint8_t tn; /* TMO speech timeslot, 2..4 (TN1 is the control channel), 0: 2 */
+    /* DMO encryption, DM-2-A: SCK number 1-30, 0 in clear */
+    uint8_t sck_no;
+    uint8_t alg;     /* TEA1-TEA3: 1-3 */
+    uint8_t sck[10];
+    uint32_t tvp0;   /* the first TVP, random */
 };
 
 #define SDS_MAX 140 /* characters */
@@ -48,6 +57,8 @@ struct slots {
     uint8_t l3[64 + 8 * SDS_MAX + 64];
     unsigned l3_bits, sent, nfrag;
     unsigned copy; /* DMO: the copies of the text message sent */
+    uint32_t tvp;    /* DMO encryption: the TVP of this slot */
+    uint8_t eck[10]; /* TB6(SCK, carrier number, own SSI) */
 };
 
 void slots_init(struct slots *s, const struct slots_cfg *c, speech_cb cb,
