@@ -51,6 +51,7 @@
 /* the CAL tables of settings.yaml: RX DC and IQ, TX IQ (caltab.h) */
 static struct cal_tables ctab;
 #include "slots.h"
+#include "tetra_keys.h"
 #include "../rxagc/rx_agc.h"
 #include "../rxagc/rx_meter.h"
 
@@ -331,6 +332,62 @@ static void *speaker(void *arg)
 static struct rx_agc agc; /* used by the receive thread only */
 static struct tetra_tmo_rx tmo;
 static struct tetra_dmo_rx dmo;
+
+/* the air interface keys of TETRA SET (tetra_keys.h), read at the start */
+static struct tetra_key keys[TK_MAX];
+static int nkeys;
+
+#if TETRA_ENABLE_CRYPTO
+static enum tetra_tea_algorithm tea_alg(int a)
+{
+    return a == 1 ? TETRA_TEA1 : a == 2 ? TETRA_TEA2 : TETRA_TEA3;
+}
+
+/* the CCK of the cell's network: its CCK identifier, or one for any */
+static const struct tetra_key *cck_for(const struct tetra_cell *c)
+{
+    const struct tetra_key *any = NULL;
+    for (int i = 0; i < nkeys; i++) {
+        const struct tetra_key *k = &keys[i];
+        if (k->type != TK_CCK || k->mcc != c->mcc || k->mnc != c->mnc)
+            continue;
+        if (k->cck_id >= 0 && c->have_cck_id && k->cck_id == c->cck_id)
+            return k;
+        if (k->cck_id < 0 && !any)
+            any = k;
+    }
+    return any;
+}
+
+/* TMO signalling, SDS and speech: the network's CCK (class 3), else the SCK
+ * with the lowest number (class 2: TMO does not tell its number here) */
+static bool tmo_key(void *user, const struct tetra_tmo_key_request *r, enum tetra_tea_algorithm *alg,
+                    uint8_t ck[TETRA_TEA_KEY_BYTES])
+{
+    const struct tetra_key *k = cck_for(r->cell);
+    (void)user;
+    if (!k)
+        for (int i = 0; i < nkeys; i++)
+            if (keys[i].type == TK_SCK && (!k || keys[i].num < k->num))
+                k = &keys[i];
+    if (!k)
+        return false;
+    *alg = tea_alg(k->alg);
+    memcpy(ck, k->k, TETRA_TEA_KEY_BYTES);
+    return true;
+}
+
+/* the encrypted identities of TMO (TA61) */
+static bool tmo_cck(void *user, const struct tetra_cell *c, uint8_t cck[TETRA_TEA_KEY_BYTES])
+{
+    const struct tetra_key *k = cck_for(c);
+    (void)user;
+    if (!k)
+        return false;
+    memcpy(cck, k->k, TETRA_TEA_KEY_BYTES);
+    return true;
+}
+#endif
 static struct tetra_speech_ws speech_ws;
 static oa_dec_t voice;
 static unsigned rx_frames, rx_bad;
@@ -472,6 +529,12 @@ static void *rx_thread(void *arg)
     rc.promiscuous = true;
     tetra_tmo_init(&tmo, &rc);
     tetra_dmo_init(&dmo, &rc);
+#if TETRA_ENABLE_CRYPTO
+    if (nkeys) {
+        tetra_tmo_set_key_provider(&tmo, tmo_key, NULL);
+        tetra_tmo_set_cck_provider(&tmo, tmo_cck, NULL);
+    }
+#endif
     oa_dec_init(&voice, &oa_tables_tetra);
     rx_frames = rx_bad = 0;
     talker = 0;
@@ -1397,6 +1460,9 @@ int main(int argc, char **argv)
         rf_off();
         return 1;
     }
+    nkeys = tk_load(TETRA_KEYS_FILE, keys, TK_MAX); /* TETRA SET, Cipher keys */
+    if (nkeys)
+        say("KEYS %d", nkeys);
     rx_start();
 
     while (go && !quit_sig) {

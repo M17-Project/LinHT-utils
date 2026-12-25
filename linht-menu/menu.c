@@ -63,6 +63,7 @@
 #include "sms_edit.h"
 #include "lcd_backlight.h"
 #include "../linht-cal/caltab.h"
+#include "../linht-tetra/tetra_keys.h"
 #include "spectrum.h"
 #include "sats.h"
 #include "fart.h"
@@ -2245,7 +2246,7 @@ static void tetra_stop(void)
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_MVIA, S_FSET, S_REMOTE,
-              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET };
+              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET, S_TKEYS, S_TKEY };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -6469,6 +6470,9 @@ static void draw_tsend(void)
 }
 
 /* TETRA settings: the identity and the TMO timeslot, saved on ESC */
+#define TS_ROWS (TI_N + 3) /* the identity, TX power, noise reduction, cipher keys */
+#define TS_KEYS (TI_N + 2)
+static void tkeys_open(void);
 static struct {
     char v[TI_N][10];
     int sel;    /* TI_N: the TX power */
@@ -6493,8 +6497,10 @@ static void keys_tset(enum key k)
     size_t n = strlen(v), max = (size_t)snprintf(NULL, 0, "%ld", ti[tset.sel < TI_N ? tset.sel : 0].max);
 
     if (k == K_UP || k == K_DOWN) {
-        tset.sel = (tset.sel + (k == K_UP ? TI_N + 1 : 1)) % (TI_N + 2);
+        tset.sel = (tset.sel + (k == K_UP ? TS_ROWS - 1 : 1)) % TS_ROWS;
         tset.typed = false;
+    } else if (tset.sel == TS_KEYS && k == K_ENT) {
+        tkeys_open();
     } else if (tset.sel == TI_N && (k == K_LEFT || k == K_RIGHT)) {
         txp_step(st.mode, k == K_RIGHT ? 1 : -1);
     } else if (tset.sel == TI_N + 1 && (k == K_LEFT || k == K_RIGHT)) {
@@ -6563,24 +6569,270 @@ static void keys_tset(enum key k)
 
 static void draw_tset(void)
 {
+    int top = tset.sel > 7 ? tset.sel - 7 : 0; /* 8 rows fit: the list scrolls */
+
     header("TETRA SET");
     for (int i = 0; i < TI_N; i++) {
         bool sel = i == tset.sel;
         bool unset = i == TI_ISSI && atol(tset.v[i]) == 0 && !(sel && tset.typed);
+        if (i < top || i - top > 7)
+            continue;
         if (unset && tid.dmr) {
-            kv(i, sel, ti[i].label, C_VAL, "DMR %ld", tid.dmr);
+            kv(i - top, sel, ti[i].label, C_VAL, "DMR %ld", tid.dmr);
             continue;
         }
-        kv(i, sel, ti[i].label, unset ? C_BAD : C_VAL, "%s%s", unset ? "not set" : tset.v[i],
+        kv(i - top, sel, ti[i].label, unset ? C_BAD : C_VAL, "%s%s", unset ? "not set" : tset.v[i],
            sel && tset.typed ? "_" : "");
     }
-    {
+    if (TI_N - top >= 0 && TI_N - top <= 7) {
         char w[24];
         txp_label(st.mode, w, sizeof(w));
-        kv(TI_N, tset.sel == TI_N, "TX power", C_VAL, "\u25c0 %s \u25b6", w);
+        kv(TI_N - top, tset.sel == TI_N, "TX power", C_VAL, "\u25c0 %s \u25b6", w);
     }
-    kv(TI_N + 1, tset.sel == TI_N + 1, "Noise red.", C_VAL, "\u25c0 %s \u25b6", nr_name(st.mode));
-    footer(tset.sel == TI_ISSI && !tset.typed ? "0: the DMR ID of Setup" : tset.sel >= TI_N ? AR_LR " change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
+    if (TI_N + 1 - top >= 0 && TI_N + 1 - top <= 7)
+        kv(TI_N + 1 - top, tset.sel == TI_N + 1, "Noise red.", C_VAL, "\u25c0 %s \u25b6", nr_name(st.mode));
+    if (TS_KEYS - top <= 7) { /* the list scrolls: only the 8 rows above the footer */
+        struct tetra_key k[TK_MAX];
+        int n = tk_load(TETRA_KEYS_FILE, k, TK_MAX);
+        memset(k, 0, sizeof(k));
+        kv(TS_KEYS - top, tset.sel == TS_KEYS, "Cipher keys", n ? C_VAL : C_DIM, n ? "%d" : "none", n);
+    }
+    footer(tset.sel == TI_ISSI && !tset.typed ? "0: the DMR ID of Setup" : tset.sel == TS_KEYS ? "ENT open  ESC save"
+           : tset.sel >= TI_N ? AR_LR " change  ESC save" : "0-9 set  P1 del  ESC save", NULL);
+}
+
+/* ---- TETRA SET, Cipher keys: the list and the editor (tetra_keys.h) ---------
+ * The keys of TEA1-TEA3 for receiving encrypted TMO and DMO: an SCK by its
+ * number, a CCK by its network (MCC, MNC) and CCK identifier (empty: any).
+ * linht-tetra reads them at its start: a change restarts a running TETRA
+ * mode. The list shows only the first digits of a key. */
+static struct {
+    struct tetra_key k[TK_MAX];
+    int n, sel, armed; /* armed: the key P1 deletes at its second press, -1 none */
+    bool changed;
+} tkl;
+
+static struct {
+    struct tetra_key k;
+    int idx;   /* in tkl, -1 a new key */
+    int sel;
+    char num[12], mcc[12], mnc[12], id[12], hex[2 * TK_BYTES + 1]; /* room for any int */
+} tke;
+
+static void tkeys_open(void)
+{
+    tkl.n = tk_load(TETRA_KEYS_FILE, tkl.k, TK_MAX);
+    tkl.sel = 0;
+    tkl.armed = -1;
+    tkl.changed = false;
+    scr = S_TKEYS;
+}
+
+static bool tkeys_save(void)
+{
+    bool ok = tk_save(TETRA_KEYS_FILE, tkl.k, tkl.n);
+    say(ok ? "saved" : "saving failed");
+    tkl.changed |= ok;
+    return ok;
+}
+
+static void tkey_open(int idx)
+{
+    memset(&tke, 0, sizeof(tke));
+    tke.idx = idx;
+    if (idx >= 0) {
+        tke.k = tkl.k[idx];
+        tk_to_hex(tke.k.k, tke.hex);
+    } else {
+        tke.k.type = TK_SCK;
+        tke.k.num = 1;
+        tke.k.alg = 1;
+        tke.k.cck_id = -1;
+    }
+    snprintf(tke.num, sizeof(tke.num), "%d", tke.k.num ? tke.k.num : 1);
+    snprintf(tke.mcc, sizeof(tke.mcc), "%d", tke.k.mcc);
+    snprintf(tke.mnc, sizeof(tke.mnc), "%d", tke.k.mnc);
+    if (tke.k.cck_id >= 0)
+        snprintf(tke.id, sizeof(tke.id), "%d", tke.k.cck_id);
+    scr = S_TKEY;
+}
+
+static void keys_tkeys(enum key k)
+{
+    if (k == K_UP || k == K_DOWN) {
+        tkl.sel = (tkl.sel + (k == K_UP ? tkl.n : 1)) % (tkl.n + 1);
+        tkl.armed = -1;
+    } else if (k == K_ENT) {
+        tkey_open(tkl.sel < tkl.n ? tkl.sel : -1);
+    } else if (k == K_LEFT && tkl.sel < tkl.n) {
+        if (tkl.armed != tkl.sel) {
+            tkl.armed = tkl.sel;
+            say("P1 again: delete");
+            return;
+        }
+        memmove(&tkl.k[tkl.sel], &tkl.k[tkl.sel + 1], (size_t)(tkl.n - tkl.sel - 1) * sizeof(tkl.k[0]));
+        memset(&tkl.k[--tkl.n], 0, sizeof(tkl.k[0]));
+        tkl.armed = -1;
+        if (tkl.sel > tkl.n)
+            tkl.sel = tkl.n;
+        tkeys_save();
+    } else if (k == K_ESC) {
+        bool changed = tkl.changed;
+        memset(tkl.k, 0, sizeof(tkl.k));
+        scr = S_TSET;
+        if (changed && tt.pid > 0 && !tt.tx) { /* linht-tetra reads them at its start */
+            tetra_stop();
+            tetra_start(st.mode);
+        }
+    }
+}
+
+static void draw_tkeys(void)
+{
+    int top = tkl.sel > 7 ? tkl.sel - 7 : 0;
+    char hex[2 * TK_BYTES + 1], l[24], v[32];
+
+    header("CIPHER KEYS");
+    for (int i = top; i <= tkl.n && i - top < 8; i++) {
+        bool sel = i == tkl.sel;
+        if (i == tkl.n) {
+            kv(i - top, sel, "+ new key", C_DIM, "%s", "");
+            break;
+        }
+        tk_to_hex(tkl.k[i].k, hex);
+        if (tkl.k[i].type == TK_SCK)
+            snprintf(l, sizeof(l), "SCK %d", tkl.k[i].num);
+        else if (tkl.k[i].cck_id < 0)
+            snprintf(l, sizeof(l), "CCK %d/%d", tkl.k[i].mcc, tkl.k[i].mnc);
+        else
+            snprintf(l, sizeof(l), "CCK %d/%d %d", tkl.k[i].mcc, tkl.k[i].mnc, tkl.k[i].cck_id);
+        snprintf(v, sizeof(v), "TEA%d %.4s\u2026", tkl.k[i].alg, hex);
+        kv(i - top, sel, l, tkl.armed == i ? C_WARN : C_VAL, "%s", v);
+    }
+    memset(hex, 0, sizeof(hex));
+    footer(tkl.sel < tkl.n ? "ENT edit  P1 del  ESC back" : "ENT new key  ESC back", NULL);
+}
+
+/* the rows of the editor: Type, then SCK: Number, or CCK: MCC MNC CCK ID, then
+ * Algorithm and Key */
+enum { TE_TYPE, TE_NUM, TE_MCC, TE_MNC, TE_ID, TE_ALG, TE_KEY };
+
+static int tkey_rows(int *r)
+{
+    int n = 0;
+    r[n++] = TE_TYPE;
+    if (tke.k.type == TK_SCK) {
+        r[n++] = TE_NUM;
+    } else {
+        r[n++] = TE_MCC;
+        r[n++] = TE_MNC;
+        r[n++] = TE_ID;
+    }
+    r[n++] = TE_ALG;
+    r[n++] = TE_KEY;
+    return n;
+}
+
+static char *tkey_field(int row, size_t *max)
+{
+    switch (row) {
+    case TE_NUM: *max = 2; return tke.num;
+    case TE_MCC: *max = 4; return tke.mcc;
+    case TE_MNC: *max = 5; return tke.mnc;
+    case TE_ID: *max = 5; return tke.id;
+    case TE_KEY: *max = 2 * TK_BYTES; return tke.hex;
+    default: *max = 0; return NULL;
+    }
+}
+
+static void keys_tkey(enum key k)
+{
+    int r[8], n = tkey_rows(r), row = r[tke.sel < n ? tke.sel : 0];
+    size_t max, len;
+    char *f = tkey_field(row, &max);
+
+    len = f ? strlen(f) : 0;
+    if (k == K_UP || k == K_DOWN) {
+        tke.sel = (tke.sel + (k == K_UP ? n - 1 : 1)) % n;
+    } else if (row == TE_TYPE && (k == K_LEFT || k == K_RIGHT)) {
+        tke.k.type = tke.k.type == TK_SCK ? TK_CCK : TK_SCK;
+    } else if (row == TE_ALG && (k == K_LEFT || k == K_RIGHT)) {
+        tke.k.alg = (tke.k.alg + (k == K_RIGHT ? 0 : 1)) % 3 + 1;
+    } else if (f && k >= K_0 && k <= K_9 && len < max) {
+        f[len] = (char)('0' + (k - K_0));
+        f[len + 1] = '\0';
+    } else if (row == TE_KEY && k == K_STAR && len) {
+        /* the last digit: 2 A B C 2, 3 D E F 3 */
+        static const char from[] = "2ABC3DEF", to[] = "ABC2DEF3";
+        const char *c = strchr(from, f[len - 1]);
+        if (c)
+            f[len - 1] = to[c - from];
+    } else if (f && k == K_LEFT && len) {
+        f[len - 1] = '\0';
+    } else if (k == K_ENT) {
+        struct tetra_key t = tke.k;
+        if (!tk_from_hex(tke.hex, t.k)) {
+            say("the key: 20 hex digits");
+            return;
+        }
+        if (t.type == TK_SCK) {
+            t.num = atoi(tke.num);
+            if (t.num < 1 || t.num > 32) {
+                say("SCK number: 1-32");
+                return;
+            }
+        } else {
+            t.mcc = atoi(tke.mcc);
+            t.mnc = atoi(tke.mnc);
+            t.cck_id = tke.id[0] ? atoi(tke.id) : -1;
+            if (!tke.mcc[0] || !tke.mnc[0] || t.mcc > 1023 || t.mnc > 16383 || t.cck_id > 65535) {
+                say("MCC 0-1023, MNC 0-16383");
+                return;
+            }
+        }
+        if (tke.idx < 0 && tkl.n >= TK_MAX) {
+            say("the list is full");
+            return;
+        }
+        if (tke.idx < 0) {
+            tke.idx = tkl.n++;
+            tkl.sel = tke.idx;
+        }
+        tkl.k[tke.idx] = t;
+        memset(&t, 0, sizeof(t));
+        memset(&tke, 0, sizeof(tke));
+        tkeys_save();
+        scr = S_TKEYS;
+    } else if (k == K_ESC) {
+        memset(&tke, 0, sizeof(tke));
+        scr = S_TKEYS;
+    }
+}
+
+static void draw_tkey(void)
+{
+    static const char *lab[] = { "Type", "SCK number", "MCC", "MNC", "CCK ID", "Algorithm", "Key" };
+    int r[8], n = tkey_rows(r);
+
+    header(tke.idx < 0 ? "NEW KEY" : "EDIT KEY");
+    for (int i = 0; i < n; i++) {
+        bool sel = i == tke.sel;
+        size_t max;
+        char *f = tkey_field(r[i], &max);
+        if (r[i] == TE_TYPE)
+            kv(i, sel, lab[r[i]], C_VAL, "\u25c0 %s \u25b6", tke.k.type == TK_SCK ? "SCK" : "CCK");
+        else if (r[i] == TE_ALG)
+            kv(i, sel, lab[r[i]], C_VAL, "\u25c0 TEA%d \u25b6", tke.k.alg);
+        else if (r[i] == TE_KEY) /* 20 digits: the line below the label */
+            kv(i, sel, lab[r[i]], strlen(f) == 2 * TK_BYTES ? C_VAL : C_WARN, "%s%s", f, sel ? "_" : "");
+        else
+            kv(i, sel, lab[r[i]], C_VAL, "%s%s", r[i] == TE_ID && !f[0] && !sel ? "any" : f, sel ? "_" : "");
+    }
+    {
+        int row = r[tke.sel < n ? tke.sel : 0];
+        footer(row == TE_TYPE || row == TE_ALG ? AR_LR " change  ENT save" :
+               row == TE_KEY ? "0-9  * A-F  P1 del  ENT save" : "0-9  P1 del  ENT save  ESC", NULL);
+    }
 }
 
 /* the own public key (linht-m17 -k or -K: "CALL X||Y"), its start in fp */
@@ -7507,6 +7759,8 @@ int main(void)
             case S_TWRITE: keys_twrite(k); break;
             case S_TSEND: keys_tsend(k); break;
             case S_TSET: keys_tset(k); break;
+            case S_TKEYS: keys_tkeys(k); break;
+            case S_TKEY: keys_tkey(k); break;
             case S_MSET: keys_mset(k); break;
             case S_SATS: keys_sats(k); break;
             case S_CAL: keys_cal(k); break;
@@ -7650,6 +7904,8 @@ int main(void)
         case S_TWRITE: draw_twrite(); break;
         case S_TSEND: draw_tsend(); break;
         case S_TSET: draw_tset(); break;
+        case S_TKEYS: draw_tkeys(); break;
+        case S_TKEY: draw_tkey(); break;
         case S_MSET: draw_mset(); break;
         case S_SATS: draw_sats(); break;
         case S_CAL: draw_cal(); break;
