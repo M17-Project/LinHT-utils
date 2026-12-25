@@ -6876,8 +6876,18 @@ static void keys_tkey(enum key k)
     } else if (row == TE_ALG && (k == K_LEFT || k == K_RIGHT)) {
         tke.k.alg = (tke.k.alg + (k == K_RIGHT ? 0 : 1)) % 3 + 1;
     } else if (f && k >= K_0 && k <= K_9 && len < max) {
+        /* the numbers: a digit that takes one out of its range is not taken */
+        static const struct { int row; long top; const char *why; } lim[] = {
+            { TE_NUM, 32, "SCK number: 1-32" }, { TE_MCC, 1023, "MCC: 0-1023" },
+            { TE_MNC, 16383, "MNC: 0-16383" }, { TE_ID, 65535, "CCK ID: 0-65535" },
+        };
         f[len] = (char)('0' + (k - K_0));
         f[len + 1] = '\0';
+        for (size_t i = 0; i < sizeof(lim) / sizeof(lim[0]); i++)
+            if (lim[i].row == row && atol(f) > lim[i].top) {
+                f[len] = '\0';
+                say(lim[i].why);
+            }
     } else if (row == TE_KEY && k == K_STAR && len) {
         /* the last digit: 2 A B C 2, 3 D E F 3 */
         static const char from[] = "2ABC3DEF", to[] = "ABC2DEF3";

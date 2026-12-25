@@ -76,10 +76,13 @@ static inline bool tk_parse(const char *line, struct tetra_key *t)
     n = sscanf(line, "%7s %7s %7s %7s %7s %63s", type, a, b, c, d, hex);
     if (n >= 1 && type[0] == '#')
         return false;
-    if (n >= 4 && !strcmp(type, "sck")) {
+    if (n >= 1 && !strcmp(type, "sck")) {
+        /* sck N teaA KEY: the key is the fourth field, read it whole */
+        if (sscanf(line, "%7s %7s %7s %63s", type, a, b, hex) != 4)
+            return false;
         t->type = TK_SCK;
         t->num = atoi(a);
-        if (t->num < 1 || t->num > 32 || strncmp(b, "tea", 3) || !tk_from_hex(c, t->k))
+        if (t->num < 1 || t->num > 32 || strncmp(b, "tea", 3) || !tk_from_hex(hex, t->k))
             return false;
         t->alg = atoi(b + 3);
     } else if (n >= 6 && !strcmp(type, "cck")) {
