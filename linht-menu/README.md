@@ -66,7 +66,7 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   on or off, New key (ENT twice: a new key replaces the one others trust).
 - M17 SET, Encryption and Cipher keys: named AES keys (128, 192, 256 bits)
   and scrambler seeds (8, 16, 24 bits) in `/var/lib/linht/m17-cipher-keys`,
-  one of them for the channel (`channels.vfo_0.extra.key`), RX and TX.
+  one of them for the channel (`channels.vfo_0.extra.encr_key`), RX and TX.
   Switching it on shows a warning to confirm, the TX bar says "TX
   encrypted". No META then, SMS stay clear. **Encrypted transmissions may be
   illegal where you are, for example on the amateur bands of many

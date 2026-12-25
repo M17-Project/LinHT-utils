@@ -1973,6 +1973,8 @@ static void m17_line(char *l)
         return;
     if (!strncmp(l, "TX on", 5)) {
         tt.tx = true;
+        if (!strncmp(tt.info[3], "ERR", 3)) /* an old error, this one went out */
+            tt.info[3][0] = '\0';
     } else if (!strncmp(l, "TX off", 6) || !strncmp(l, "RX ", 3)) {
         tt.tx = false;
     } else if (sscanf(l, "CALL %15s > %15s CAN %d TYPE %x", a, b, &can, &type) >= 3) {
@@ -6278,7 +6280,7 @@ static struct {
     bool fargan;   /* settings.m17.fargan: the neural voice */
     char fp[20];   /* the start of the own public key, empty: no key */
     double armed;  /* New key: the first ENT, the second within 3 s */
-    char enc[MK_NAME + 1]; /* channels.vfo_0.extra.key: the encryption key, empty off */
+    char enc[MK_NAME + 1]; /* channels.vfo_0.extra.encr_key: the encryption key, empty off */
 } mset;
 static const char *mset_enc(void)
 {
@@ -6322,7 +6324,8 @@ static void mset_load(void)
                 mset.meta = i;
     mset.sign = x && yaml_first(x, "signed", v, sizeof(v)) && !strcmp(v, "true");
     mset.enc[0] = '\0';
-    if (x && yaml_first(x, "key", v, sizeof(v)) && mk_name_ok(v))
+    if (x && yaml_first(x, "encr_key", v, sizeof(v)) && strcmp(v, "null") && strcmp(v, "~") &&
+        mk_name_ok(v))
         snprintf(mset.enc, sizeof(mset.enc), "%s", v);
     free(x);
     x = t ? yaml_block(t, "m17") : NULL;
@@ -6575,7 +6578,7 @@ static void draw_tcwarn(void)
         "checking the local rules.",
     };
 
-    header(cw_m17 ? "ENCRYPTION" : "TX CIPHER");
+    header(cw_m17 ? "ENCRYPT" : "TX CIPHER"); /* 9 characters at most: the clock */
     for (int i = 0; i < 7; i++)
         text(2, 14 + 12 * i + (i >= 5 ? 6 : 0), i >= 5 ? C_TXT : C_WARN, l[i]);
     footer("ENT I understand  ESC no", NULL);
@@ -6806,7 +6809,7 @@ static void draw_tkeys(void)
     int top = tkl.sel > 7 ? tkl.sel - 7 : 0;
     char hex[2 * TK_BYTES + 1], l[24], v[32];
 
-    header("CIPHER KEYS");
+    header("TEA KEYS");
     for (int i = top; i <= tkl.n && i - top < 8; i++) {
         bool sel = i == tkl.sel;
         if (i == tkl.n) {
@@ -6820,7 +6823,7 @@ static void draw_tkeys(void)
             snprintf(l, sizeof(l), "CCK %d/%d", tkl.k[i].mcc, tkl.k[i].mnc);
         else
             snprintf(l, sizeof(l), "CCK %d/%d %d", tkl.k[i].mcc, tkl.k[i].mnc, tkl.k[i].cck_id);
-        snprintf(v, sizeof(v), "TEA%d %.4s\u2026", tkl.k[i].alg, hex);
+        snprintf(v, sizeof(v), "TEA%d %.4s..", tkl.k[i].alg, hex);
         kv(i - top, sel, l, tkl.armed == i ? C_WARN : C_VAL, "%s", v);
     }
     memset(hex, 0, sizeof(hex));
@@ -6945,7 +6948,7 @@ static void draw_tkey(void)
     {
         int row = r[tke.sel < n ? tke.sel : 0];
         footer(row == TE_TYPE || row == TE_ALG ? AR_LR " change  ENT save" :
-               row == TE_KEY ? "0-9  * A-F  P1 del  ENT save" : "0-9  P1 del  ENT save  ESC", NULL);
+               row == TE_KEY ? "0-9 * A-F P1 del ENT save" : "0-9  P1 del  ENT save  ESC", NULL);
     }
 }
 
@@ -7085,7 +7088,7 @@ static void draw_mkeys(void)
             break;
         }
         mk_to_hex(&mkl.k[i], hex);
-        kv(i - top, sel, mkl.k[i].name, mkl.armed == i ? C_WARN : C_VAL, "%s%d %.4s\u2026",
+        kv(i - top, sel, mkl.k[i].name, mkl.armed == i ? C_WARN : C_VAL, "%s%d %.4s..",
            mkl.k[i].aes ? "AES" : "SCR", mkl.k[i].bits, hex);
     }
     memset(hex, 0, sizeof(hex));
@@ -7159,7 +7162,7 @@ static void draw_mkey(void)
     int bits = mke.k.bits, n = (int)strlen(mke.hex);
     char b[32];
 
-    header(mke.idx < 0 ? "NEW M17 KEY" : "EDIT M17 KEY");
+    header(mke.idx < 0 ? "NEW KEY" : "EDIT KEY");
     kv(0, mke.sel == MKE_NAME, "Name", mke.k.name[0] ? C_VAL : C_WARN, "%s", mke.k.name[0] ? mke.k.name : "ENT");
     kv(1, mke.sel == MKE_KIND, "Kind", C_VAL, "\u25c0 %s \u25b6", mk_kinds[mk_kind(&mke.k)].name);
     kv(2, mke.sel == MKE_KEY, "Key", n == bits / 4 ? C_VAL : C_WARN, "%d/%d%s", n, bits / 4,
@@ -7170,7 +7173,7 @@ static void draw_mkey(void)
         text(2, 14 + 12 * (3 + l), mke.sel == MKE_KEY ? C_TXT : C_DIM, n ? b : "--");
     }
     memset(b, 0, sizeof(b));
-    footer(mke.sel == MKE_KIND ? AR_LR " change  ENT save" : mke.sel == MKE_KEY ? "0-9  * A-F  P1 del  ENT save" :
+    footer(mke.sel == MKE_KIND ? AR_LR " change  ENT save" : mke.sel == MKE_KEY ? "0-9 * A-F P1 del ENT save" :
            "ENT name  ESC back", NULL);
 }
 
@@ -7219,8 +7222,13 @@ static void mset_save(void)
     ok &= yaml_set_vfo0("meta", v) == 0;
     ok &= nr_save() >= 0;
     ok &= yaml_set_vfo0("signed", mset.sign ? "true" : "false") == 0;
-    snprintf(v, sizeof(v), "\"%s\"", mset.enc); /* encryption, "": off */
-    ok &= yaml_set_vfo0("key", v) == 0;
+    /* encryption: the key name, null off (lines of the stock settings.yaml) */
+    if (mset.enc[0])
+        snprintf(v, sizeof(v), "\"%s\"", mset.enc);
+    else
+        snprintf(v, sizeof(v), "null");
+    ok &= yaml_set_vfo0("encr_key", v) == 0;
+    ok &= yaml_set_vfo0("encrypted", mset.enc[0] ? "true" : "false") == 0;
     ok &= yaml_set_sub("m17", "fargan", mset.fargan ? "true" : "false",
                        "#neural voice (FARGAN) for received speech, 16 kHz, about half a CPU core") == 0;
     if (ok)

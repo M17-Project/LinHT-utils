@@ -4,7 +4,7 @@
  * keys of 128, 192 or 256 bits and scrambler seeds of 8, 16 or 24 bits.
  * Written by linht-menu (M17 SET, Cipher keys), read by linht-m17 at each
  * call and transmission. The key in use is the one whose name is in
- * settings.yaml, channels.vfo_0.extra.key (empty: no encryption), for both
+ * settings.yaml, channels.vfo_0.extra.encr_key (null: no encryption), for both
  * directions: M17 sends no key identifier. Header only.
  *
  * /var/lib/linht/m17-cipher-keys, mode 0600 (kept across system updates), one key

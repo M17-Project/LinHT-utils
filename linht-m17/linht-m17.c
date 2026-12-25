@@ -18,7 +18,7 @@
  * META is renewed during the transmission, once a second, from the next
  * superframe on.
  *
- * Encryption (M17 spec, Encryption Types): channels.vfo_0.extra.key names
+ * Encryption (M17 spec, Encryption Types): channels.vfo_0.extra.encr_key names
  * a key of /var/lib/linht/m17-cipher-keys (m17_keys.h), AES or the scrambler, for
  * the voice streams sent and received. Then there is no META TEXT or GNSS
  * (the META holds the AES nonce), and SMS stay clear: M17 has no packet
@@ -277,13 +277,14 @@ struct tx_setup {
     char why[48];
 };
 
-/* the key of channels.vfo_0.extra.key: 1 found, 0 no key named, -1 named
- * but not in the key file */
+/* the key of channels.vfo_0.extra.encr_key: 1 found, 0 no key named (also
+ * null or ~), -1 named but not in the key file */
 static int vfo_key(struct m17_key *k)
 {
     char v[MK_NAME + 8];
 
-    if (!yaml_get("channels.vfo_0.extra.key", v, sizeof(v)) || !v[0])
+    if (!yaml_get("channels.vfo_0.extra.encr_key", v, sizeof(v)) || !v[0] ||
+        !strcmp(v, "null") || !strcmp(v, "~"))
         return 0;
     return mk_find(M17_KEYS_FILE, v, k) ? 1 : -1;
 }
@@ -391,8 +392,10 @@ static void setup(struct tx_setup *s, bool stream)
             type |= m17_crypt_type(&tx.enc);
         }
         memset(&k, 0, sizeof(k));
-        if (s->refuse)
+        if (s->refuse) {
             m17_tx_crypt(&tx, NULL);
+            return; /* the caller sends nothing, and no "TX start" in the log */
+        }
     }
     if (stream && kind == META_GNSS)
         type |= M17_TYPE_META_POSITION;

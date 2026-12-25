@@ -119,7 +119,7 @@ domain, the commit gr-m17 uses), `m17crypt.c` has the scrambler.
 | File / setting | |
 |---|---|
 | `/var/lib/linht/m17-cipher-keys` | the keys, root only (0600): `aes256 NAME KEY` (64 hex digits, 48 for aes192, 32 for aes128) or `scr16 NAME SEED` (4 hex digits, 2 for scr8, 6 for scr24, not all zero), see `m17_keys.h` |
-| `channels.vfo_0.extra.key` | the name of the key of the channel, `""` off |
+| `channels.vfo_0.extra.encr_key` | the name of the key of the channel, `null` off (the menu also sets `encrypted`) |
 
 linht-menu writes both (M17 SET, Encryption and Cipher keys). linht-m17
 reads them at each transmission and each received call.
