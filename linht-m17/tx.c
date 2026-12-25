@@ -60,6 +60,10 @@ int m17_tx_stream(struct m17_tx *tx, const lsf_t *lsf, const uint8_t meta[][14],
         tx->lsf.type[0] &= (uint8_t)~(M17_TYPE_SIGNED >> 8);
     if (tx->sign)
         m17sig_init(&tx->sig);
+    if (tx->enc.on) { /* META is the nonce (AES) or unused: it stays */
+        tx->meta_n = 0;
+        m17_crypt_start(&tx->enc, tx->lsf.meta);
+    }
     update_LSF_CRC(&tx->lsf);
     tx->fn = 0;
     tx->lich_cnt = 0;
@@ -69,8 +73,16 @@ int m17_tx_stream(struct m17_tx *tx, const lsf_t *lsf, const uint8_t meta[][14],
     return (int)cnt + SYM_PER_FRA;
 }
 
+void m17_tx_crypt(struct m17_tx *tx, const struct m17_key *k)
+{
+    if (!k || !m17_crypt_key(&tx->enc, k))
+        m17_crypt_clear(&tx->enc);
+}
+
 void m17_tx_meta(struct m17_tx *tx, const uint8_t meta[14])
 {
+    if (tx->enc.on) /* the META holds the nonce */
+        return;
     memcpy(tx->meta_next, meta, 14);
     memcpy(tx->meta[0], meta, 14); /* it replaces the blocks */
     tx->meta_n = 1;
@@ -131,10 +143,14 @@ int m17_tx_frame(struct m17_tx *tx, const uint8_t c2[16], bool last, float *sym)
     /* signed: the EOT bit goes on the last signature frame instead */
     uint16_t fn = last && !tx->sign ? (tx->fn | 0x8000) : tx->fn;
     int n = SYM_PER_FRA;
+    uint8_t pld[16];
 
-    str_frame(tx, c2, fn, sym);
+    /* encrypted: the hash is of the payload as sent (spec, Digital Signatures) */
+    memcpy(pld, c2, 16);
+    m17_crypt_frame(&tx->enc, fn, pld);
+    str_frame(tx, pld, fn, sym);
     if (tx->sign)
-        m17sig_frame(&tx->sig, fn, c2);
+        m17sig_frame(&tx->sig, fn, pld);
     tx->fn = (tx->fn + 1) & 0x7FFF;
     if (last && tx->sign)
         n += sign_tail(tx, sym + n);

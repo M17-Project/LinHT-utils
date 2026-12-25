@@ -106,6 +106,27 @@ static bool lsf_crc_ok(const lsf_t *l)
     return LSF_CRC(l) == (uint16_t)(l->crc[0] << 8 | l->crc[1]);
 }
 
+/* encrypted: the key, if one fits the TYPE (kind and length) */
+static void crypt_start(struct m17_rx *rx, const lsf_t *l)
+{
+    unsigned et = (l->type[1] >> 3) & 3, st = (l->type[1] >> 5) & 3;
+    struct m17_key k;
+
+    m17_crypt_clear(&rx->cry);
+    rx->crypt = 0;
+    if (et == 0)
+        return;
+    rx->crypt = -1;
+    if ((et == 1 || et == 2) && rx->cb.key && rx->cb.key(rx->user, &k) &&
+        k.aes == (et == 2) && mk_subtype(&k) == (int)st && m17_crypt_key(&rx->cry, &k)) {
+        m17_crypt_start(&rx->cry, l->meta); /* AES: the nonce */
+        rx->crypt = 1;
+    }
+    memset(&k, 0, sizeof(k));
+    say("M17_DEC", "%s stream: %s", et == 2 ? "AES" : et == 1 ? "scrambled" : "encrypted",
+        rx->crypt > 0 ? "decrypted with the key of the channel" : "no fitting key, muted");
+}
+
 static void call_start(struct m17_rx *rx, const lsf_t *l, const char *how, bool late)
 {
     char s[128];
@@ -123,6 +144,7 @@ static void call_start(struct m17_rx *rx, const lsf_t *l, const char *how, bool 
     rx->sig_have = 0;
     if (rx->sig_on)
         m17sig_init(&rx->sig);
+    crypt_start(rx, l);
     rx->cb.fields(rx->user, l, NULL);
     if (rx->cb.call)
         rx->cb.call(rx->user, l, 0);
@@ -239,6 +261,8 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
                     say("M17_DEC", "LSF changed: %s", s);
                 }
                 rx->lsf = rx->lich; /* a new META */
+                if ((rx->lsf.type[1] >> 3) & 3) /* another nonce or call */
+                    crypt_start(rx, &rx->lsf);
                 rx->cb.fields(rx->user, &rx->lsf, NULL);
             }
             if (rx->cb.meta)
@@ -248,8 +272,7 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
     rx->next_fn = ((ok ? fn : rx->next_fn) + 1) & 0x7FFF;
 
     if (rx->call) {
-        uint16_t type = (uint16_t)(rx->lsf.type[0] << 8 | rx->lsf.type[1]);
-        bool good = ok && !((type >> 3) & 3); /* no keys here */
+        bool good = ok && rx->crypt >= 0; /* encrypted: only with the key */
 
         uint16_t fm = fn & 0x7FFF;
 
@@ -279,8 +302,10 @@ static bool on_str(struct m17_rx *rx, const float *sym, bool acq)
             if (fm != rx->sig_next || !ok)
                 rx->sig_bad = true;
             rx->sig_next = (fm + 1) & 0x7FFF;
-            m17sig_frame(&rx->sig, fn, data);
+            m17sig_frame(&rx->sig, fn, data); /* of the payload as sent */
         }
+        if (good && rx->crypt > 0)
+            m17_crypt_frame(&rx->cry, fn, data);
         rx->cb.voice(rx->user, data, good);
         if (ok && (fn & 0x8000)) /* not on noise, in a fade the call goes on */
             call_end(rx);

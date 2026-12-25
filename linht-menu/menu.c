@@ -64,6 +64,7 @@
 #include "lcd_backlight.h"
 #include "../linht-cal/caltab.h"
 #include "../linht-tetra/tetra_keys.h"
+#include "../linht-m17/m17_keys.h"
 #include "spectrum.h"
 #include "sats.h"
 #include "fart.h"
@@ -1216,6 +1217,7 @@ static struct {
     char heard[10], to[10];  /* the last call */
     int heard_can;
     unsigned type;           /* TYPE of its Link Setup Data */
+    int dec;                 /* encrypted: 1 decrypted, -1 no fitting key, 0 clear */
     char meta[8];            /* kind of its META (linht-m17 "META ..."), empty: none yet */
     char mtext[64];          /* text: the text, raw: the bytes */
     char cf1[10], cf2[10];   /* ecd: who talks, and the reflector if there is one */
@@ -1232,6 +1234,7 @@ static struct {
 } tt = { .in = -1, .out = -1 };
 
 static void say(const char *s);
+static const char *mset_enc(void); /* M17 SET, Encryption: the key name, "" off */
 /* something changed: the next frame is drawn at once (else once a second) */
 static bool need_draw = true;
 
@@ -1973,6 +1976,8 @@ static void m17_line(char *l)
     } else if (!strncmp(l, "TX off", 6) || !strncmp(l, "RX ", 3)) {
         tt.tx = false;
     } else if (sscanf(l, "CALL %15s > %15s CAN %d TYPE %x", a, b, &can, &type) >= 3) {
+        const char *d = strstr(l, " DEC ");
+        tt.dec = d ? atoi(d + 5) : 0;
         m17_call(tt.heard, a);
         m17_call(tt.to, b);
         tt.heard_can = can;
@@ -2252,7 +2257,7 @@ static void tetra_stop(void)
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_MVIA, S_FSET, S_REMOTE,
-              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET, S_TKEYS, S_TKEY, S_TCWARN };
+              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET, S_TKEYS, S_TKEY, S_TCWARN, S_MKEYS, S_MKEY };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -5943,8 +5948,8 @@ static void draw_lsd(void)
     kv(0, false, "Source", tt.call ? C_OK : C_VAL, "%s", m17_show(tt.heard));
     kv(1, false, "Dest", C_VAL, "%s", m17_show(tt.to));
     kv(2, false, "Type", C_VAL, "%04X  CAN %d", tt.type, tt.heard_can);
-    kv(3, false, "Payload", e ? C_WARN : C_VAL, "%s%s%s%s", data[tt.type >> 1 & 3], e ? ", " : "", enc[e],
-       tt.type & 0x800 ? ", signed" : "");
+    kv(3, false, "Payload", e ? (tt.dec > 0 ? C_OK : C_WARN) : C_VAL, "%s%s%s%s%s", data[tt.type >> 1 & 3],
+       e ? ", " : "", enc[e], e ? (tt.dec > 0 ? " ok" : " no key") : "", tt.type & 0x800 ? ", signed" : "");
     if (!strcmp(tt.meta, "ecd")) {
         kv(4, false, "META", C_DIM, "ext. callsign data");
         kv(5, false, "Talker", C_OK, "%s", tt.cf1[0] ? m17_show(tt.cf1) : "--");
@@ -6064,7 +6069,11 @@ static void draw_rx(void)
                 draw_lsd_short();
             } else {
                 kv(5, false, "Heard", C_VAL, "%s", m17_show(m17_talker()));
-                kv(6, false, "To", C_VAL, "%s  CAN %d", tt.to, tt.heard_can);
+                if (tt.type >> 3 & 3) /* encrypted: decrypted or not */
+                    kv(6, false, "To", tt.dec > 0 ? C_OK : C_WARN, "%s  %s", tt.to,
+                       tt.dec > 0 ? "decrypted" : "encrypted");
+                else
+                    kv(6, false, "To", C_VAL, "%s  CAN %d", tt.to, tt.heard_can);
             }
             if (tt.call)
                 snprintf(a, sizeof(a), "now");
@@ -6093,8 +6102,13 @@ static void draw_rx(void)
         if (tt.info[3][0])
             info_line(14 + 12 * 7);
         if (tt.tx) {
+            char b[32];
             rect(0, 116, W, 12, C_BAD);
-            text(2, 116, C_TXT, "TX");
+            if (mset_enc()[0]) /* M17 SET, Encryption */
+                snprintf(b, sizeof(b), "TX encrypted, %s", mset_enc());
+            else
+                snprintf(b, sizeof(b), "TX");
+            text(2, 116, C_TXT, b);
             return;
         }
     } else if (is_tetra(st.mode)) {
@@ -6253,7 +6267,7 @@ static int yaml_set_vfo0(const char *key, const char *value)
 }
 
 /* M17 settings: CAN, destination, META, its text, saved on ESC */
-enum { MS_CAN, MS_DST, MS_META, MS_TEXT, MS_TXP, MS_NR, MS_FARGAN, MS_SIGN, MS_KEY, MS_N };
+enum { MS_CAN, MS_DST, MS_META, MS_TEXT, MS_TXP, MS_NR, MS_FARGAN, MS_ENC, MS_CKEYS, MS_SIGN, MS_KEY, MS_N };
 #define MS_ROWS 7 /* seen at a time, the line below them is a hint */
 static const char *const meta_kind[3] = { "NONE", "TEXT", "GNSS" };
 #define M17_META_MAX 52
@@ -6264,9 +6278,15 @@ static struct {
     bool fargan;   /* settings.m17.fargan: the neural voice */
     char fp[20];   /* the start of the own public key, empty: no key */
     double armed;  /* New key: the first ENT, the second within 3 s */
+    char enc[MK_NAME + 1]; /* channels.vfo_0.extra.key: the encryption key, empty off */
 } mset;
+static const char *mset_enc(void)
+{
+    return mset.enc;
+}
+
 static sms_edit_t medit;
-static enum { ME_DST, ME_TEXT, ME_TO, ME_QTH, ME_CALL } medit_for;
+static enum { ME_DST, ME_TEXT, ME_TO, ME_QTH, ME_CALL, ME_KNAME } medit_for;
 static char m17_to[10]; /* destination of the SMS being sent */
 
 static void call_edit(void)
@@ -6301,6 +6321,9 @@ static void mset_load(void)
             if (!strcasecmp(v, meta_kind[i]))
                 mset.meta = i;
     mset.sign = x && yaml_first(x, "signed", v, sizeof(v)) && !strcmp(v, "true");
+    mset.enc[0] = '\0';
+    if (x && yaml_first(x, "key", v, sizeof(v)) && mk_name_ok(v))
+        snprintf(mset.enc, sizeof(mset.enc), "%s", v);
     free(x);
     x = t ? yaml_block(t, "m17") : NULL;
     mset.fargan = x && yaml_first(x, "fargan", v, sizeof(v)) && !strcmp(v, "true");
@@ -6525,13 +6548,19 @@ static void tset_open(void)
     scr = S_TSET;
 }
 
-/* TX cipher on: a warning to confirm, each time */
+/* encryption on (TETRA SET TX cipher, M17 SET Encryption): a warning to
+ * confirm, each time */
+static bool cw_m17;              /* for M17 SET, else TETRA SET */
+static char cw_name[MK_NAME + 1]; /* M17: the key */
+
 static void keys_tcwarn(enum key k)
 {
-    if (k == K_ENT)
+    if (k == K_ENT && cw_m17)
+        snprintf(mset.enc, sizeof(mset.enc), "%s", cw_name);
+    else if (k == K_ENT)
         cfg.tetra_sck = tset.pend;
     if (k == K_ENT || k == K_ESC)
-        scr = S_TSET;
+        scr = cw_m17 ? S_MSET : S_TSET;
 }
 
 static void draw_tcwarn(void)
@@ -6546,7 +6575,7 @@ static void draw_tcwarn(void)
         "checking the local rules.",
     };
 
-    header("TX CIPHER");
+    header(cw_m17 ? "ENCRYPTION" : "TX CIPHER");
     for (int i = 0; i < 7; i++)
         text(2, 14 + 12 * i + (i >= 5 ? 6 : 0), i >= 5 ? C_TXT : C_WARN, l[i]);
     footer("ENT I understand  ESC no", NULL);
@@ -6570,6 +6599,7 @@ static void keys_tset(enum key k)
         int x = txc_step(cfg.tetra_sck, k == K_RIGHT ? 1 : -1);
         if (x && !cfg.tetra_sck) { /* off to on: the warning first */
             tset.pend = x;
+            cw_m17 = false;
             scr = S_TCWARN;
         } else {
             cfg.tetra_sck = x;
@@ -6919,6 +6949,231 @@ static void draw_tkey(void)
     }
 }
 
+/* ---- M17 SET, Cipher keys: the list and the editor (m17_keys.h) -----------
+ * Named AES keys (128, 192, 256 bits) and scrambler seeds (8, 16, 24 bits).
+ * M17 SET, Encryption picks the one of the channel, for RX and TX:
+ * linht-m17 reads it at each call and transmission. The list shows only
+ * the first digits of a key. */
+static struct {
+    struct m17_key k[MK_MAX];
+    int n, sel, armed; /* armed: the key P1 deletes at its second press, -1 none */
+} mkl;
+
+static struct {
+    struct m17_key k;
+    int idx; /* in mkl, -1 a new key */
+    int sel;
+    char old[MK_NAME + 1]; /* the name it had */
+    char hex[65];
+} mke;
+
+enum { MKE_NAME, MKE_KIND, MKE_KEY, MKE_N };
+static const struct { bool aes; int bits; const char *name; } mk_kinds[6] = {
+    { true, 128, "AES-128" }, { true, 192, "AES-192" }, { true, 256, "AES-256" },
+    { false, 8, "Scrambler 8" }, { false, 16, "Scrambler 16" }, { false, 24, "Scrambler 24" },
+};
+
+static int mk_kind(const struct m17_key *k)
+{
+    for (int i = 0; i < 6; i++)
+        if (mk_kinds[i].aes == k->aes && mk_kinds[i].bits == k->bits)
+            return i;
+    return 2;
+}
+
+/* M17 SET, Encryption: the next key name of the file up or down, "" off */
+static void mkey_step(const char *cur, int dir, char out[MK_NAME + 1])
+{
+    struct m17_key k[MK_MAX];
+    int n = mk_load(M17_KEYS_FILE, k, MK_MAX), i = -1;
+
+    for (int j = 0; j < n; j++)
+        if (!strcmp(k[j].name, cur))
+            i = j;
+    /* off is before the first and after the last */
+    i = (i + 1 + (dir > 0 ? 1 : n)) % (n + 1) - 1;
+    snprintf(out, MK_NAME + 1, "%s", i >= 0 ? k[i].name : "");
+    memset(k, 0, sizeof(k));
+}
+
+static void mkeys_open(void)
+{
+    mkl.n = mk_load(M17_KEYS_FILE, mkl.k, MK_MAX);
+    mkl.sel = 0;
+    mkl.armed = -1;
+    scr = S_MKEYS;
+}
+
+static bool mkeys_save(void)
+{
+    bool ok = mk_save(M17_KEYS_FILE, mkl.k, mkl.n);
+    say(ok ? "saved" : "saving failed");
+    return ok;
+}
+
+static void mkey_open(int idx)
+{
+    memset(&mke, 0, sizeof(mke));
+    mke.idx = idx;
+    if (idx >= 0) {
+        mke.k = mkl.k[idx];
+        mk_to_hex(&mke.k, mke.hex);
+        snprintf(mke.old, sizeof(mke.old), "%s", mke.k.name);
+    } else {
+        mke.k.aes = true;
+        mke.k.bits = 256;
+    }
+    scr = S_MKEY;
+}
+
+/* the name typed in KEY NAME: false (and why) if it cannot be one */
+static bool mkey_name(char *t)
+{
+    for (char *c = t; *c; c++)
+        if (*c == ' ')
+            *c = '_';
+    if (!mk_name_ok(t)) {
+        say("1-12 of A-Z 0-9 - _");
+        return false;
+    }
+    for (int i = 0; i < mkl.n; i++)
+        if (i != mke.idx && !strcmp(mkl.k[i].name, t)) {
+            say("that name is taken");
+            return false;
+        }
+    snprintf(mke.k.name, sizeof(mke.k.name), "%s", t);
+    return true;
+}
+
+static void keys_mkeys(enum key k)
+{
+    if (k == K_UP || k == K_DOWN) {
+        mkl.sel = (mkl.sel + (k == K_UP ? mkl.n : 1)) % (mkl.n + 1);
+        mkl.armed = -1;
+    } else if (k == K_ENT) {
+        mkey_open(mkl.sel < mkl.n ? mkl.sel : -1);
+    } else if (k == K_LEFT && mkl.sel < mkl.n) {
+        if (mkl.armed != mkl.sel) {
+            mkl.armed = mkl.sel;
+            say("P1 again: delete");
+            return;
+        }
+        if (!strcmp(mkl.k[mkl.sel].name, mset.enc))
+            mset.enc[0] = '\0'; /* it was the channel's: encryption off */
+        memmove(&mkl.k[mkl.sel], &mkl.k[mkl.sel + 1], (size_t)(mkl.n - mkl.sel - 1) * sizeof(mkl.k[0]));
+        memset(&mkl.k[--mkl.n], 0, sizeof(mkl.k[0]));
+        mkl.armed = -1;
+        if (mkl.sel > mkl.n)
+            mkl.sel = mkl.n;
+        mkeys_save();
+    } else if (k == K_ESC) {
+        memset(mkl.k, 0, sizeof(mkl.k));
+        scr = S_MSET;
+    }
+}
+
+static void draw_mkeys(void)
+{
+    int top = mkl.sel > 7 ? mkl.sel - 7 : 0;
+    char hex[65];
+
+    header("M17 KEYS");
+    for (int i = top; i <= mkl.n && i - top < 8; i++) {
+        bool sel = i == mkl.sel;
+        if (i == mkl.n) {
+            kv(i - top, sel, "+ new key", C_DIM, "%s", "");
+            break;
+        }
+        mk_to_hex(&mkl.k[i], hex);
+        kv(i - top, sel, mkl.k[i].name, mkl.armed == i ? C_WARN : C_VAL, "%s%d %.4s\u2026",
+           mkl.k[i].aes ? "AES" : "SCR", mkl.k[i].bits, hex);
+    }
+    memset(hex, 0, sizeof(hex));
+    footer(mkl.sel < mkl.n ? "ENT edit  P1 del  ESC back" : "ENT new key  ESC back", NULL);
+}
+
+static void keys_mkey(enum key k)
+{
+    size_t len = strlen(mke.hex), max = (size_t)mke.k.bits / 4;
+
+    if (k == K_UP || k == K_DOWN) {
+        mke.sel = (mke.sel + (k == K_UP ? MKE_N - 1 : 1)) % MKE_N;
+    } else if (mke.sel == MKE_NAME && k == K_ENT) {
+        sms_init_as(&medit, MK_NAME, true, mke.k.name);
+        medit_for = ME_KNAME;
+        scr = S_MEDIT;
+    } else if (mke.sel == MKE_KIND && (k == K_LEFT || k == K_RIGHT)) {
+        int i = (mk_kind(&mke.k) + (k == K_RIGHT ? 1 : 5)) % 6;
+        mke.k.aes = mk_kinds[i].aes;
+        mke.k.bits = mk_kinds[i].bits;
+        if (strlen(mke.hex) > (size_t)mke.k.bits / 4)
+            mke.hex[mke.k.bits / 4] = '\0';
+    } else if (mke.sel == MKE_KEY && k >= K_0 && k <= K_9 && len < max) {
+        mke.hex[len] = (char)('0' + (k - K_0));
+        mke.hex[len + 1] = '\0';
+    } else if (mke.sel == MKE_KEY && k == K_STAR && len) {
+        /* the last digit: 2 A B C 2, 3 D E F 3 */
+        static const char from[] = "2ABC3DEF", to[] = "ABC2DEF3";
+        const char *c = strchr(from, mke.hex[len - 1]);
+        if (c)
+            mke.hex[len - 1] = to[c - from];
+    } else if (mke.sel == MKE_KEY && k == K_LEFT && len) {
+        mke.hex[len - 1] = '\0';
+    } else if (k == K_ENT) {
+        struct m17_key t = mke.k;
+        char m[40];
+        if (!mk_name_ok(t.name)) {
+            say("give it a name");
+            mke.sel = MKE_NAME;
+            return;
+        }
+        if (!mk_from_hex(mke.hex, t.aes, t.bits, t.k)) {
+            snprintf(m, sizeof(m), "the key: %d hex digits%s", t.bits / 4, t.aes ? "" : ", not 0");
+            say(m);
+            mke.sel = MKE_KEY;
+            return;
+        }
+        if (mke.idx < 0 && mkl.n >= MK_MAX) {
+            say("the list is full");
+            return;
+        }
+        if (mke.idx < 0) {
+            mke.idx = mkl.n++;
+            mkl.sel = mke.idx;
+        }
+        mkl.k[mke.idx] = t;
+        if (mke.old[0] && !strcmp(mke.old, mset.enc)) /* renamed: the channel follows */
+            snprintf(mset.enc, sizeof(mset.enc), "%s", t.name);
+        memset(&t, 0, sizeof(t));
+        memset(&mke, 0, sizeof(mke));
+        mkeys_save();
+        scr = S_MKEYS;
+    } else if (k == K_ESC) {
+        memset(&mke, 0, sizeof(mke));
+        scr = S_MKEYS;
+    }
+}
+
+static void draw_mkey(void)
+{
+    int bits = mke.k.bits, n = (int)strlen(mke.hex);
+    char b[32];
+
+    header(mke.idx < 0 ? "NEW M17 KEY" : "EDIT M17 KEY");
+    kv(0, mke.sel == MKE_NAME, "Name", mke.k.name[0] ? C_VAL : C_WARN, "%s", mke.k.name[0] ? mke.k.name : "ENT");
+    kv(1, mke.sel == MKE_KIND, "Kind", C_VAL, "\u25c0 %s \u25b6", mk_kinds[mk_kind(&mke.k)].name);
+    kv(2, mke.sel == MKE_KEY, "Key", n == bits / 4 ? C_VAL : C_WARN, "%d/%d%s", n, bits / 4,
+       mke.sel == MKE_KEY ? "_" : "");
+    /* up to 64 digits: 24 a line below */
+    for (int l = 0; l * 24 < n || (l == 0 && n == 0); l++) {
+        snprintf(b, sizeof(b), "%.24s", mke.hex + l * 24);
+        text(2, 14 + 12 * (3 + l), mke.sel == MKE_KEY ? C_TXT : C_DIM, n ? b : "--");
+    }
+    memset(b, 0, sizeof(b));
+    footer(mke.sel == MKE_KIND ? AR_LR " change  ENT save" : mke.sel == MKE_KEY ? "0-9  * A-F  P1 del  ENT save" :
+           "ENT name  ESC back", NULL);
+}
+
 /* the own public key (linht-m17 -k or -K: "CALL X||Y"), its start in fp */
 static bool mset_key(const char *opt)
 {
@@ -6964,6 +7219,8 @@ static void mset_save(void)
     ok &= yaml_set_vfo0("meta", v) == 0;
     ok &= nr_save() >= 0;
     ok &= yaml_set_vfo0("signed", mset.sign ? "true" : "false") == 0;
+    snprintf(v, sizeof(v), "\"%s\"", mset.enc); /* encryption, "": off */
+    ok &= yaml_set_vfo0("key", v) == 0;
     ok &= yaml_set_sub("m17", "fargan", mset.fargan ? "true" : "false",
                        "#neural voice (FARGAN) for received speech, 16 kHz, about half a CPU core") == 0;
     if (ok)
@@ -7002,6 +7259,18 @@ static void keys_mset(enum key k)
         nr_step(M_M17, 1);
     } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_FARGAN) {
         mset.fargan = !mset.fargan;
+    } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_ENC) {
+        char x[MK_NAME + 1];
+        mkey_step(mset.enc, k == K_RIGHT ? 1 : -1, x);
+        if (x[0] && !mset.enc[0]) { /* off to on: the warning first */
+            snprintf(cw_name, sizeof(cw_name), "%s", x);
+            cw_m17 = true;
+            scr = S_TCWARN;
+        } else {
+            snprintf(mset.enc, sizeof(mset.enc), "%s", x);
+        }
+    } else if (k == K_ENT && mset.sel == MS_CKEYS) {
+        mkeys_open();
     } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_CAN) {
         mset.can = (mset.can + (k == K_RIGHT ? 1 : 15)) % 16;
     } else if ((k == K_LEFT || k == K_RIGHT) && mset.sel == MS_META) {
@@ -7042,12 +7311,25 @@ static void draw_mset(void)
     }
     ms_row(MS_NR, "Noise red.", cfg.nr[NRG_M17] ? C_OK : C_VAL, "\u25c0 %s \u25b6", nr_name(M_M17));
     ms_row(MS_FARGAN, "FARGAN", mset.fargan ? C_OK : C_VAL, "\u25c0 %s \u25b6", mset.fargan ? "on" : "off");
+    {
+        struct m17_key ek;
+        bool have = mset.enc[0] && mk_find(M17_KEYS_FILE, mset.enc, &ek);
+        memset(&ek, 0, sizeof(ek));
+        ms_row(MS_ENC, "Encryption", !mset.enc[0] ? C_DIM : have ? C_WARN : C_BAD, "\u25c0 %s%s \u25b6",
+               mset.enc[0] ? mset.enc : "off", mset.enc[0] && !have ? "?" : "");
+        struct m17_key kk[MK_MAX];
+        int n = mk_load(M17_KEYS_FILE, kk, MK_MAX);
+        memset(kk, 0, sizeof(kk));
+        ms_row(MS_CKEYS, "Cipher keys", n ? C_VAL : C_DIM, n ? "%d" : "none", n);
+    }
     ms_row(MS_SIGN, "Signing", mset.sign ? C_OK : C_VAL, "\u25c0 %s \u25b6", mset.sign ? "on" : "off");
     ms_row(MS_KEY, "New key", mset.fp[0] ? C_VAL : C_WARN, "%s", mset.fp[0] ? "ENT" : "none yet");
     if (mset.sel == MS_NR) {
         text(2, 14 + 12 * 7, C_DIM, "Microphone, next PTT");
     } else if (mset.sel == MS_FARGAN) {
         text(2, 14 + 12 * 7, C_DIM, "Neural voice, for RX");
+    } else if (mset.sel == MS_ENC || mset.sel == MS_CKEYS) {
+        text(2, 14 + 12 * 7, C_DIM, "RX+TX, no META, SMS clear");
     } else if (mset.sel >= MS_SIGN) {
         char b[32];
         snprintf(b, sizeof(b), mset.fp[0] ? "Key %s.." : "No key: New key", mset.fp);
@@ -7056,6 +7338,7 @@ static void draw_mset(void)
         text(2, 14 + 12 * 7, C_DIM, mset.meta == 2 ? "GNSS: position, live" : "TEXT: up to 52 characters");
     }
     footer(mset.sel == MS_DST || mset.sel == MS_TEXT ? "ENT edit  ESC save" :
+           mset.sel == MS_CKEYS ? "ENT open  ESC save" :
            mset.sel == MS_KEY ? "ENT twice: key  ESC save" : AR_LR " change  ESC save", NULL);
 }
 
@@ -7076,7 +7359,7 @@ static void keys_medit(enum key k)
         return;
     }
     if (k == K_ESC) { /* not taken */
-        scr = medit_for == ME_TO ? S_TSEND :
+        scr = medit_for == ME_TO ? S_TSEND : medit_for == ME_KNAME ? S_MKEY :
               medit_for == ME_QTH || medit_for == ME_CALL ? S_SETUP : S_MSET;
         return;
     }
@@ -7106,6 +7389,12 @@ static void keys_medit(enum key k)
         scr = S_SETUP;
         return;
     }
+    if (medit_for == ME_KNAME) {
+        if (!mkey_name(medit.text))
+            return;
+        scr = S_MKEY;
+        return;
+    }
     if (medit_for != ME_TEXT && !sms_call_valid(medit.text)) {
         say("not an M17 address");
         return;
@@ -7124,9 +7413,9 @@ static void draw_medit(void)
     char v[SMS_MAX + SMS_WORD_MAX + 1], n[16];
 
     header(medit_for == ME_TEXT ? "META TEXT" : medit_for == ME_QTH ? "QTH LOC" :
-           medit_for == ME_CALL ? "CALLSIGN" : "M17 ADDR");
+           medit_for == ME_CALL ? "CALLSIGN" : medit_for == ME_KNAME ? "KEY NAME" : "M17 ADDR");
     snprintf(n, sizeof(n), "%d/%d", (int)strlen(medit.text),
-             medit_for == ME_TEXT ? M17_META_MAX : medit_for == ME_QTH ? 8 : 9);
+             medit_for == ME_TEXT ? M17_META_MAX : medit_for == ME_QTH ? 8 : medit_for == ME_KNAME ? MK_NAME : 9);
     text(2, 14, C_OK, sms_mode_name(&medit));
     rtext(158, 14, C_DIM, n);
     sms_view(&medit, v, sizeof(v));
@@ -7749,6 +8038,7 @@ int main(void)
     /* a crash while TETRA, FM or SSB ran leaves the proxy stopped */
     system("systemctl --no-block start linht-zmq-proxy.service");
     load_settings();
+    mset_load(); /* M17 SET, Encryption: for the TX bar */
     if ((cfg.rtc_xt > 0 && !rtc_set_xt(cfg.rtc_xt)) || (!isnan(cfg.cpu_ppm) && !clock_set_rate(cfg.cpu_ppm)))
         fprintf(stderr, "linht-menu: the clock's correction cannot be set\n");
     mkdir(RING_DIR, 0755); /* for the file manager of linht-web */
@@ -7846,6 +8136,8 @@ int main(void)
             case S_TKEYS: keys_tkeys(k); break;
             case S_TKEY: keys_tkey(k); break;
             case S_TCWARN: keys_tcwarn(k); break;
+            case S_MKEYS: keys_mkeys(k); break;
+            case S_MKEY: keys_mkey(k); break;
             case S_MSET: keys_mset(k); break;
             case S_SATS: keys_sats(k); break;
             case S_CAL: keys_cal(k); break;
@@ -7992,6 +8284,8 @@ int main(void)
         case S_TKEYS: draw_tkeys(); break;
         case S_TKEY: draw_tkey(); break;
         case S_TCWARN: draw_tcwarn(); break;
+        case S_MKEYS: draw_mkeys(); break;
+        case S_MKEY: draw_mkey(); break;
         case S_MSET: draw_mset(); break;
         case S_SATS: draw_sats(); break;
         case S_CAL: draw_cal(); break;

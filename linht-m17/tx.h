@@ -9,6 +9,7 @@
 #include <m17.h>
 
 #include "dsp.h"
+#include "m17crypt.h"
 #include "m17sig.h"
 
 #define TX_RATE 125000
@@ -43,6 +44,10 @@ struct m17_tx {
     uint8_t signer[6];  /* the Signer Callsign of the Authentication Frame */
     bool sign;          /* this stream */
     m17sig_ctx_t sig;   /* holds pointers into itself: struct m17_tx stays put */
+
+    /* encryption (M17 spec, Encryption Types): the payload of the voice
+     * frames, AES with the nonce in META. m17_tx_crypt() before the stream */
+    struct m17_crypt enc;
 };
 
 int m17_tx_init(struct m17_tx *tx, float complex dc);
@@ -56,6 +61,9 @@ int m17_tx_stream(struct m17_tx *tx, const lsf_t *lsf, const uint8_t meta[][14],
  * NULL: none (an LSF with the Signed Stream bit then goes out unsigned).
  * Returns -1 when the callsign cannot be encoded. */
 int m17_tx_key(struct m17_tx *tx, const uint8_t key[32], const char *signer);
+/* the key of the next streams, NULL: in clear. The caller puts the TYPE
+ * bits (m17_crypt_type()) and, AES, the nonce as the META into the LSF */
+void m17_tx_crypt(struct m17_tx *tx, const struct m17_key *k);
 /* the stream must end with the next frame (signed: the FN limit) */
 bool m17_tx_full(const struct m17_tx *tx);
 /* a new single META (GNSS) from the next superframe on */

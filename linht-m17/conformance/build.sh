@@ -9,7 +9,8 @@ L=$(realpath "$1")
 cd "$(dirname "$0")"
 mkdir -p build
 ${CC:-gcc} -O2 -g -fPIC -shared -std=gnu11 -Wall -Wextra $CFLAGS \
-    -I"$L/include" -I../micro-ecc -I../sha-2 \
-    shim.c ../rx.c ../tx.c ../dsp.c ../m17sig.c ../sha-2/sha-256.c ../micro-ecc/uECC.c \
+    -I"$L/include" -I../micro-ecc -I../sha-2 -I../tinier-aes \
+    shim.c ../rx.c ../tx.c ../dsp.c ../m17sig.c ../m17crypt.c ../sha-2/sha-256.c ../micro-ecc/uECC.c \
+    ../tinier-aes/aes.c -lpthread \
     -Wl,-Bsymbolic -Wl,--whole-archive "$L/lib/libm17.a" -Wl,--no-whole-archive -lm \
     -o build/linht-m17-test.so

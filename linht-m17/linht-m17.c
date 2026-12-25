@@ -18,6 +18,15 @@
  * META is renewed during the transmission, once a second, from the next
  * superframe on.
  *
+ * Encryption (M17 spec, Encryption Types): channels.vfo_0.extra.key names
+ * a key of /var/lib/linht/m17-cipher-keys (m17_keys.h), AES or the scrambler, for
+ * the voice streams sent and received. Then there is no META TEXT or GNSS
+ * (the META holds the AES nonce), and SMS stay clear: M17 has no packet
+ * encryption. A named key that is not there: nothing is transmitted.
+ * Encrypted transmissions may be illegal where you are, for example on the
+ * amateur radio bands of many countries: the user is responsible for
+ * checking the local rules.
+ *
  *   linht-m17 [-o DC] [-S SRC] [-D DST] [-C CAN] [-a AUDIO] [-v]
  *   linht-m17 -r IQ.raw [-w AUDIO.s16]      decode a recording, no radio
  */
@@ -48,6 +57,8 @@
 #include "../nr/nr.h"
 #include "rx.h"
 #include "sign.h"
+#include "m17_keys.h"
+#include <sys/random.h>
 #include "tx.h"
 #include "../rxagc/rx_agc.h"
 #include "../rxagc/rx_meter.h"
@@ -262,7 +273,20 @@ struct tx_setup {
     lsf_t lsf;
     uint8_t meta[META_BLOCKS][14];
     int meta_n, kind;
+    bool refuse; /* encryption asked for, but no key (or no random nonce) */
+    char why[48];
 };
+
+/* the key of channels.vfo_0.extra.key: 1 found, 0 no key named, -1 named
+ * but not in the key file */
+static int vfo_key(struct m17_key *k)
+{
+    char v[MK_NAME + 8];
+
+    if (!yaml_get("channels.vfo_0.extra.key", v, sizeof(v)) || !v[0])
+        return 0;
+    return mk_find(M17_KEYS_FILE, v, k) ? 1 : -1;
+}
 
 /* the station's callsign: settings: callsign, else the M17 source older
  * settings files have, else -S */
@@ -330,6 +354,46 @@ static void setup(struct tx_setup *s, bool stream)
     }
     type = stream ? M17_TYPE_STREAM | M17_TYPE_VOICE : M17_TYPE_PACKET;
     type |= M17_TYPE_CAN(can);
+    /* encrypted voice: the META is the nonce (AES) or empty (scrambler) */
+    m17_tx_crypt(&tx, NULL);
+    if (stream) {
+        struct m17_key k;
+        int r = vfo_key(&k);
+
+        if (r < 0) {
+            s->refuse = true;
+            snprintf(s->why, sizeof(s->why), "no such key in " M17_KEYS_FILE);
+        } else if (r > 0) {
+            m17_tx_crypt(&tx, &k);
+            if (!tx.enc.on) {
+                s->refuse = true;
+                snprintf(s->why, sizeof(s->why), "a wrong key");
+            }
+            kind = s->kind = META_NONE;
+            s->meta_n = 0;
+            memset(s->meta, 0, sizeof(s->meta));
+            if (tx.enc.on && k.aes) {
+                uint8_t rnd[10];
+                lsf_t n;
+
+                /* 32-bit time since 2020, 80 random bits, new each stream */
+                if (getrandom(rnd, sizeof(rnd), 0) != (ssize_t)sizeof(rnd)) {
+                    s->refuse = true;
+                    snprintf(s->why, sizeof(s->why), "no random numbers for the nonce");
+                } else {
+                    memset(&n, 0, sizeof(n));
+                    set_LSF_meta_nonce(&n, time(NULL), rnd);
+                    memcpy(s->meta[0], n.meta, 14);
+                    s->meta_n = 1;
+                }
+                memset(rnd, 0, sizeof(rnd));
+            }
+            type |= m17_crypt_type(&tx.enc);
+        }
+        memset(&k, 0, sizeof(k));
+        if (s->refuse)
+            m17_tx_crypt(&tx, NULL);
+    }
     if (stream && kind == META_GNSS)
         type |= M17_TYPE_META_POSITION;
     /* signed (channels.vfo_0.extra.signed: true) with the key of SIGN_KEY,
@@ -349,10 +413,11 @@ static void setup(struct tx_setup *s, bool stream)
     }
     s->lsf.type[0] = type >> 8;
     s->lsf.type[1] = type & 0xFF;
-    say("M17_ENC", "%s: %s -> %s, CAN %d, META %s%s%s", stream ? "TX start" : "SMS", src, dst,
+    say("M17_ENC", "%s: %s -> %s, CAN %d, META %s%s%s%s", stream ? "TX start" : "SMS", src, dst,
         can, kind == META_TEXT_KIND ? "TEXT" : kind == META_GNSS ? "GNSS" : "NONE",
         kind != META_NONE && !s->meta_n ? " (nothing yet)" : "",
-        type & M17_TYPE_SIGNED ? ", signed" : "");
+        type & M17_TYPE_SIGNED ? ", signed" : "",
+        tx.enc.on ? (tx.enc.aes ? ", AES" : ", scrambled") : "");
 }
 
 /* ---- speaker ------------------------------------------------------------- */
@@ -736,6 +801,10 @@ static void stream(void)
     int frames = 0;
 
     setup(&s, true);
+    if (s.refuse) {
+        say("M17_ENC", "TX refused: encryption, %s", s.why);
+        return;
+    }
     mic.n = mic.head = mic.dropped = 0;
     atomic_store(&mic_run, true);
     pthread_create(&mt, NULL, mic_thread, NULL);
@@ -924,6 +993,13 @@ static char *word(char *call)
     return call;
 }
 
+/* an encrypted call: the key of the channel */
+static bool on_key(void *user, struct m17_key *k)
+{
+    (void)user;
+    return vfo_key(k) > 0;
+}
+
 static void on_call(void *user, const lsf_t *l, int frames)
 {
     char src[10] = "", dst[10] = "", talker[10] = "";
@@ -946,8 +1022,9 @@ static void on_call(void *user, const lsf_t *l, int frames)
     if (((l->type[1] >> 3) & 15) == 2 << 2)
         decode_callsign_bytes(talker, l->meta);
     spk_talker(talker[0] ? talker : src);
-    ev("CALL %s > %s CAN %d TYPE %02X%02X", word(src), word(dst),
-       (l->type[0] << 8 | l->type[1]) >> 7 & 15, l->type[0], l->type[1]);
+    /* DEC: 1 decrypted, -1 encrypted without a fitting key, 0 clear */
+    ev("CALL %s > %s CAN %d TYPE %02X%02X DEC %d", word(src), word(dst),
+       (l->type[0] << 8 | l->type[1]) >> 7 & 15, l->type[0], l->type[1], rx.crypt);
 }
 
 /* what the META says, as one event, when it is new. The blocks of a longer
@@ -1349,6 +1426,12 @@ static void *radio_tx(void *arg)
     (void)arg;
     atomic_store(&beat_tx, now_s());
     setup(&s, job.stream);
+    if (s.refuse) { /* never in clear instead */
+        ev("ERR encryption: %s, nothing sent", s.why);
+        ev("TX off, frames 0 underruns 0 microphone dropped 0 FAILED");
+        atomic_store(&tx_run, false);
+        return NULL;
+    }
     if (!job.stream && job.dst[0] && encode_callsign_bytes(s.lsf.dst, job.dst))
         encode_callsign_bytes(s.lsf.dst, "@ALL");
     p = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 4096);
@@ -1869,7 +1952,7 @@ static void usage(const char *p)
 
 int main(int argc, char **argv)
 {
-    struct m17_rx_cb cb = { on_fields, on_voice, on_call, on_sig, on_meta };
+    struct m17_rx_cb cb = { on_fields, on_voice, on_call, on_sig, on_meta, on_key };
     const char *rec = NULL, *wav = NULL;
     bool fargan = false;
     pthread_t rt, st, tt;

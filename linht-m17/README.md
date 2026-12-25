@@ -54,7 +54,7 @@ stdin and reads one event a line on stdout.
 |---|---|
 | `RX m17 HZ` | receiving |
 | `STAT level DBFS`, `STAT tx S s` | once a second |
-| `CALL SRC > DST CAN N`, `END FRAMES` | a call starts, ends |
+| `CALL SRC > DST CAN N TYPE XXXX DEC D`, `END FRAMES` | a call starts (DEC: see Encryption), ends |
 | `TEXT SRC > DST TEXT` | an SMS came |
 | `SIG RESULT SIGNER DST TIME CHECK WARN` | the signature of a signed call, before its `END` |
 | `SET power W mixer DB scale S` | a new power level |
@@ -103,6 +103,44 @@ also during a call. It takes 8.8 ms of one Cortex-A55 for 20 ms of speech, only
 while there is speech, and is 10 ms later than Codec2. What is sent does not
 change. `settings: m17: audio_agc: false` switches the level control of the
 speech off, for both.
+
+## Encryption
+
+**Disclaimer: encrypted transmissions may be illegal where you are, for
+example on the amateur radio bands of many countries, and between
+countries (ITU Radio Regulations 25.2A). You are responsible for checking
+the local rules before you use this.**
+
+As in the M17 specification, section Encryption Types, and as gr-m17 does
+it: AES-CTR with a 128, 192 or 256-bit key, or the scrambler (an LFSR of 8,
+16 or 24 bits whose seed is the key). AES is tinier-aes (submodule, public
+domain, the commit gr-m17 uses), `m17crypt.c` has the scrambler.
+
+| File / setting | |
+|---|---|
+| `/var/lib/linht/m17-cipher-keys` | the keys, root only (0600): `aes256 NAME KEY` (64 hex digits, 48 for aes192, 32 for aes128) or `scr16 NAME SEED` (4 hex digits, 2 for scr8, 6 for scr24, not all zero), see `m17_keys.h` |
+| `channels.vfo_0.extra.key` | the name of the key of the channel, `""` off |
+
+linht-menu writes both (M17 SET, Encryption and Cipher keys). linht-m17
+reads them at each transmission and each received call.
+
+- Transmitting: the TYPE has the encryption type and subtype of the key,
+  the voice payload is encrypted. AES: the META is the nonce, 32 bits of
+  seconds since 2020 and 80 random bits (getrandom), new for each
+  transmission, the counter is the nonce and the FN without the end bit.
+  So there is no META text or GNSS. A signed stream is signed over the
+  encrypted payload, its Authentication and signature frames are not
+  encrypted. A key that is named but not in the file, or no random
+  numbers: `ERR encryption: ...`, nothing is sent (never in clear
+  instead).
+- Receiving: a stream of the same kind and length as the key of the
+  channel is decrypted, also on late entry (AES: the nonce from the LICH,
+  the scrambler from the seed advanced by 128 bits a frame). Otherwise its
+  voice stays muted. `CALL` ends with `DEC 1` (decrypted), `DEC -1`
+  (encrypted, no fitting key) or `DEC 0` (clear).
+- SMS stay clear: M17 has no packet mode encryption.
+- M17 has no key identifier: both stations need the same key set for the
+  channel.
 
 ## Stream signatures
 

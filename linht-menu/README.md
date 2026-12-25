@@ -64,6 +64,13 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
 - M17 SET: CAN, destination, META (none, text, GNSS), META text, TX
   power, FARGAN (the neural voice for received speech) on or off, signing
   on or off, New key (ENT twice: a new key replaces the one others trust).
+- M17 SET, Encryption and Cipher keys: named AES keys (128, 192, 256 bits)
+  and scrambler seeds (8, 16, 24 bits) in `/var/lib/linht/m17-cipher-keys`,
+  one of them for the channel (`channels.vfo_0.extra.key`), RX and TX.
+  Switching it on shows a warning to confirm, the TX bar says "TX
+  encrypted". No META then, SMS stay clear. **Encrypted transmissions may be
+  illegal where you are, for example on the amateur bands of many
+  countries: you are responsible for checking the local rules.**
 - TETRA SET: MCC, MNC, colour code, own ISSI (0: the DMR ID of Setup),
   group, TMO timeslot, TX power, noise reduction, the cipher keys for
   receiving (`/var/lib/linht/tetra-keys`) and TX cipher: DMO transmissions

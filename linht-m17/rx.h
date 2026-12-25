@@ -9,6 +9,7 @@
 #include <m17.h>
 
 #include "dsp.h"
+#include "m17crypt.h"
 #include "m17sig.h"
 
 #define RX_RATE 125000
@@ -42,6 +43,9 @@ struct m17_rx_cb {
      * and again from every complete LICH (6 frames), with the block of a
      * multi-block Text Data META that is its turn, may be NULL */
     void (*meta)(void *user, const lsf_t *lsf);
+    /* an encrypted call starts: the key to decrypt it with, false none.
+     * May be NULL: then encrypted voice stays muted */
+    bool (*key)(void *user, struct m17_key *k);
 };
 
 struct m17_rx {
@@ -90,6 +94,9 @@ struct m17_rx {
     uint8_t sig_have; /* bit 0 the Authentication Frame, 1..4 the signature */
     uint8_t sig_auth[M17SIG_PAYLOAD_LEN], sig_buf[M17SIG_SIG_LEN];
     m17sig_ctx_t sig; /* holds pointers into itself: struct m17_rx stays put */
+    /* an encrypted call: decrypted with the key of cb.key if it fits */
+    struct m17_crypt cry;
+    int crypt; /* 0 clear, 1 decrypted, -1 encrypted, no fitting key */
 };
 
 int m17_rx_init(struct m17_rx *rx, const struct m17_rx_cb *cb, void *user);
