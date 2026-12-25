@@ -17,3 +17,6 @@
 [submodule "doom/doomgeneric"]
 	path = doom/doomgeneric
 	url = https://github.com/ozkl/doomgeneric
+[submodule "linht-m17/tinier-aes"]
+	path = linht-m17/tinier-aes
+	url = https://github.com/lwvmobile/tinier-aes
