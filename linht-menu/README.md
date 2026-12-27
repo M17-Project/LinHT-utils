@@ -44,6 +44,7 @@ The header shows the satellite icon only when GNSS is on in Setup, and
 | M17 | `linht-m17 -R` | voice, SMS (`#`), stream signing |
 | TETRA DMO, TETRA TMO | `linht-tetra` | voice, SDS (`#`) |
 | RADE2 | `linht-rade` | RADE V2, the neural speech modem of FreeDV, shows the SNR and the frequency error of what it receives, `*` sets the power |
+| RS41 | `linht-sonde` | receives Vaisala RS41 radiosondes (weather balloons, 400 to 406 MHz), does not transmit: serial number, height with climb rate, distance, bearing and elevation from the own position (GNSS, else Setup's QTH), latitude and longitude |
 | DAPNET | `linht-analog -m dapnet` | receives the pages of the amateur paging network (POCSAG, 439.9875 MHz in most of Europe), does not transmit. Pages to the own RICs and to the chosen news rubrics go to MSG, the others are only counted |
 
 All of them open `hw:SX1255` themselves, so `linht-zmq-proxy` is stopped

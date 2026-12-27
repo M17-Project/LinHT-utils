@@ -12,7 +12,8 @@
 #define SYNC_MIN 0.75f /* normalised correlation that counts as the sync word */
 
 struct rs41_dem {
-    double fs, sps;
+    double fs, sps; /* after the decimation */
+    int dec, dpos;  /* decimation by dec after the channel filter */
     rs41_frame_cb cb;
     void *user;
     /* channel low pass */
@@ -28,7 +29,8 @@ struct rs41_dem {
     float *buf;
     long base, n;
     int len, cap;
-    float tmpl[SYNC_BITS];
+    float tmpl[SYNC_BITS], tmean, tvar; /* the sync word, its mean and spread */
+    int off[SYNC_BITS];                  /* its bits, samples before the last */
     /* the sync word: the best place near a hit, and the frame being read */
     float best;
     long best_at, best_dc_at;
@@ -46,16 +48,22 @@ struct rs41_dem *rs41_dem_new(double fs, rs41_frame_cb cb, void *user)
 {
     struct rs41_dem *d = calloc(1, sizeof(*d));
     double fc = 9000.0 / fs; /* cutoff: a sonde +-6 kHz off still passes */
+    /* down at the output rate's folding of the signal's edge (8.4 kHz) */
+    double stop = fs / (fs >= 48000 ? (int)(fs / 24000) : 1) - 8400;
 
     if (!d)
         return NULL;
-    d->fs = fs;
-    d->sps = fs / RS41_BAUD;
+    /* the channel filter keeps +-9 kHz (a sonde 6 kHz off with its 2.4 kHz
+     * deviation), so about 25 kS/s are enough after it: it is computed for
+     * those samples only, and all that follows runs at that rate */
+    d->dec = fs >= 48000 ? (int)(fs / 24000) : 1;
+    d->fs = fs / d->dec;
+    d->sps = d->fs / RS41_BAUD;
     d->cb = cb;
     d->user = user;
-    d->ntap = ((int)(8 * fs / 10000)) | 1;
+    d->ntap = ((int)(3.3 * fs / (stop - 9000))) | 1; /* Hamming: 3.3 / transition */
     d->taps = calloc((size_t)d->ntap, sizeof(*d->taps));
-    d->hist = calloc((size_t)d->ntap, sizeof(*d->hist));
+    d->hist = calloc(2 * (size_t)d->ntap, sizeof(*d->hist)); /* twice: no wrap-around */
     d->malen = (int)lround(d->sps);
     d->ma = calloc((size_t)d->malen, sizeof(*d->ma));
     d->cap = (int)((MAX_BITS + 2 * SYNC_BITS) * d->sps) + 4096;
@@ -75,8 +83,13 @@ struct rs41_dem *rs41_dem_new(double fs, rs41_frame_cb cb, void *user)
     for (int i = 0; i < d->ntap; i++)
         d->taps[i] /= (float)sum;
     /* the sync word as sent, least significant bit first, 1 = +1 */
-    for (int i = 0; i < SYNC_BITS; i++)
+    for (int i = 0; i < SYNC_BITS; i++) {
         d->tmpl[i] = (rs41_sync[i / 8] >> (i % 8)) & 1 ? 1.f : -1.f;
+        d->off[i] = (int)lround((SYNC_BITS - 1 - i) * d->sps);
+        d->tmean += d->tmpl[i] / SYNC_BITS;
+    }
+    for (int i = 0; i < SYNC_BITS; i++)
+        d->tvar += (d->tmpl[i] - d->tmean) * (d->tmpl[i] - d->tmean);
     return d;
 }
 
@@ -114,10 +127,26 @@ static void read_frame(struct rs41_dem *d)
     uint8_t f[RS41_EXT_LEN];
     struct rs41_info info;
 
+    double s1 = 0, sv = 0, ssv = 0;
+    int nb = 0;
+
     memset(f, 0, sizeof(f));
-    for (int b = 0; b < MAX_BITS; b++)
-        if ((at(d, d->t0 + b * d->sps) - d->dc) * d->pol > 0)
+    for (int b = 0; b < MAX_BITS; b++) {
+        float v = at(d, d->t0 + b * d->sps);
+        int one = (v - d->dc) * d->pol > 0;
+        if (one)
             f[b / 8] |= (uint8_t)(1 << (b % 8));
+        if (b < 8 * RS41_STD_LEN) { /* the part every frame has */
+            double sgn = one ? 1 : -1;
+            s1 += sgn;
+            sv += v;
+            ssv += sgn * v;
+            nb++;
+        }
+    }
+    /* the centre from the whole frame: v = dc + dev * sign of the bit */
+    double den = (double)nb * nb - s1 * s1;
+    float centre = den > 0 ? (float)((sv - (nb * ssv - s1 * sv) / den * s1) / nb) : d->dc;
     rs41_scramble(f, RS41_EXT_LEN);
     d->found++;
     /* the type byte can be damaged: try the length it names first */
@@ -138,7 +167,7 @@ static void read_frame(struct rs41_dem *d)
     info.fixed = n;
     rs41_parse(g, len, &info);
     if (d->cb)
-        d->cb(d->user, g, len, &info, d->dc);
+        d->cb(d->user, g, len, &info, centre);
 }
 
 static void sample(struct rs41_dem *d, float v)
@@ -165,32 +194,29 @@ static void sample(struct rs41_dem *d, float v)
     }
     if (n < d->quiet_until || n - d->base < span)
         return;
-    /* the sync word ending at n: 64 bits one bit apart, without their mean */
-    float v64[SYNC_BITS], m = 0, c = 0, e = 0;
+    /* the sync word ending at n: 64 bits one bit apart. One pass for the
+     * correlation coefficient of the values with the sync word's +-1. */
+    const float *last = d->buf + (n - d->base);
+    float v64[SYNC_BITS], sv = 0, svv = 0, stv = 0;
     for (int k = 0; k < SYNC_BITS; k++) {
-        v64[k] = d->buf[n - d->base - (long)lround((SYNC_BITS - 1 - k) * d->sps)];
-        m += v64[k];
+        float v = last[-d->off[k]];
+        v64[k] = v;
+        sv += v;
+        svv += v * v;
+        stv += d->tmpl[k] * v;
     }
-    m /= SYNC_BITS;
-    for (int k = 0; k < SYNC_BITS; k++) {
-        c += d->tmpl[k] * (v64[k] - m);
-        e += fabsf(v64[k] - m);
-    }
-    float r = e > 0 ? c / e : 0;
+    float m = sv / SYNC_BITS, var = svv - sv * m;   /* sum of (v - m)^2 */
+    float c = stv - m * d->tmean * SYNC_BITS;       /* sum of t (v - m) */
+    float r = var > 0 ? c / sqrtf(var * SYNC_BITS) : 0;
     if (fabsf(r) >= SYNC_MIN && fabsf(r) > d->best) {
         /* the centre: the sync word has 25 ones of 64, its plain mean is
          * off by about a fifth of the deviation. Fit v = dc + dev * tmpl. */
-        float tm = 0, stt = 0, stv = 0;
+        float sxy = 0;
         for (int k = 0; k < SYNC_BITS; k++)
-            tm += d->tmpl[k];
-        tm /= SYNC_BITS;
-        for (int k = 0; k < SYNC_BITS; k++) {
-            stt += (d->tmpl[k] - tm) * (d->tmpl[k] - tm);
-            stv += (d->tmpl[k] - tm) * (v64[k] - m);
-        }
+            sxy += (d->tmpl[k] - d->tmean) * (v64[k] - m);
         d->best = fabsf(r);
         d->best_at = n;
-        d->best_dc = m - stv / stt * tm;
+        d->best_dc = m - sxy / d->tvar * d->tmean;
         d->best_pol = r > 0 ? 1 : -1;
     }
     /* the best place within a bit after the first hit */
@@ -213,14 +239,17 @@ void rs41_dem_push(struct rs41_dem *d, const float complex *x, int n)
 
     for (int i = 0; i < n; i++) {
         float complex y = 0;
-        d->hist[d->hpos] = x[i];
-        for (int t = 0, p = d->hpos; t < d->ntap; t++) {
-            y += d->taps[t] * d->hist[p];
-            if (--p < 0)
-                p = d->ntap - 1;
-        }
+        /* the history twice: after the step below hist[hpos ... hpos +
+         * ntap - 1] holds the last ntap samples, oldest first, in one piece */
+        d->hist[d->hpos] = d->hist[d->hpos + d->ntap] = x[i];
         if (++d->hpos == d->ntap)
             d->hpos = 0;
+        if (++d->dpos < d->dec)
+            continue; /* only every dec-th output of the filter is used */
+        d->dpos = 0;
+        const float complex *h = d->hist + d->hpos; /* oldest of the window */
+        for (int t = 0; t < d->ntap; t++)
+            y += d->taps[d->ntap - 1 - t] * h[t];
         float hz = cargf(y * conjf(d->prev)) * k; /* instantaneous frequency */
         d->prev = y;
         d->masum += hz - d->ma[d->mapos];

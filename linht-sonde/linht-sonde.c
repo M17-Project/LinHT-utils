@@ -2,8 +2,8 @@
 /*
  * linht-sonde: receives Vaisala RS41 radiosondes (weather balloons, 400 to
  * 406 MHz) on the LinHT. Receive only: the transmitter stays off. The
- * SX1255 at 125 kS/s, the CAL corrections of settings.yaml, the receive
- * AGC, then rs41_dem.h. linht-menu starts it.
+ * SX1255 at 125 kS/s decimated to 25 kS/s, the CAL corrections of
+ * settings.yaml, the receive AGC, then rs41_dem.h. linht-menu starts it.
  *
  *   linht-sonde [-f hz] [-x ppm] [-l lna] [-p pga] [-a att0:att1] [-G]
  *
@@ -48,6 +48,8 @@
 #define SX_RST_PIN 22
 #define RF_CAPTURE "hw:SX1255"
 #define FS 125000.0
+#define DEC 5 /* to 25 kS/s before anything else: the channel is +-9 kHz */
+#define FS_D (FS / DEC)
 #define F_MIN 356000000u /* the PLL of the SX1255 locks down to 356 MHz */
 #define F_MAX 510000000u
 
@@ -57,6 +59,46 @@ static struct {
     int lna, pga;
     bool noagc;
 } cfg = { .freq = 403000000u, .lna = 48, .pga = 24 };
+
+/* the decimation filter: low pass at 9 kHz, down at 16.6 kHz (where 25 kS/s
+ * folds the edge of a sonde 6 kHz off), windowed sinc, run for every DEC-th
+ * input sample only; the history kept twice so that it is one piece */
+#define NTAP 59
+static float taps[NTAP];
+static float complex hist[2 * NTAP];
+static int hpos, dpos;
+
+static void dec_init(void)
+{
+    double sum = 0, fc = 9000.0 / FS;
+
+    for (int i = 0; i < NTAP; i++) {
+        double t = i - (NTAP - 1) / 2.0;
+        double v = t == 0 ? 2 * fc : sin(2 * M_PI * fc * t) / (M_PI * t);
+        v *= 0.54 - 0.46 * cos(2 * M_PI * i / (NTAP - 1));
+        taps[i] = (float)v;
+        sum += v;
+    }
+    for (int i = 0; i < NTAP; i++)
+        taps[i] /= (float)sum;
+}
+
+/* one input sample, true when *y is a new output sample */
+static bool dec_push(float complex x, float complex *y)
+{
+    hist[hpos] = hist[hpos + NTAP] = x;
+    if (++hpos == NTAP)
+        hpos = 0;
+    if (++dpos < DEC)
+        return false;
+    dpos = 0;
+    float complex a = 0;
+    const float complex *h = hist + hpos;
+    for (int t = 0; t < NTAP; t++)
+        a += taps[t] * h[t]; /* symmetric taps: the order does not matter */
+    *y = a;
+    return true;
+}
 
 static struct cal_tables ctab;
 static struct rx_agc agc;
@@ -180,7 +222,7 @@ static void usage(const char *p)
 int main(int argc, char **argv)
 {
     static int32_t raw[2 * 1024];
-    static float complex x[1024];
+    static float complex x[1024 / DEC + 1];
     char line[256];
     size_t llen = 0;
     int opt;
@@ -226,10 +268,11 @@ int main(int argc, char **argv)
     sx1255_enable_rx(true);
     tune(cfg.freq);
 
-    struct rs41_dem *d = rs41_dem_new(FS, on_frame, NULL);
+    dec_init();
+    struct rs41_dem *d = rs41_dem_new(FS_D, on_frame, NULL);
     snd_pcm_t *p = capture();
     struct rx_meter meter;
-    rx_meter_init(&meter, FS, 25000);
+    rx_meter_init(&meter, FS_D, 0); /* the channel is filtered already */
     if (!d || !p)
         go = false;
     else
@@ -266,17 +309,23 @@ int main(int argc, char **argv)
         rx_agc_poll(&agc);
         const float complex cdc = cal_tab_at(&ctab.rxdc, cfg.freq),
                             ciq = cal_rx_iq(&ctab, cfg.freq, rx_agc_pga(&agc, cfg.pga));
+        /* decimation first: the corrections are linear (DC, IQ), they work
+         * as well on the 25 kS/s that remain */
+        int m = 0;
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
-            float complex v = (raw[2 * i] + I * (float)raw[2 * i + 1]) / 2147483648.f;
+            float complex v;
+            if (!dec_push((raw[2 * i] + I * (float)raw[2 * i + 1]) / 2147483648.f, &v))
+                continue;
             v = cal_iq(v - cdc, ciq);
-            dc += 2e-5f * (v - dc); /* what is left of the SX1255's DC offset */
-            x[i] = v - dc;
-            pw += crealf(x[i]) * crealf(x[i]) + cimagf(x[i]) * cimagf(x[i]);
+            dc += 1e-4f * (v - dc); /* what is left of the SX1255's DC offset */
+            x[m] = v - dc;
+            pw += crealf(x[m]) * crealf(x[m]) + cimagf(x[m]) * cimagf(x[m]);
             npw++;
-            if (rx_meter_push(&meter, x[i]))
+            if (rx_meter_push(&meter, x[m]))
                 say("LEV %.1f", (double)(meter.db + rx_agc_reduction(&agc)));
+            m++;
         }
-        rs41_dem_push(d, x, (int)n);
+        rs41_dem_push(d, x, m);
         if (time(NULL) != last) {
             unsigned found, bad;
             last = time(NULL);

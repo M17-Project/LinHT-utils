@@ -1,9 +1,11 @@
 # linht-sonde
 
 Receives Vaisala RS41 radiosondes (weather balloons, 400 to 406 MHz) on the
-LinHT, in C: ALSA and the SX1255 at 125 kS/s, the CAL corrections and the
-receive AGC of the other modes. Receive only, the transmitter stays off.
-The protocol is on stdin and stdout, see the top of `linht-sonde.c`.
+LinHT, in C: ALSA and the SX1255 at 125 kS/s, decimated to 25 kS/s first,
+then the CAL corrections and the receive AGC of the other modes. Receive
+only, the transmitter stays off. linht-menu runs it as the mode RS41 of the
+RADIO list. The protocol is on stdin and stdout, see the top of
+`linht-sonde.c`. About 4 % of one A55 core (measured 2026-12-27).
 
 - `rs41.c`: descrambling, Reed-Solomon RS(255,231) correction, the block
   CRCs, the status block (serial number, frame number, battery) and the GPS
@@ -21,4 +23,5 @@ The frame format follows rs1729's rs41mod.c (github.com/rs1729/RS) and
 SDRangel's radiosonde decoder by Jon Beniston, both GPL-3.0. The code here
 is written anew.
 
-Not yet: a real sonde received with it, the menu screen, the image recipe.
+Checked: rs1729's rs41mod decodes frames built by `test_rs41.c` completely.
+Not yet: a real sonde received with it.

@@ -216,6 +216,8 @@ int main(void)
     check(r->n == 5, "inverted polarity, -3 kHz, -40 ppm: all frames");
     r = air(5, 48000, 0, 0, 1, 25);
     check(r->n == 5, "48 kS/s: all frames");
+    r = air(5, 25000, 1500, 30, 1, 25);
+    check(r->n == 5, "25 kS/s (linht-sonde decimates to it): all frames");
     r = air(5, 125000, 1000, 20, 1, 9);
     printf("     SNR 9 dB in 125 kHz: %d of 5 decoded\n", r->n);
     check(r->n >= 4, "weak signal (9 dB in 125 kHz): at least 4 of 5");

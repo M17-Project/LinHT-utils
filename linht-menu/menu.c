@@ -88,6 +88,7 @@
 #define M17_BIN "/usr/bin/linht-m17"
 #define ANALOG_BIN "/usr/bin/linht-analog"
 #define RADE_BIN "/usr/bin/linht-rade"
+#define SONDE_BIN "/usr/bin/linht-sonde"
 #define CARI_BIN "/usr/bin/linht-cari"
 #define CAL_BIN "/usr/bin/linht-cal"
 #define CAL_LNA "20" /* the calibrations were checked with it, not cfg.lna */
@@ -688,7 +689,7 @@ static void load_settings(void)
 }
 
 /* in the order of the RADIO list, kept in menu-state by key[] */
-enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_COUNT };
+enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_RS41, M_COUNT };
 #define M_REMOTE M_COUNT /* linht-cari, not a RADIO mode */
 
 static const struct {
@@ -701,6 +702,7 @@ static const struct {
     [M_LSB] = { "LSB", "LSB", "SSB receive", "lsb", 500 },
     [M_RADE] = { "RADE2", "RADE2", "FreeDV voice", "rade", 500 },
     [M_DAPNET] = { "DAPNET", "DAPNET", "pager receive", "dapnet", 12500 },
+    [M_RS41] = { "RS41", "RS41", "weather balloons", "rs41", 10000 },
     [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
     [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
     [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
@@ -713,7 +715,7 @@ static struct {
 } st = { M_M17,
          { [M_FM] = 433500000, [M_AM] = 433500000, [M_USB] = 432200000, [M_LSB] = 432200000,
            [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000,
-           [M_RADE] = 432200000, [M_DAPNET] = 439987500 },
+           [M_RADE] = 432200000, [M_DAPNET] = 439987500, [M_RS41] = 403000000 },
          433475000 };
 
 /* close a file written to replace another, its data on the flash first: a
@@ -891,6 +893,19 @@ static void refresh_msg(void)
     sqlite3_close(db);
 }
 
+/* RS41: the last frame of linht-sonde, and from where the sonde is seen */
+static struct {
+    bool have, pos, enc;
+    char serial[9];
+    unsigned frame, frames, bad;
+    double lat, lon, alt, max_alt, t; /* t: when it came, now_s() */
+    float vn, ve, vu, batt, offset;
+    int sats;
+    bool from;                        /* the distance below is known */
+    double km, az, el;
+} sd;
+static bool sonde_pos; /* the GNSS position is wanted (RS41 runs) */
+
 static void refresh_live(void)
 {
     static int every;
@@ -929,7 +944,7 @@ static void refresh_live(void)
         prop(GNS, "SatellitesInView", &gns.inview, NULL, 0);
         prop(GNS, "AntennaStatus", NULL, gns.ant, sizeof(gns.ant));
         prop(GNS, "PowerState", NULL, gns.power, sizeof(gns.power));
-        if (gns.detail) {
+        if (gns.detail || sonde_pos) {
             double *d[] = { &gns.lat, &gns.lon, &gns.alt, &gns.speed, &gns.course, &gns.hdop, &gns.cno };
             const char *n[] = { "Latitude", "Longitude", "Altitude", "Speed", "Course", "Hdop", "CnoBest" };
             for (int i = 0; i < 7; i++)
@@ -1312,7 +1327,7 @@ static bool is_analog(int m)
 /* every mode of the RADIO list runs as a program of its own now */
 static bool is_child(int m)
 {
-    return is_tetra(m) || m == M_M17 || is_analog(m);
+    return is_tetra(m) || m == M_M17 || is_analog(m) || m == M_RS41;
 }
 
 static void tetra_cmd(const char *fmt, ...)
@@ -1683,6 +1698,8 @@ static void tetra_start(int mode)
     char f[16], att[24], ppm[16], lna[8], pga[8];
 
     memset(tt.info, 0, sizeof(tt.info));
+    memset(&sd, 0, sizeof(sd));
+    sonde_pos = mode == M_RS41;
     tt.info_msg = tt.pages = tt.kept = 0;
     tt.page_ric = -1;
     system("systemctl stop linht-zmq-proxy.service");
@@ -1735,6 +1752,13 @@ static void tetra_start(int mode)
             av[n++] = (char *)fixed[i];
         av[n] = NULL;
         execv(CARI_BIN, av);
+        _exit(127);
+    }
+    if (tt.pid == 0 && mode == M_RS41) {
+        dup2(a[0], STDIN_FILENO);
+        dup2(b[1], STDOUT_FILENO);
+        execl(SONDE_BIN, "linht-sonde", "-f", f, "-x", ppm, "-l", lna, "-p", pga, "-a", att,
+              agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
     if (tt.pid == 0 && mode == M_RADE) {
@@ -2133,6 +2157,48 @@ static void remote_line(char *l)
         tt.tx = l[3] == '1';
 }
 
+static void sonde_from(void);
+
+/* linht-sonde: a frame, the counts, an encrypted sonde, an error */
+static void sonde_line(char *l)
+{
+    char ser[16], la[24], lo[24], al[24], vn[16], ve[16], vu[16];
+    unsigned fr, sats, ok, bad;
+    float batt, off, lev;
+    int fixed;
+
+    if (sscanf(l, "SONDE %15s %u %23s %23s %23s %15s %15s %15s %u %f %f %d", ser, &fr, la, lo, al, vn, ve, vu,
+               &sats, &batt, &off, &fixed) == 12) {
+        sd.have = true;
+        snprintf(sd.serial, sizeof(sd.serial), "%.8s", ser);
+        sd.frame = fr;
+        sd.sats = (int)sats;
+        sd.batt = batt;
+        sd.offset = off;
+        sd.t = now_s();
+        sd.pos = strcmp(la, "-") != 0;
+        if (sd.pos) {
+            sd.lat = atof(la);
+            sd.lon = atof(lo);
+            sd.alt = atof(al);
+            sd.vn = (float)atof(vn);
+            sd.ve = (float)atof(ve);
+            sd.vu = (float)atof(vu);
+            if (sd.alt > sd.max_alt)
+                sd.max_alt = sd.alt;
+            sonde_from();
+        }
+    } else if (sscanf(l, "STAT level %f frames %u bad %u", &lev, &ok, &bad) == 3) {
+        sd.frames = ok;
+        sd.bad = bad;
+    } else if (!strncmp(l, "ENC ", 4)) {
+        sd.enc = true;
+    } else if (!strncmp(l, "ERR ", 4)) {
+        tt.info_msg = 0;
+        snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
+    }
+}
+
 static void tetra_line(char *l)
 {
     float v;
@@ -2147,6 +2213,10 @@ static void tetra_line(char *l)
     need_draw = true; /* a call, a level, a message: show it */
     if (tt.mode == M_REMOTE) {
         remote_line(l);
+        return;
+    }
+    if (tt.mode == M_RS41) {
+        sonde_line(l);
         return;
     }
     if (tt.mode == M_M17) {
@@ -2258,6 +2328,7 @@ static void tetra_stop(void)
         }
     }
     tetra_gone();
+    sonde_pos = false;
     system("systemctl start linht-zmq-proxy.service");
 }
 
@@ -4277,6 +4348,24 @@ static void sats_pos(void)
     free(t);
 }
 
+/* RS41: distance, bearing and elevation from here (as SATS: GNSS, else QTH) */
+static void sonde_from(void)
+{
+    const double r = 6371e3;
+
+    sats_pos();
+    sd.from = sv.have_pos;
+    if (!sd.from)
+        return;
+    double p1 = sv.lat * M_PI / 180, p2 = sd.lat * M_PI / 180, dl = (sd.lon - sv.lon) * M_PI / 180;
+    double a = pow(sin((p2 - p1) / 2), 2) + cos(p1) * cos(p2) * pow(sin(dl / 2), 2);
+    double d = 2 * r * atan2(sqrt(a), sqrt(1 - a));
+    sd.km = d / 1000;
+    sd.az = fmod(atan2(sin(dl) * cos(p2), cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl)) * 180 / M_PI + 360, 360);
+    /* over the curved earth: the drop d^2 / 2r */
+    sd.el = d < 1 ? 90 : atan2(sd.alt - sv.alt - d * d / (2 * r), d) * 180 / M_PI;
+}
+
 static void sats_calc(bool now)
 {
     if (!now && now_s() < sv.next_calc)
@@ -5872,7 +5961,8 @@ static void keys_modes(enum key k)
     case K_ENT: start_mode(sel_mode); break;
     case K_ESC: scr = S_MAIN; break;
     default:
-        if (k >= K_1 && k < K_1 + M_COUNT) {
+        /* 1 to 9: the first nine modes (K_PTT follows K_9 in enum key) */
+        if (k >= K_1 && k <= K_9 && k - K_1 < M_COUNT) {
             sel_mode = k - K_1;
             start_mode(sel_mode);
         }
@@ -6171,7 +6261,30 @@ static void draw_rx(void)
                 text(2, 14 + 12 * 4, C_TXT, b);
             }
         } else if (tt.pid > 0) {
-            if (st.mode == M_DAPNET)
+            if (st.mode == M_RS41) {
+                double age = now_s() - sd.t;
+                char a[16];
+                if (age < 2)
+                    snprintf(a, sizeof(a), "now");
+                else if (age < 120)
+                    snprintf(a, sizeof(a), "%.0f s", age);
+                else
+                    snprintf(a, sizeof(a), "%.0f min", age / 60);
+                if (!sd.have)
+                    kv(4, false, "Sonde", C_DIM, "searching, %.0f dBFS", tt.level);
+                else
+                    kv(4, false, "Sonde", sd.enc ? C_WARN : age < 5 ? C_OK : C_DIM, "%s %s", sd.serial, a);
+                if (sd.have && sd.pos)
+                    kv(5, false, "Height", C_VAL, "%.0f m %s%.1f", sd.alt, sd.vu >= 0 ? "\u25b2" : "\u25bc",
+                       fabs((double)sd.vu));
+                else if (sd.have)
+                    kv(5, false, "Height", C_DIM, "no GPS fix (%d sats)", sd.sats);
+                if (sd.have && sd.pos && sd.from)
+                    kv(6, false, "Distance", C_VAL, sd.km < 10 ? "%.1f km %03.0f\u00b0 %+.0f\u00b0" : "%.0f km %03.0f\u00b0 %+.0f\u00b0",
+                       sd.km, sd.az, sd.el);
+                else if (sd.have && sd.pos)
+                    kv(6, false, "Distance", C_DIM, "no own position");
+            } else if (st.mode == M_DAPNET)
                 kv(4, false, "Pages", tt.pages ? C_OK : C_DIM, "%d heard, %d kept", tt.pages, tt.kept);
             else if (st.mode == M_FM && cfg.fm_sq)
                 kv(4, false, "Squelch", tt.locked ? C_OK : C_DIM, "%d  %s", cfg.fm_sq, tt.locked ? "open" : "closed");
@@ -6214,6 +6327,9 @@ static void draw_rx(void)
             kv(7, true, "Noise red.", C_VAL, "\u25c0 %s \u25b6", nr_name(st.mode));
         } else if (tt.info[3][0] && ssbf_sel != 2) {
             info_line(14 + 12 * 7);
+        } else if (st.mode == M_RS41 && sd.have && sd.pos) {
+            kv(7, false, "Position", C_VAL, "%.4f%c %.4f%c", fabs(sd.lat), sd.lat < 0 ? 'S' : 'N', fabs(sd.lon),
+               sd.lon < 0 ? 'W' : 'E');
         } else if (st.mode == M_FM || is_linear(st.mode)) {
             char w[24];
             txp_label(st.mode, w, sizeof(w));
@@ -6236,6 +6352,7 @@ static void draw_rx(void)
            is_ssb(st.mode) ? "PTT  0-9 freq  * set" :
            st.mode == M_RADE ? "PTT  0-9 freq  * set" :
            st.mode == M_DAPNET ? "0-9 freq  * set" :
+           st.mode == M_RS41 ? "0-9 freq  " AR_LR " step" :
            st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  " AR_LR " step  * NR", NULL);
 }
 
@@ -7817,7 +7934,7 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_PTT || k == K_PTT_UP) {
-            if (st.mode == M_AM || st.mode == M_DAPNET) {
+            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41) {
                 if (k == K_PTT)
                     say("receive only");
                 return;
@@ -7843,7 +7960,7 @@ static void keys_rx(enum key k)
             scr = S_MODES;
             return;
         }
-        if (k == K_HASH && !n && tt.pid > 0 && !is_analog(st.mode)) {
+        if (k == K_HASH && !n && tt.pid > 0 && !is_analog(st.mode) && st.mode != M_RS41) {
             reply_to[0] = '\0'; /* a new text, not a reply */
             scr = S_TWRITE;
             return;
@@ -7856,7 +7973,7 @@ static void keys_rx(enum key k)
             dset_open();
             return;
         }
-        if (k == K_STAR && !n && !tt.tx && !is_analog(st.mode)) {
+        if (k == K_STAR && !n && !tt.tx && !is_analog(st.mode) && st.mode != M_RS41) {
             if (st.mode == M_M17)
                 mset_open();
             else
