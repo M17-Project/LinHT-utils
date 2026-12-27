@@ -23,3 +23,6 @@
 [submodule "linht-ft8/ft8_lib"]
 	path = linht-ft8/ft8_lib
 	url = https://github.com/kgoba/ft8_lib
+[submodule "linht-ft8/rtlsdr-wsprd"]
+	path = linht-ft8/rtlsdr-wsprd
+	url = https://github.com/Guenael/rtlsdr-wsprd

@@ -5,10 +5,10 @@
 #include <math.h>
 #include <stdlib.h>
 
-#define MID_HZ 1600.0 /* the middle of 200 to 3000 Hz */
+#define MID_HZ USB_MID_HZ
 
 /* low pass at fc, down at stop, Hamming windowed sinc, rates in Hz */
-static bool fir_init(struct fir_dec *f, double fs, double fc, double stop, int dec)
+bool usb_fir_init(struct fir_dec *f, double fs, double fc, double stop, int dec)
 {
     double sum = 0;
 
@@ -32,7 +32,7 @@ static bool fir_init(struct fir_dec *f, double fs, double fc, double stop, int d
 }
 
 /* one sample in, true when *y is an output sample */
-static bool fir_push(struct fir_dec *f, float complex x, float complex *y)
+bool usb_fir_push(struct fir_dec *f, float complex x, float complex *y)
 {
     f->hist[f->pos] = f->hist[f->pos + f->ntap] = x;
     if (++f->pos == f->ntap)
@@ -53,7 +53,7 @@ bool usb_init(struct usb_dem *u)
     /* after the shift the audio is +-1400 Hz around 0: first down to
      * 25 kS/s (keep 5 kHz, folding starts at 20 kHz), then to 12.5 kS/s
      * with the sideband filter itself (1450 Hz, down at 2500 Hz) */
-    if (!fir_init(&u->a, USB_FS_IN, 5000, 20000, 5) || !fir_init(&u->b, USB_FS_IN / 5, 1450, 2500, 2)) {
+    if (!usb_fir_init(&u->a, USB_FS_IN, 5000, 20000, 5) || !usb_fir_init(&u->b, USB_FS_IN / 5, 1450, 2500, 2)) {
         usb_free(u);
         return false;
     }
@@ -64,26 +64,32 @@ bool usb_init(struct usb_dem *u)
     return true;
 }
 
-void usb_free(struct usb_dem *u)
+void usb_fir_free(struct fir_dec *f)
 {
-    free(u->a.taps);
-    free(u->a.hist);
-    free(u->b.taps);
-    free(u->b.hist);
-    u->a.taps = u->b.taps = NULL;
-    u->a.hist = u->b.hist = NULL;
+    free(f->taps);
+    free(f->hist);
+    f->taps = NULL;
+    f->hist = NULL;
 }
 
-int usb_push(struct usb_dem *u, const float complex *x, int n, float *audio)
+void usb_free(struct usb_dem *u)
+{
+    usb_fir_free(&u->a);
+    usb_fir_free(&u->b);
+}
+
+int usb_push(struct usb_dem *u, const float complex *x, int n, float *audio, float complex *iq)
 {
     int m = 0;
 
     for (int i = 0; i < n; i++) {
         float complex y, z;
         u->osc1 *= u->step1;
-        if (!fir_push(&u->a, x[i] * (float complex)u->osc1, &y) || !fir_push(&u->b, y, &z))
+        if (!usb_fir_push(&u->a, x[i] * (float complex)u->osc1, &y) || !usb_fir_push(&u->b, y, &z))
             continue;
         u->osc2 *= u->step2;
+        if (iq)
+            iq[m] = z;
         audio[m++] = 2 * crealf(z * (float complex)u->osc2);
     }
     if ((u->renorm += n) > 100000) { /* keep the oscillators on the unit circle */

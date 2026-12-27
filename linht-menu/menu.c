@@ -704,7 +704,7 @@ static const struct {
     [M_RADE] = { "RADE2", "RADE2", "FreeDV voice", "rade", 500 },
     [M_DAPNET] = { "DAPNET", "DAPNET", "pager receive", "dapnet", 12500 },
     [M_RS41] = { "RS41", "RS41", "weather balloons", "rs41", 10000 },
-    [M_FT8] = { "FT8", "FT8", "FT8 and FT4, receive", "ft8", 1000 },
+    [M_FT8] = { "FT8", "FT8", "FT8, FT4, WSPR receive", "ft8", 1000 },
     [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
     [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
     [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
@@ -914,8 +914,10 @@ static struct {
     char line[FT8_LINES][40]; /* "HHMM SNR TEXT" */
     int n;
     unsigned total;
-    bool ft4;
+    int sub; /* 0 FT8, 1 FT4, 2 WSPR: * steps through them */
 } f8;
+static const char *const f8_sub[3] = { "FT8", "FT4", "WSPR" };
+static const char *const f8_arg[3] = { "ft8", "ft4", "wspr" };
 
 static void refresh_live(void)
 {
@@ -1770,7 +1772,7 @@ static void tetra_start(int mode)
     if (tt.pid == 0 && mode == M_FT8) {
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        execl(FT8_BIN, "linht-ft8", "-f", f, "-m", f8.ft4 ? "ft4" : "ft8", "-x", ppm, "-l", lna, "-p", pga,
+        execl(FT8_BIN, "linht-ft8", "-f", f, "-m", f8_arg[f8.sub], "-x", ppm, "-l", lna, "-p", pga,
               "-a", att, agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
@@ -6161,7 +6163,7 @@ static void draw_rx(void)
                      * "M17 F": FARGAN speaks */
         const char *nr = cfg.nr[nr_group(st.mode)] ? " NR" : "",
                    *fg = st.mode == M_M17 && cfg.fargan ? " F" : "";
-        snprintf(t, sizeof(t), "%s%s%s", st.mode == M_FT8 && f8.ft4 ? "FT4" : modes[st.mode].name, nr, fg);
+        snprintf(t, sizeof(t), "%s%s%s", st.mode == M_FT8 ? f8_sub[f8.sub] : modes[st.mode].name, nr, fg);
         if (strlen(t) > 9) /* the clock: "TETRA TMO NR" as "T/TMO NR" */
             snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].tile, nr, fg);
         header(t);
@@ -6310,7 +6312,7 @@ static void draw_rx(void)
         } else if (tt.pid > 0) {
             if (st.mode == M_FT8) {
                 if (!f8.n)
-                    kv(3, false, f8.ft4 ? "FT4" : "FT8", C_DIM, "waiting, %.0f dBFS", tt.level);
+                    kv(3, false, f8_sub[f8.sub], C_DIM, "waiting, %.0f dBFS", tt.level);
                 for (int i = 0; i < f8.n; i++) /* newest at the bottom */
                     text(2, 14 + 12 * (3 + FT8_LINES - f8.n + i), i == f8.n - 1 ? C_OK : C_VAL, f8.line[i]);
             } else if (st.mode == M_RS41) {
@@ -6405,7 +6407,7 @@ static void draw_rx(void)
            st.mode == M_RADE ? "PTT  0-9 freq  * set" :
            st.mode == M_DAPNET ? "0-9 freq  * set" :
            st.mode == M_RS41 ? "0-9 freq  " AR_LR " step" :
-           st.mode == M_FT8 ? (f8.ft4 ? "* FT8  0-9 freq" : "* FT4  0-9 freq") :
+           st.mode == M_FT8 ? (f8.sub == 0 ? "* FT4  0-9 freq" : f8.sub == 1 ? "* WSPR  0-9 freq" : "* FT8  0-9 freq") :
            st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  " AR_LR " step  * NR", NULL);
 }
 
@@ -8026,10 +8028,10 @@ static void keys_rx(enum key k)
             dset_open();
             return;
         }
-        if (k == K_STAR && !n && st.mode == M_FT8) { /* FT8 <-> FT4, the decodes of the other go */
-            f8.ft4 = !f8.ft4;
+        if (k == K_STAR && !n && st.mode == M_FT8) { /* FT8, FT4, WSPR: the decodes of the last go */
+            f8.sub = (f8.sub + 1) % 3;
             f8.n = 0;
-            tetra_cmd("mode %s\n", f8.ft4 ? "ft4" : "ft8");
+            tetra_cmd("mode %s\n", f8_arg[f8.sub]);
             return;
         }
         if (k == K_STAR && !n && !tt.tx && !is_analog(st.mode) && st.mode != M_RS41 && st.mode != M_FT8) {

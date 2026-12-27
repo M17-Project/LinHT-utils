@@ -113,7 +113,7 @@ static struct got *run(double t0, double secs, int ft4, int nmsg, const char *co
     long done_audio = 0;
     for (long i = 0; i < len; i += 1024) {
         int n = (int)(len - i < 1024 ? len - i : 1024);
-        int m = usb_push(&u, x + i, n, audio);
+        int m = usb_push(&u, x + i, n, audio, NULL);
         struct ftx_snap snap;
         /* the audio is late by the filters, about 2 ms: ignored */
         if (ftx_rx_push(&r, audio, m, t0 + (double)done_audio / FTX_FS, &snap)) {
