@@ -6022,8 +6022,11 @@ static void draw_rx(void)
     {
         char t[16]; /* "FM NR": the noise reduction is on, for either direction,
                      * "M17 F": FARGAN speaks */
-        snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].name, cfg.nr[nr_group(st.mode)] ? " NR" : "",
-                 st.mode == M_M17 && cfg.fargan ? " F" : "");
+        const char *nr = cfg.nr[nr_group(st.mode)] ? " NR" : "",
+                   *fg = st.mode == M_M17 && cfg.fargan ? " F" : "";
+        snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].name, nr, fg);
+        if (strlen(t) > 9) /* the clock: "TETRA TMO NR" as "T/TMO NR" */
+            snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].tile, nr, fg);
         header(t);
     }
     if (entry[0]) {
