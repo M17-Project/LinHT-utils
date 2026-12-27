@@ -66,7 +66,7 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
   carrier it moves to the main one. The menu shows where it listens ("RX
   on"). A transmission stays on the configured frequency. Not yet tried on
   a real network.
-- Receives from 356 MHz (where the SX1255 PLL still locks) to 510 MHz,
+- Receives from 356 MHz (where the SX1255 PLL still locks) to 511.999969 MHz (the top of its frequency register),
   transmits only from 420 to 450 MHz.
 - The transmitter goes off at the end, on SIGTERM, after 180 s, when a
   thread hangs, and at any key pressed after the transmission started (a

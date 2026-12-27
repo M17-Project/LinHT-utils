@@ -53,7 +53,7 @@
 #define SX_RST_PIN 22
 #define RF_CAPTURE "hw:SX1255"
 #define F_MIN 356000000u
-#define F_MAX 510000000u
+#define F_MAX 511999969u /* the top of the SX1255 frequency register */
 #define REANCHOR_S 0.05 /* the sample count drifted this far from the clock: anew */
 
 static struct {

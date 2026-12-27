@@ -51,7 +51,7 @@
 #define DEC 5 /* to 25 kS/s before anything else: the channel is +-9 kHz */
 #define FS_D (FS / DEC)
 #define F_MIN 356000000u /* the PLL of the SX1255 locks down to 356 MHz */
-#define F_MAX 510000000u
+#define F_MAX 511999969u /* the top of the SX1255 frequency register */
 
 static struct {
     uint32_t freq;
