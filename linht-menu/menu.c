@@ -89,6 +89,7 @@
 #define ANALOG_BIN "/usr/bin/linht-analog"
 #define RADE_BIN "/usr/bin/linht-rade"
 #define SONDE_BIN "/usr/bin/linht-sonde"
+#define FT8_BIN "/usr/bin/linht-ft8"
 #define CARI_BIN "/usr/bin/linht-cari"
 #define CAL_BIN "/usr/bin/linht-cal"
 #define CAL_LNA "20" /* the calibrations were checked with it, not cfg.lna */
@@ -689,7 +690,7 @@ static void load_settings(void)
 }
 
 /* in the order of the RADIO list, kept in menu-state by key[] */
-enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_RS41, M_COUNT };
+enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_RS41, M_FT8, M_COUNT };
 #define M_REMOTE M_COUNT /* linht-cari, not a RADIO mode */
 
 static const struct {
@@ -703,6 +704,7 @@ static const struct {
     [M_RADE] = { "RADE2", "RADE2", "FreeDV voice", "rade", 500 },
     [M_DAPNET] = { "DAPNET", "DAPNET", "pager receive", "dapnet", 12500 },
     [M_RS41] = { "RS41", "RS41", "weather balloons", "rs41", 10000 },
+    [M_FT8] = { "FT8", "FT8", "FT8 and FT4, receive", "ft8", 1000 },
     [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
     [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
     [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
@@ -715,7 +717,7 @@ static struct {
 } st = { M_M17,
          { [M_FM] = 433500000, [M_AM] = 433500000, [M_USB] = 432200000, [M_LSB] = 432200000,
            [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000,
-           [M_RADE] = 432200000, [M_DAPNET] = 439987500, [M_RS41] = 403000000 },
+           [M_RADE] = 432200000, [M_DAPNET] = 439987500, [M_RS41] = 403000000, [M_FT8] = 432174000 },
          433475000 };
 
 /* close a file written to replace another, its data on the flash first: a
@@ -905,6 +907,15 @@ static struct {
     double km, az, el;
 } sd;
 static bool sonde_pos; /* the GNSS position is wanted (RS41 runs) */
+
+/* FT8: the last decodes of linht-ft8, newest last, and FT4 or FT8 */
+#define FT8_LINES 5
+static struct {
+    char line[FT8_LINES][40]; /* "HHMM SNR TEXT" */
+    int n;
+    unsigned total;
+    bool ft4;
+} f8;
 
 static void refresh_live(void)
 {
@@ -1327,7 +1338,7 @@ static bool is_analog(int m)
 /* every mode of the RADIO list runs as a program of its own now */
 static bool is_child(int m)
 {
-    return is_tetra(m) || m == M_M17 || is_analog(m) || m == M_RS41;
+    return is_tetra(m) || m == M_M17 || is_analog(m) || m == M_RS41 || m == M_FT8;
 }
 
 static void tetra_cmd(const char *fmt, ...)
@@ -1699,6 +1710,8 @@ static void tetra_start(int mode)
 
     memset(tt.info, 0, sizeof(tt.info));
     memset(&sd, 0, sizeof(sd));
+    f8.n = 0;
+    f8.total = 0;
     sonde_pos = mode == M_RS41;
     tt.info_msg = tt.pages = tt.kept = 0;
     tt.page_ric = -1;
@@ -1752,6 +1765,13 @@ static void tetra_start(int mode)
             av[n++] = (char *)fixed[i];
         av[n] = NULL;
         execv(CARI_BIN, av);
+        _exit(127);
+    }
+    if (tt.pid == 0 && mode == M_FT8) {
+        dup2(a[0], STDIN_FILENO);
+        dup2(b[1], STDOUT_FILENO);
+        execl(FT8_BIN, "linht-ft8", "-f", f, "-m", f8.ft4 ? "ft4" : "ft8", "-x", ppm, "-l", lna, "-p", pga,
+              "-a", att, agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
     if (tt.pid == 0 && mode == M_RS41) {
@@ -2199,6 +2219,29 @@ static void sonde_line(char *l)
     }
 }
 
+/* linht-ft8: a decode, the counts, an error */
+static void ft8_line(char *l)
+{
+    char md[4], hms[8], text[40];
+    int snr;
+    float dt, fq, lev;
+    unsigned tot;
+
+    if (sscanf(l, "DEC %3s %7s %d %f %f %39[^\n]", md, hms, &snr, &dt, &fq, text) == 6) {
+        if (f8.n == FT8_LINES) {
+            memmove(f8.line[0], f8.line[1], sizeof(f8.line[0]) * (FT8_LINES - 1));
+            f8.n--;
+        }
+        /* 26 characters fit on a row: the end of a long message goes */
+        snprintf(f8.line[f8.n++], sizeof(f8.line[0]), "%.4s %+d %.26s", hms, snr, text);
+    } else if (sscanf(l, "STAT level %f decodes %u", &lev, &tot) == 2) {
+        f8.total = tot;
+    } else if (!strncmp(l, "ERR ", 4)) {
+        tt.info_msg = 0;
+        snprintf(tt.info[3], sizeof(tt.info[3]), "%.26s", l);
+    }
+}
+
 static void tetra_line(char *l)
 {
     float v;
@@ -2217,6 +2260,10 @@ static void tetra_line(char *l)
     }
     if (tt.mode == M_RS41) {
         sonde_line(l);
+        return;
+    }
+    if (tt.mode == M_FT8) {
+        ft8_line(l);
         return;
     }
     if (tt.mode == M_M17) {
@@ -6114,7 +6161,7 @@ static void draw_rx(void)
                      * "M17 F": FARGAN speaks */
         const char *nr = cfg.nr[nr_group(st.mode)] ? " NR" : "",
                    *fg = st.mode == M_M17 && cfg.fargan ? " F" : "";
-        snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].name, nr, fg);
+        snprintf(t, sizeof(t), "%s%s%s", st.mode == M_FT8 && f8.ft4 ? "FT4" : modes[st.mode].name, nr, fg);
         if (strlen(t) > 9) /* the clock: "TETRA TMO NR" as "T/TMO NR" */
             snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].tile, nr, fg);
         header(t);
@@ -6151,7 +6198,7 @@ static void draw_rx(void)
                 labs(tt.rx_hz - st.freq[st.mode]) >= 12500;
     if (away)
         kv(3, false, "RX on", C_WARN, "%.4f %s", tt.rx_hz / 1e6, tt.rx_why);
-    else if (!lsd)
+    else if (!lsd && st.mode != M_FT8)
         kv(3, false, "Step", C_VAL, "%s", s);
     if (st.mode == M_M17) {
         if (tt.tx) {
@@ -6261,7 +6308,12 @@ static void draw_rx(void)
                 text(2, 14 + 12 * 4, C_TXT, b);
             }
         } else if (tt.pid > 0) {
-            if (st.mode == M_RS41) {
+            if (st.mode == M_FT8) {
+                if (!f8.n)
+                    kv(3, false, f8.ft4 ? "FT4" : "FT8", C_DIM, "waiting, %.0f dBFS", tt.level);
+                for (int i = 0; i < f8.n; i++) /* newest at the bottom */
+                    text(2, 14 + 12 * (3 + FT8_LINES - f8.n + i), i == f8.n - 1 ? C_OK : C_VAL, f8.line[i]);
+            } else if (st.mode == M_RS41) {
                 double age = now_s() - sd.t;
                 char a[16];
                 if (age < 2)
@@ -6353,6 +6405,7 @@ static void draw_rx(void)
            st.mode == M_RADE ? "PTT  0-9 freq  * set" :
            st.mode == M_DAPNET ? "0-9 freq  * set" :
            st.mode == M_RS41 ? "0-9 freq  " AR_LR " step" :
+           st.mode == M_FT8 ? (f8.ft4 ? "* FT8  0-9 freq" : "* FT4  0-9 freq") :
            st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  " AR_LR " step  * NR", NULL);
 }
 
@@ -7934,7 +7987,7 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_PTT || k == K_PTT_UP) {
-            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41) {
+            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41 || st.mode == M_FT8) {
                 if (k == K_PTT)
                     say("receive only");
                 return;
@@ -7960,7 +8013,7 @@ static void keys_rx(enum key k)
             scr = S_MODES;
             return;
         }
-        if (k == K_HASH && !n && tt.pid > 0 && !is_analog(st.mode) && st.mode != M_RS41) {
+        if (k == K_HASH && !n && tt.pid > 0 && !is_analog(st.mode) && st.mode != M_RS41 && st.mode != M_FT8) {
             reply_to[0] = '\0'; /* a new text, not a reply */
             scr = S_TWRITE;
             return;
@@ -7973,7 +8026,13 @@ static void keys_rx(enum key k)
             dset_open();
             return;
         }
-        if (k == K_STAR && !n && !tt.tx && !is_analog(st.mode) && st.mode != M_RS41) {
+        if (k == K_STAR && !n && st.mode == M_FT8) { /* FT8 <-> FT4, the decodes of the other go */
+            f8.ft4 = !f8.ft4;
+            f8.n = 0;
+            tetra_cmd("mode %s\n", f8.ft4 ? "ft4" : "ft8");
+            return;
+        }
+        if (k == K_STAR && !n && !tt.tx && !is_analog(st.mode) && st.mode != M_RS41 && st.mode != M_FT8) {
             if (st.mode == M_M17)
                 mset_open();
             else

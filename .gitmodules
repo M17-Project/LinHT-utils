@@ -20,3 +20,6 @@
 [submodule "linht-m17/tinier-aes"]
 	path = linht-m17/tinier-aes
 	url = https://github.com/lwvmobile/tinier-aes
+[submodule "linht-ft8/ft8_lib"]
+	path = linht-ft8/ft8_lib
+	url = https://github.com/kgoba/ft8_lib
