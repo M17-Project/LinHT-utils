@@ -122,6 +122,25 @@ block changes.
 Each mode keeps its own TX power level (see linht-cal and `caltab.h`).
 The M17 screen shows the result of a signed call in its last row.
 
+## MEM
+
+The channels of the web UI's Channels page (`/var/lib/linht/channels.db`, up to 5000). In a receive
+screen ENT held for a second switches between the frequency (VFO) and the channels; a short press
+does what it always did.
+
+- The channel's name stands where the frequency is, `CH 3/8` beside it, the receive frequency to the
+  hertz below, a repeater's transmit frequency under that. A white M on blue in the header says MEM.
+- Up and down: the next or the previous channel, in the order of the Channels page. A channel of
+  another mode starts that mode.
+- Left or right: the list of channels (number, mode, name, frequency), ENT uses one.
+- Digits and ENT: a channel by its number.
+- ESC leaves the mode, ENT held goes back to the VFO: its mode, frequencies and settings as they were.
+- A channel's settings are given to the mode's program as its arguments and do not change the VFO's:
+  FM shift (TX minus RX), bandwidth, squelch, tones, power; M17 destination, CAN, META (linht-m17
+  `-O`); TETRA MCC, MNC, colour code, timeslot, GSSI; SSB and AM the audio band; FT8 the submode. A
+  channel without a TX frequency (0) only receives.
+- Channels are made in the web UI only. The channel last used is kept (`mem_last` in `menu-state`).
+
 ## FART
 
 [FART](https://github.com/M17-Project/FART) has its own screen, the field

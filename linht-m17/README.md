@@ -8,12 +8,15 @@ flowgraph (`gui_test`, removed in December 2026) can run it in the same way. Whi
 program such as `/usr/bin/linht-m17`.
 
 ```
-linht-m17 [-o DC] [-S SRC] [-D DST] [-C CAN] [-a AUDIO] [-v]
+linht-m17 [-o DC] [-S SRC] [-D DST] [-C CAN] [-T META] [-O] [-E 0|1] [-a AUDIO] [-v]
 linht-m17 -r IQ.raw [-w AUDIO.s16 [-F]] [-v]
 linht-m17 -K | -k | -U
 ```
 
 - `-o` DC correction of the transmitter, as `0.0430+0.0310j`
+- `-E 0|1`: FARGAN off or on for this run instead of `settings: m17: fargan`.
+- `-O`: `-D`, `-C` and `-T` (META: none, text or gnss) instead of `channels.vfo_0.extra` of
+  `settings.yaml`. linht-menu starts it so for a memory channel (MEM).
 - `-S`, `-D`, `-C` source, destination and CAN, used when `settings.yaml`
   does not have them. The source is the station's callsign,
   `settings: callsign`, or `channels.vfo_0.extra.src` in older files

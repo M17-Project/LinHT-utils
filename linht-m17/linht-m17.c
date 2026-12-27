@@ -78,6 +78,8 @@ static struct {
     float complex dc;
     char src[10], dst[10];
     int can;
+    int meta;   /* -T: META_NONE, META_TEXT_KIND, META_GNSS */
+    bool fixed; /* -O: -D, -C and -T, not channels.vfo_0.extra (a memory channel of linht-menu) */
     const char *audio;
 } cfg = { .src = "L1NHT", .dst = "@ALL", .audio = "plughw:AUDIO" };
 
@@ -305,16 +307,16 @@ static void own_call(char src[10])
 static void setup(struct tx_setup *s, bool stream)
 {
     char v[64], dst[10], src[10];
-    int can = cfg.can, kind = META_NONE;
+    int can = cfg.can, kind = cfg.fixed ? cfg.meta : META_NONE;
     uint16_t type;
 
     snprintf(dst, sizeof(dst), "%s", cfg.dst);
     own_call(src);
-    if (yaml_get("channels.vfo_0.extra.dst", v, sizeof(v)) && *v)
+    if (!cfg.fixed && yaml_get("channels.vfo_0.extra.dst", v, sizeof(v)) && *v)
         snprintf(dst, sizeof(dst), "%.9s", v);
-    if (yaml_get("channels.vfo_0.extra.can", v, sizeof(v)))
+    if (!cfg.fixed && yaml_get("channels.vfo_0.extra.can", v, sizeof(v)))
         can = atoi(v) & 15;
-    if (yaml_get("channels.vfo_0.extra.meta", v, sizeof(v))) {
+    if (!cfg.fixed && yaml_get("channels.vfo_0.extra.meta", v, sizeof(v))) {
         if (!strcasecmp(v, "TEXT"))
             kind = META_TEXT_KIND;
         else if (!strcasecmp(v, "GNSS"))
@@ -462,7 +464,10 @@ static void spk_talker(const char *who)
 }
 
 /* settings: m17: fargan, read again when the file has changed: the menu
- * switches it while a call is heard */
+ * switches it while a call is heard. -E 0|1 sets it for the run instead (a
+ * memory channel) */
+static int fargan_fixed = -1;
+
 static bool fargan_on(void)
 {
     static struct timespec seen;
@@ -470,6 +475,8 @@ static bool fargan_on(void)
     struct stat st;
     char v[16];
 
+    if (fargan_fixed >= 0)
+        return fargan_fixed;
     if (stat(SETTINGS, &st) == 0 &&
         (st.st_mtim.tv_sec != seen.tv_sec || st.st_mtim.tv_nsec != seen.tv_nsec)) {
         seen = st.st_mtim;
@@ -1925,12 +1932,15 @@ static int offline(const char *in, const char *out, bool fargan)
 static void usage(const char *p)
 {
     fprintf(stderr,
-            "usage: %s [-o DC] [-S SRC] [-D DST] [-C CAN] [-a AUDIO] [-v]\n"
+            "usage: %s [-o DC] [-S SRC] [-D DST] [-C CAN] [-T META] [-O] [-a AUDIO] [-v]\n"
             "       %s -R [-f HZ] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC] [-G]\n"
             "             [-o DC] [-S SRC] [-a AUDIO] [-v]\n"
             "       %s -L [-f HZ] [-x PPM] [-M MIX] [-d DAC] [-o DC]\n"
             "       %s -r IQ.raw [-w AUDIO.s16 [-F]] [-v]\n"
             "  -o  DC correction of the transmitter, as 0.0430+0.0310j\n"
+            "  -E  FARGAN off (0) or on (1) for this run, instead of settings: m17: fargan\n"
+            "  -O  -D, -C and -T (META: none, text, gnss) instead of channels.vfo_0.extra\n"
+            "      of settings.yaml (a memory channel)\n"
             "  -S  source callsign, -D destination, -C CAN, used when settings.yaml\n"
             "      does not have them\n"
             "  -a  ALSA device for the microphone and the speaker (plughw:AUDIO)\n"
@@ -1964,7 +1974,7 @@ int main(int argc, char **argv)
     bool cal = false;
     char keyop = 0; /* -K a new signing key, -k its public key, -U a new callsign */
 
-    while ((c = getopt(argc, argv, "o:S:D:C:a:r:w:FvhRLf:x:l:p:A:M:P:d:GKkUn:")) != -1) {
+    while ((c = getopt(argc, argv, "o:S:D:C:T:OE:a:r:w:FvhRLf:x:l:p:A:M:P:d:GKkUn:")) != -1) {
         switch (c) {
         case 'o': {
             float re = 0, im = 0;
@@ -1975,6 +1985,11 @@ int main(int argc, char **argv)
         case 'S': snprintf(cfg.src, sizeof(cfg.src), "%s", optarg); break;
         case 'D': snprintf(cfg.dst, sizeof(cfg.dst), "%s", optarg); break;
         case 'C': cfg.can = atoi(optarg) & 15; break;
+        case 'T':
+            cfg.meta = !strcasecmp(optarg, "text") ? META_TEXT_KIND : !strcasecmp(optarg, "gnss") ? META_GNSS : META_NONE;
+            break;
+        case 'O': cfg.fixed = true; break;
+        case 'E': fargan_fixed = atoi(optarg) != 0; break;
         case 'a': cfg.audio = optarg; break;
         case 'r': rec = optarg; break;
         case 'w': wav = optarg; break;

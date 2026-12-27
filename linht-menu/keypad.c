@@ -86,6 +86,7 @@ bool key_held(enum key k)
     case K_LEFT: return down[KEY_LEFT];
     case K_RIGHT: return down[KEY_RIGHT];
     case K_PTT: return down[KEY_P];
+    case K_ENT: return down[KEY_ENTER];
     default: return k >= K_1 && k <= K_9 && down[KEY_1 + (k - K_1)];
     }
 }

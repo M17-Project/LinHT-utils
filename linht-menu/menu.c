@@ -299,17 +299,19 @@ static const char *env_icon[7] = {
     "#########",
 };
 
-static const char *sat_icon[10] = {
-    "##......#.",
-    "###....#..",
-    ".###..#...",
-    "..##.##...",
-    "....###...",
-    "...###....",
-    "...##.##..",
-    "......###.",
-    ".......###",
-    "........##",
+/* GNSS: a location pin, green with a fix, yellow while it searches, none
+ * when the receiver is off */
+static const char *pin_icon[10] = {
+    "..###..",
+    ".#####.",
+    "##...##",
+    "##...##",
+    "##...##",
+    ".#####.",
+    ".#####.",
+    "..###..",
+    "..###..",
+    "...#...",
 };
 
 /* ---- small helpers --------------------------------------------------- */
@@ -796,6 +798,38 @@ static struct {
 static const char *const f8_sub[3] = { "FT8", "FT4", "WSPR" };
 static const char *const f8_arg[3] = { "ft8", "ft4", "wspr" };
 
+#define CHANNELS_DB "/var/lib/linht/channels.db"
+#define MEM_MAX 5000 /* as many as the web UI takes (linht-web: channels maxCount) */
+#define MEM_HOLD_S 1.0 /* ENT held this long: VFO <-> MEM */
+
+struct mem_ch {
+    long id;
+    char name[24], grp[24];
+    int mode;
+    long rx, tx;            /* Hz, tx -1: the same as rx, 0: receive only */
+    int bw;                 /* FM: 125 or 250 (kHz x 10), 0: the VFO's */
+    int sq;                 /* FM squelch 0..9, -1: the VFO's */
+    char rxtone[8], txtone[8]; /* FM, "" the VFO's */
+    float power;            /* W, 0: the VFO's */
+    char dst[10], meta[8];  /* M17 */
+    int can;                /* M17, -1: the VFO's */
+    long mcc, mnc, cc, ts, gssi; /* TETRA, -1: the VFO's */
+    int lo, hi;             /* SSB, AM: the audio band, 0: the VFO's */
+    int sub;                /* FT8: 0 FT8, 1 FT4, 2 WSPR */
+    int nr;                 /* noise reduction 0..3 (off, rx, tx, both), -1: the VFO's */
+    int fargan;             /* M17: 0 off, 1 on, -1: the VFO's */
+};
+
+static struct {
+    bool on;
+    int n, idx;
+    struct mem_ch *c;       /* n of them, cap allocated */
+    int cap;
+    int vfo_mode, vfo_sub;  /* the VFO before MEM: given back when it ends */
+    long vfo_freq[M_COUNT];
+    long last_id;           /* the channel last used: MEM starts there */
+} mem;
+
 static void load_state(void)
 {
     char *t = read_file(STATE_FILE);
@@ -838,6 +872,7 @@ static void load_state(void)
         for (int i = 0; i < VIA_N; i++)
             if (via_mode[i] >= 0 && !strcmp(m, modes[via_mode[i]].key))
                 msg_via = i;
+    mem.last_id = (long)yaml_num(t, "mem_last", 0);
     long fs = (long)yaml_num(t, "f_spec", st.f_spec);
     if (fs >= F_MIN && fs <= F_MAX)
         st.f_spec = fs;
@@ -850,10 +885,14 @@ static void save_state(void)
 
     if (!f)
         return;
-    fprintf(f, "mode: %s\n", modes[st.mode].key);
-    f8.freq[f8.sub] = st.freq[M_FT8];
+    /* MEM: the VFO's mode and frequencies, not the channel's */
+    const long *fr = mem.on ? mem.vfo_freq : st.freq;
+    fprintf(f, "mode: %s\n", modes[mem.on ? mem.vfo_mode : st.mode].key);
+    if (!mem.on)
+        f8.freq[f8.sub] = st.freq[M_FT8];
     for (int i = 0; i < M_COUNT; i++)
-        fprintf(f, "f_%s: %ld\n", modes[i].key, i == M_FT8 ? f8.freq[0] : st.freq[i]);
+        fprintf(f, "f_%s: %ld\n", modes[i].key, i == M_FT8 ? f8.freq[0] : fr[i]);
+    fprintf(f, "mem_last: %ld\n", mem.last_id);
     fprintf(f, "f_ft4: %ld\nf_wspr: %ld\nft8_sub: %d\n", f8.freq[1], f8.freq[2], f8.sub);
     fprintf(f, "f_spec: %ld\n", st.f_spec);
     fprintf(f, "msg_via: %s\n", modes[via_mode[msg_via]].key);
@@ -1780,6 +1819,125 @@ static int yaml_set_sub(const char *block, const char *key, const char *value,
     return r;
 }
 
+/*
+ * MEM: the channels of the web UI's Channels page (channels.db, the table
+ * of linht-web/internal/channels). ENT held in a receive screen switches
+ * between the frequency (VFO) and them; a channel starts its mode with its
+ * own settings, given to the program as arguments, the VFO's settings and
+ * frequencies stay as they are.
+ */
+
+/* a value of the extra JSON of a channel: its text (a number or a string) */
+static bool mem_json(const char *j, const char *key, char *out, size_t n)
+{
+    char k[32];
+    snprintf(k, sizeof(k), "\"%s\":", key);
+    const char *p = strstr(j, k);
+    if (!p)
+        return false;
+    p += strlen(k);
+    while (*p == ' ')
+        p++;
+    size_t o = 0;
+    if (*p == '"') {
+        for (p++; *p && *p != '"' && o + 1 < n; p++)
+            out[o++] = *p;
+    } else {
+        for (; *p && *p != ',' && *p != '}' && *p != ' ' && o + 1 < n; p++)
+            out[o++] = *p;
+    }
+    out[o] = '\0';
+    return true;
+}
+
+static long mem_jl(const char *j, const char *key, long def)
+{
+    char v[32];
+    return mem_json(j, key, v, sizeof(v)) && v[0] && strcmp(v, "null") ? atol(v) : def;
+}
+
+static void mem_load(void)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+
+    mem.n = 0;
+    if (access(CHANNELS_DB, R_OK) == 0 && sqlite3_open_v2(CHANNELS_DB, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT id, coalesce(grp, ''), name, mode, rx_freq, tx_freq, extra FROM channels "
+                           "ORDER BY pos, id", -1, &q, NULL) == SQLITE_OK) {
+        while (mem.n < MEM_MAX && sqlite3_step(q) == SQLITE_ROW) {
+            if (mem.n == mem.cap) { /* grow: 64, 128, ... */
+                int cap = mem.cap ? 2 * mem.cap : 64;
+                struct mem_ch *nc = realloc(mem.c, sizeof(*nc) * (size_t)cap);
+                if (!nc)
+                    break;
+                mem.c = nc, mem.cap = cap;
+            }
+            const char *mk = (const char *)sqlite3_column_text(q, 3), *x = (const char *)sqlite3_column_text(q, 6);
+            int m = -1;
+            for (int i = 0; i < M_COUNT && mk; i++)
+                if (!strcmp(mk, modes[i].key))
+                    m = i;
+            long rx = (long)sqlite3_column_int64(q, 4);
+            if (m < 0 || rx < F_MIN || rx > F_MAX) /* a mode this menu does not know */
+                continue;
+            struct mem_ch *c = &mem.c[mem.n++];
+            char v[32];
+            if (!x)
+                x = "{}";
+            memset(c, 0, sizeof(*c));
+            c->id = (long)sqlite3_column_int64(q, 0);
+            snprintf(c->grp, sizeof(c->grp), "%.23s", (const char *)sqlite3_column_text(q, 1));
+            snprintf(c->name, sizeof(c->name), "%.23s", (const char *)sqlite3_column_text(q, 2));
+            c->mode = m;
+            c->rx = rx;
+            c->tx = sqlite3_column_type(q, 5) == SQLITE_NULL ? -1 : (long)sqlite3_column_int64(q, 5);
+            c->bw = mem_json(x, "bw", v, sizeof(v)) && v[0] ? (int)lround(atof(v) * 10) : 0;
+            c->sq = (int)mem_jl(x, "squelch", -1);
+            if (c->sq > 9)
+                c->sq = -1;
+            if (mem_json(x, "rx_tone", v, sizeof(v)))
+                snprintf(c->rxtone, sizeof(c->rxtone), "%.7s", v);
+            if (mem_json(x, "tx_tone", v, sizeof(v)))
+                snprintf(c->txtone, sizeof(c->txtone), "%.7s", v);
+            c->power = mem_json(x, "tx_power", v, sizeof(v)) ? (float)atof(v) : 0;
+            if (mem_json(x, "dst", v, sizeof(v)))
+                snprintf(c->dst, sizeof(c->dst), "%.9s", v);
+            if (mem_json(x, "meta", v, sizeof(v)))
+                snprintf(c->meta, sizeof(c->meta), "%.7s", v);
+            c->can = (int)mem_jl(x, "can", -1);
+            if (c->can > 15)
+                c->can = -1;
+            c->mcc = mem_jl(x, "mcc", -1), c->mnc = mem_jl(x, "mnc", -1), c->cc = mem_jl(x, "colour_code", -1);
+            c->ts = mem_jl(x, "timeslot", -1), c->gssi = mem_jl(x, "gssi", -1);
+            c->lo = (int)mem_jl(x, "low_cut", 0), c->hi = (int)mem_jl(x, "high_cut", 0);
+            c->nr = -1;
+            if (mem_json(x, "nr", v, sizeof(v)))
+                for (int k = 0; k < 4; k++)
+                    if (!strcmp(v, nr_val[k]))
+                        c->nr = k;
+            c->fargan = mem_json(x, "fargan", v, sizeof(v)) && v[0] ? !strcmp(v, "true") : -1;
+            if (mem_json(x, "sub", v, sizeof(v)))
+                c->sub = !strcmp(v, "ft4") ? 1 : !strcmp(v, "wspr") ? 2 : 0;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+}
+
+/* the channel in use when its mode is started, NULL in VFO */
+static const struct mem_ch *mem_cur(int mode)
+{
+    return mem.on && mem.idx < mem.n && mem.c[mem.idx].mode == mode ? &mem.c[mem.idx] : NULL;
+}
+
+/* the transmit power of a mode: the channel's if it has one */
+static void mem_power(int mode, float vfo, char *out, size_t n)
+{
+    const struct mem_ch *c = mem_cur(mode);
+    snprintf(out, n, "%g", (double)(c && c->power > 0 ? c->power : vfo));
+}
+
 static void tetra_start(int mode)
 {
     int a[2], b[2];
@@ -1814,12 +1972,14 @@ static void tetra_start(int mode)
     /* the identity: the tetra section of settings.yaml */
     char cell[32], issi[16], gssi[16], tn[4];
     tetra_ident_load();
-    snprintf(cell, sizeof(cell), "%ld:%ld:%ld", tid.v[TI_MCC], tid.v[TI_MNC], tid.v[TI_CC]);
+    const struct mem_ch *mc = mem_cur(mode); /* MEM: the channel's settings over the VFO's */
+    snprintf(cell, sizeof(cell), "%ld:%ld:%ld", mc && mc->mcc >= 0 ? mc->mcc : tid.v[TI_MCC],
+             mc && mc->mnc >= 0 ? mc->mnc : tid.v[TI_MNC], mc && mc->cc >= 0 ? mc->cc : tid.v[TI_CC]);
     tt.issi = tetra_issi();
-    tt.gssi = tid.v[TI_GSSI];
+    tt.gssi = mc && mc->gssi > 0 ? mc->gssi : tid.v[TI_GSSI];
     snprintf(issi, sizeof(issi), "%ld", tt.issi);
     snprintf(gssi, sizeof(gssi), "%ld", tt.gssi);
-    snprintf(tn, sizeof(tn), "%ld", tid.v[TI_TN]);
+    snprintf(tn, sizeof(tn), "%ld", mc && mc->ts > 0 ? mc->ts : tid.v[TI_TN]);
     char mix[16], dac[8], dc[40];
     snprintf(mix, sizeof(mix), "%.1f", cfg.mix);
     snprintf(dac, sizeof(dac), "%d", (int)cfg.dac);
@@ -1852,7 +2012,7 @@ static void tetra_start(int mode)
     if (tt.pid == 0 && mode == M_FT8) {
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        execl(FT8_BIN, "linht-ft8", "-f", f, "-m", f8_arg[f8.sub], "-x", ppm, "-l", lna, "-p", pga,
+        execl(FT8_BIN, "linht-ft8", "-f", f, "-m", f8_arg[mc ? mc->sub : f8.sub], "-x", ppm, "-l", lna, "-p", pga,
               "-a", att, agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
@@ -1864,12 +2024,12 @@ static void tetra_start(int mode)
         _exit(127);
     }
     if (tt.pid == 0 && mode == M_RADE) {
-        char pw[16], mic[8], nr[4];
+        char pw[16], mic[8], nr[12];
 
-        snprintf(nr, sizeof(nr), "%d", cfg.nr[nr_group(mode)]);
+        snprintf(nr, sizeof(nr), "%d", mc && mc->nr >= 0 ? mc->nr : cfg.nr[nr_group(mode)]);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        snprintf(pw, sizeof(pw), "%g", (double)*txp_of(mode));
+        mem_power(mode, *txp_of(mode), pw, sizeof(pw));
         snprintf(mic, sizeof(mic), "%d", cfg.fm_mic);
         execl(RADE_BIN, "linht-rade", "-P", pw, "-f", f, "-x", ppm, "-M", mix, "-d", dac, "-o", dc,
               "-g", mic, "-n", nr, "-l", lna, "-p", pga, "-A", att,
@@ -1877,34 +2037,45 @@ static void tetra_start(int mode)
         _exit(127);
     }
     if (tt.pid == 0 && is_analog(mode)) {
-        char band[24], sq[4], sh[16], em[4], mic[8], nr[4];
-        snprintf(nr, sizeof(nr), "%d", cfg.nr[nr_group(mode)]);
-        snprintf(band, sizeof(band), "%d:%d", cfg.ssb_lo, cfg.ssb_hi);
-        snprintf(sq, sizeof(sq), "%d", cfg.fm_sq);
-        snprintf(sh, sizeof(sh), "%d", cfg.fm_shift);
+        char band[24], sq[12], sh[24], em[4], mic[8], nr[12];
+        snprintf(nr, sizeof(nr), "%d", mc && mc->nr >= 0 ? mc->nr : cfg.nr[nr_group(mode)]);
+        snprintf(band, sizeof(band), "%d:%d", mc && mc->lo > 0 ? mc->lo : cfg.ssb_lo, mc && mc->hi > 0 ? mc->hi : cfg.ssb_hi);
+        snprintf(sq, sizeof(sq), "%d", mc && mc->sq >= 0 ? mc->sq : cfg.fm_sq);
+        /* a channel's shift: its TX minus its RX (none: the same, or receive only) */
+        snprintf(sh, sizeof(sh), "%ld", mc ? (mc->tx > 0 ? mc->tx - mc->rx : 0) : (long)cfg.fm_shift);
         snprintf(em, sizeof(em), "%d", (cfg.fm_pre ? 1 : 0) | (cfg.fm_de ? 2 : 0));
         snprintf(mic, sizeof(mic), "%d", cfg.fm_mic);
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
         char pw[16];
-        snprintf(pw, sizeof(pw), "%g", (double)*txp_of(mode)); /* the mode's level */
+        mem_power(mode, *txp_of(mode), pw, sizeof(pw)); /* the mode's level, or the channel's */
         bool own = mode == M_DAPNET || mode == M_APRS || mode == M_DMR || is_dv(mode);
         char bin[48], name[24];
         snprintf(name, sizeof(name), "linht-%s", own ? modes[mode].key : "analog");
         snprintf(bin, sizeof(bin), "/usr/bin/%s", name);
         execl(own ? bin : ANALOG_BIN, name, "-P", pw, "-m", modes[mode].key, "-f", f, "-x", ppm, "-l", lna,
               "-p", pga, "-A", att, "-M", mix, "-d", dac, "-o", dc, "-w", band,
-              "-b", cfg.fm_wide ? "25" : "12.5", "-q", sq, "-s", sh, "-e", em, "-g", mic, "-n", nr,
-              "-r", cfg.fm_rxtone, "-t", cfg.fm_txtone,
+              "-b", (mc && mc->bw ? mc->bw > 200 : cfg.fm_wide) ? "25" : "12.5", "-q", sq, "-s", sh, "-e", em,
+              "-g", mic, "-n", nr, "-r", mc && mc->rxtone[0] ? mc->rxtone : cfg.fm_rxtone,
+              "-t", mc && mc->txtone[0] ? mc->txtone : cfg.fm_txtone,
               agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
     if (tt.pid == 0 && mode == M_M17) {
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        char pw[16], nr[4];
-        snprintf(nr, sizeof(nr), "%d", cfg.nr[nr_group(mode)]);
-        snprintf(pw, sizeof(pw), "%g", (double)cfg.m17_w); /* M17 SET */
+        char pw[16], nr[12];
+        snprintf(nr, sizeof(nr), "%d", mc && mc->nr >= 0 ? mc->nr : cfg.nr[nr_group(mode)]);
+        mem_power(mode, cfg.m17_w, pw, sizeof(pw)); /* M17 SET, or the channel's */
+        if (mc) { /* the channel's destination, CAN and META, not those of M17 SET */
+            char can[12];
+            snprintf(can, sizeof(can), "%d", mc->can >= 0 ? mc->can : 0);
+            execl(M17_BIN, "linht-m17", "-R", "-P", pw, "-f", f, "-x", ppm, "-l", lna, "-p", pga,
+                  "-A", att, "-M", mix, "-d", dac, "-o", dc, "-S", cfg.call, "-n", nr,
+                  "-O", "-D", mc->dst[0] ? mc->dst : "@ALL", "-C", can, "-T", mc->meta[0] ? mc->meta : "none",
+                  "-E", mc->fargan >= 0 ? (mc->fargan ? "1" : "0") : (cfg.fargan ? "1" : "0"),
+                  agc.enabled ? (char *)NULL : "-G", (char *)NULL);
+        }
         execl(M17_BIN, "linht-m17", "-R", "-P", pw, "-f", f, "-x", ppm, "-l", lna, "-p", pga,
               "-A", att, "-M", mix, "-d", dac, "-o", dc, "-S", cfg.call, "-n", nr,
               agc.enabled ? (char *)NULL : "-G", (char *)NULL);
@@ -1913,9 +2084,9 @@ static void tetra_start(int mode)
     if (tt.pid == 0) {
         dup2(a[0], STDIN_FILENO);
         dup2(b[1], STDOUT_FILENO);
-        char pw[16], nr[4], sck[4];
-        snprintf(nr, sizeof(nr), "%d", cfg.nr[nr_group(mode)]);
-        snprintf(pw, sizeof(pw), "%g", (double)cfg.tetra_w); /* TETRA SET */
+        char pw[16], nr[12], sck[4];
+        snprintf(nr, sizeof(nr), "%d", mc && mc->nr >= 0 ? mc->nr : cfg.nr[nr_group(mode)]);
+        mem_power(mode, cfg.tetra_w, pw, sizeof(pw)); /* TETRA SET, or the channel's */
         snprintf(sck, sizeof(sck), "%d", cfg.tetra_sck);      /* TX cipher, 0: clear */
         execl(TETRA_BIN, "linht-tetra", "-w", pw, "-m", mode == M_DMO ? "dmo" : "tmo",
               "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, "-c", cell,
@@ -2686,7 +2857,7 @@ static void tetra_stop(void)
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_MVIA, S_FSET, S_REMOTE,
               S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET, S_TKEYS, S_TKEY, S_TCWARN, S_MKEYS, S_MKEY,
-              S_LOG, S_LOGV, S_LDEL };
+              S_LOG, S_LOGV, S_LDEL, S_CHLIST, S_MEMNONE };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -2745,16 +2916,34 @@ static void header(const char *title)
         bx = ex;
     }
     /* no icon while GNSS is off: in the settings (gnssd reports "on" for
-     * a moment after its start, until the receiver is in standby), or in
-     * standby */
-    if (!cfg.gnss_on || (gns.ok && !strcmp(gns.power, "standby")))
-        return;
-    Color sc = !gns.ok || !strcmp(gns.power, "off") ? C_DIM : gnss_fix() ? C_OK : C_WARN;
-    int sx = bx - 3 - 10;
-    for (int r = 0; r < 10; r++)
-        for (int c = 0; c < 10; c++)
-            if (sat_icon[r][c] == '#')
-                DrawPixel(sx + c, 1 + r, sc);
+     * a moment after its start, until the receiver is in standby), in
+     * standby, or off */
+    if (cfg.gnss_on && gns.ok && strcmp(gns.power, "standby") && strcmp(gns.power, "off")) {
+        Color sc = gnss_fix() ? C_OK : C_WARN;
+        int sx = bx - 3 - 7;
+        for (int r = 0; r < 10; r++)
+            for (int c = 0; c < 7; c++)
+                if (pin_icon[r][c] == '#')
+                    DrawPixel(sx + c, 1 + r, sc);
+        bx = sx;
+    }
+    /* MEM: a white M on the selection blue, one pixel of blue around it */
+    if (mem.on && (scr == S_RX || scr == S_CHLIST)) {
+        const unsigned char *g = fu_font6x12['M' - FU_FONT_FIRST];
+        int r0 = 12, r1 = -1, c0 = 6, c1 = -1;
+        for (int r = 0; r < FU_FONT_H; r++)
+            for (int c = 0; c < FU_FONT_W; c++)
+                if (g[r] & (0x80 >> c)) {
+                    r0 = r < r0 ? r : r0, r1 = r > r1 ? r : r1;
+                    c0 = c < c0 ? c : c0, c1 = c > c1 ? c : c1;
+                }
+        int bw = c1 - c0 + 3, bh = r1 - r0 + 3, x0 = bx - 3 - bw, y0 = (12 - bh) / 2;
+        rect(x0, y0, bw, bh, C_SEL);
+        for (int r = r0; r <= r1; r++)
+            for (int c = c0; c <= c1; c++)
+                if (g[r] & (0x80 >> c))
+                    DrawPixel(x0 + 1 + c - c0, y0 + 1 + r - r0, C_TXT);
+    }
 }
 
 /* the bottom line of a mode window: a new message as the envelope and a
@@ -6551,6 +6740,147 @@ static void start_mode(int m)
     scr = S_RX;
 }
 
+/* MEM: use channel i, its mode started with its settings */
+static void mem_use(int i)
+{
+    if (mem.n <= 0)
+        return;
+    mem.idx = (i % mem.n + mem.n) % mem.n;
+    const struct mem_ch *c = &mem.c[mem.idx];
+    if (tt.pid > 0)
+        tetra_stop();
+    st.mode = c->mode;
+    st.freq[c->mode] = c->rx;
+    entry[0] = '\0';
+    for (int k = 0; k < STEPS_N; k++)
+        if (steps[k] == modes[c->mode].step)
+            step_idx = k;
+    if (c->mode == M_FT8) /* the channel's submode, on its frequency */
+        f8.sub = c->sub, f8.n = 0;
+    mem.last_id = c->id;
+    tetra_start(c->mode);
+    save_state();
+    scr = S_RX;
+}
+
+/* VFO -> MEM: from the channel last used */
+static void mem_enter(void)
+{
+    mem_load();
+    if (mem.n == 0) {
+        scr = S_MEMNONE;
+        return;
+    }
+    if (!mem.on) {
+        mem.vfo_mode = st.mode;
+        mem.vfo_sub = f8.sub;
+        memcpy(mem.vfo_freq, st.freq, sizeof(mem.vfo_freq));
+    }
+    int start = 0;
+    for (int i = 0; i < mem.n; i++)
+        if (mem.c[i].id == mem.last_id)
+            start = i;
+    mem.on = true;
+    mem_use(start);
+}
+
+/* MEM -> VFO: the mode and the frequencies as they were, started again if
+ * restart (else only given back, the caller stops the mode) */
+static void mem_leave(bool restart)
+{
+    if (!mem.on)
+        return;
+    mem.on = false;
+    memcpy(st.freq, mem.vfo_freq, sizeof(mem.vfo_freq));
+    f8.sub = mem.vfo_sub;
+    st.freq[M_FT8] = f8.freq[f8.sub];
+    if (restart) {
+        if (tt.pid > 0)
+            tetra_stop();
+        start_mode(mem.vfo_mode);
+    } else {
+        st.mode = mem.vfo_mode;
+        save_state();
+    }
+}
+
+/* a channel that only receives: PTT is refused */
+static bool mem_rx_only(void)
+{
+    return mem.on && mem.idx < mem.n && mem.c[mem.idx].tx == 0;
+}
+
+/* the short name of a mode in the channel list, 4 characters at most */
+static const char *mem_mode_short(int m)
+{
+    switch (m) {
+    case M_DMO: return "DMO";
+    case M_TETRA: return "TMO";
+    case M_DAPNET: return "DAPN";
+    case M_DSTAR: return "DSTR";
+    case M_DPMR: return "DPMR";
+    default: return modes[m].tile;
+    }
+}
+
+static int chl_sel, chl_top;
+
+static void draw_chlist(void)
+{
+    char pos[16];
+    header("CHANNELS");
+    if (chl_sel < chl_top)
+        chl_top = chl_sel;
+    if (chl_sel >= chl_top + 8)
+        chl_top = chl_sel - 7;
+    for (int k = 0; k < 8 && chl_top + k < mem.n; k++) {
+        const struct mem_ch *c = &mem.c[chl_top + k];
+        int y = 14 + 12 * k;
+        bool sel = chl_top + k == chl_sel;
+        char n[12], f[24], name[32];
+        if (sel)
+            rect(0, y - 1, W, 12, C_SEL);
+        snprintf(n, sizeof(n), "%02d", chl_top + k + 1);
+        text(2, y, sel ? C_TXT : C_DIM, n);
+        text(2 + 3 * FW, y, sel ? C_TXT : C_WARN, mem_mode_short(c->mode));
+        utf8_cut(name, sizeof(name), c->name, 7);
+        text(2 + 8 * FW, y, C_TXT, name);
+        snprintf(f, sizeof(f), "%ld.%06ld", c->rx / 1000000, c->rx % 1000000);
+        rtext(158, y, sel ? C_TXT : C_VAL, f);
+    }
+    snprintf(pos, sizeof(pos), "%d/%d", chl_sel + 1, mem.n);
+    footer(AR_UD "  ENT use  ESC back", pos);
+}
+
+static void keys_chlist(enum key k)
+{
+    switch (k) {
+    case K_UP: chl_sel = (chl_sel + mem.n - 1) % mem.n; break;
+    case K_DOWN: chl_sel = (chl_sel + 1) % mem.n; break;
+    case K_ENT: mem_use(chl_sel); break;
+    case K_ESC: scr = S_RX; break;
+    default: break;
+    }
+}
+
+static void draw_memnone(void)
+{
+    header("MEM");
+    text(2, 14 + 12, C_DIM, "No channels yet.");
+    text(2, 14 + 12 * 3, C_DIM, "Add them through the web");
+    text(2, 14 + 12 * 4, C_DIM, "UI:");
+    text(2 + 4 * FW, 14 + 12 * 4, C_VAL, "Channels (Radio group)");
+    footer("ESC back", NULL);
+}
+
+static void keys_memnone(enum key k)
+{
+    if (k == K_ESC || k == K_ENT)
+        scr = S_RX;
+}
+
+static double ent_since; /* ENT went down in a receive screen, 0 not */
+
 static void keys_modes(enum key k)
 {
     switch (k) {
@@ -6717,7 +7047,17 @@ static void draw_rx(void)
             snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].tile, nr, fg);
         header(t);
     }
-    if (entry[0]) {
+    const struct mem_ch *mc = mem_cur(st.mode); /* MEM: the channel in use */
+    if (mc && entry[0]) { /* a channel by its number */
+        snprintf(f, sizeof(f), "CH %s_", entry);
+        text_s(2, 14, 2, C_WARN, f);
+    } else if (mc && !tt.tx) { /* its name where the frequency is */
+        char nm[40], pos[32];
+        utf8_cut(nm, sizeof(nm), mc->name, 13);
+        text_s(2, 14, 2, C_OK, nm);
+        snprintf(pos, sizeof(pos), "CH %d/%d", mem.idx + 1, mem.n);
+        rtext(158, 26, C_DIM, pos);
+    } else if (entry[0]) {
         snprintf(f, sizeof(f), "%s_", entry);
         text_s(2, 14, 2, C_WARN, f);
     } else {
@@ -6728,7 +7068,8 @@ static void draw_rx(void)
         snprintf(f, sizeof(f), "%3ld.%06ld", hz / 1000000, hz % 1000000);
         text_s(2, 14, 2, tt.tx ? C_BAD : C_VAL, f);
     }
-    text(136, 26, C_DIM, "MHz");
+    if (!(mc && !tt.tx && !entry[0]))
+        text(136, 26, C_DIM, "MHz");
     if (tt.pid > 0)
         draw_bars();
 
@@ -6749,6 +7090,8 @@ static void draw_rx(void)
                 labs(tt.rx_hz - st.freq[st.mode]) >= 12500;
     if (away)
         kv(3, false, "RX on", C_WARN, "%.4f %s", tt.rx_hz / 1e6, tt.rx_why);
+    else if (mc && !lsd) /* MEM: the channel's frequency, to the hertz */
+        kv(3, false, "RX", C_VAL, "%ld.%06ld MHz", mc->rx / 1000000, mc->rx % 1000000);
     else if (!lsd)
         kv(3, false, "Step", C_VAL, "%s", s);
     if (st.mode == M_M17) {
@@ -6972,7 +7315,12 @@ static void draw_rx(void)
             return;
         }
     }
-    footer(entry[0] ? "* .  ENT save  ESC cancel" :
+    if (mc && mc->tx > 0 && mc->tx != mc->rx) { /* MEM, a repeater: where it transmits */
+        rect(0, 14 + 12 * 4 - 1, W, 13, C_BG); /* the row and the bottom of its glyphs (descenders) */
+        kv(4, false, "TX", C_VAL, "%ld.%06ld MHz", mc->tx / 1000000, mc->tx % 1000000);
+    }
+    footer(mc && !(tt.info_msg && tt.info[3][0]) ? (entry[0] ? "0-9 channel  ENT go  ESC" : AR_UD " chan  0-9  hold ENT VFO") :
+           entry[0] ? "* .  ENT save  ESC cancel" :
            tt.info_msg && tt.info[3][0] && !tt.tx ? (is_analog(st.mode) ? "ENT read  0-9 freq" : is_tetra(st.mode) ? "ENT read  # sds  * set" : "ENT read  # sms  * set") :
            st.mode == M_M17 ? (tt.heard[0] ? "ENT LSD  # sms  * set" :
                                                              "PTT  # sms  * set 0-9 freq") :
@@ -8566,7 +8914,7 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_PTT || k == K_PTT_UP) {
-            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41 || st.mode == M_FT8 || st.mode == M_APRS || st.mode == M_DMR || is_dv(st.mode)) {
+            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41 || st.mode == M_FT8 || st.mode == M_APRS || st.mode == M_DMR || is_dv(st.mode) || mem_rx_only()) {
                 if (k == K_PTT)
                     say("receive only");
                 return;
@@ -8589,6 +8937,7 @@ static void keys_rx(enum key k)
         }
         if (k == K_ESC && !n) {
             tetra_stop();
+            mem_leave(false); /* the RADIO list: next time the VFO */
             scr = S_MODES;
             return;
         }
@@ -8623,6 +8972,48 @@ static void keys_rx(enum key k)
         }
     }
 
+    /* MEM: up and down the channels, left and right their list, digits and
+     * ENT a channel by its number */
+    if (mem.on) {
+        if (n && k == K_ENT) {
+            int c = atoi(entry);
+            entry[0] = '\0';
+            if (c >= 1 && c <= mem.n)
+                mem_use(c - 1);
+            else
+                say("no such channel");
+            return;
+        }
+        if (n && k >= K_0 && k <= K_9 && n < 4) {
+            entry[n] = (char)('0' + (k - K_0));
+            entry[n + 1] = '\0';
+            return;
+        }
+        if (n && k == K_ESC) {
+            entry[0] = '\0';
+            return;
+        }
+        if (n && k == K_LEFT) {
+            entry[n - 1] = '\0';
+            return;
+        }
+        if (!n && (k == K_UP || k == K_DOWN)) {
+            mem_use(mem.idx + (k == K_UP ? 1 : -1));
+            return;
+        }
+        if (!n && (k == K_LEFT || k == K_RIGHT)) {
+            chl_sel = mem.idx;
+            scr = S_CHLIST;
+            return;
+        }
+        if (!n && k >= K_0 && k <= K_9) {
+            entry[0] = (char)('0' + (k - K_0));
+            entry[1] = '\0';
+            return;
+        }
+        if (n)
+            return;
+    }
     if (n) {
         if (k >= K_0 && k <= K_9 && n < 10) {
             entry[n] = (char)('0' + (k - K_0));
@@ -8909,6 +9300,12 @@ int main(void)
                 if (d)
                     continue;
             }
+            /* ENT in a receive screen: short as always, held MEM_HOLD_S
+             * switches VFO and MEM (below, when it is let go or long enough) */
+            if (scr == S_RX && k == K_ENT && !entry[0]) {
+                ent_since = now_s();
+                continue;
+            }
             switch (scr) {
             case S_DEMO: break;
             case S_MAIN: keys_main(k); break;
@@ -8941,6 +9338,8 @@ int main(void)
             case S_LOG: keys_log(k); break;
             case S_LOGV: keys_logv(k); break;
             case S_LDEL: keys_ldel(k); break;
+            case S_CHLIST: keys_chlist(k); break;
+            case S_MEMNONE: keys_memnone(k); break;
             case S_MSET: keys_mset(k); break;
             case S_SATS: keys_sats(k); break;
             case S_CAL: keys_cal(k); break;
@@ -8959,6 +9358,22 @@ int main(void)
                     scr = S_MAIN;
                 }
                 break;
+            }
+        }
+        if (ent_since > 0) {
+            if (scr != S_RX) {
+                ent_since = 0;
+            } else if (!key_held(K_ENT)) { /* let go: a short press */
+                ent_since = 0;
+                keys_rx(K_ENT);
+                need_draw = true;
+            } else if (now_s() - ent_since >= MEM_HOLD_S) {
+                ent_since = 0;
+                if (mem.on)
+                    mem_leave(true);
+                else
+                    mem_enter();
+                need_draw = true;
             }
         }
         if (cfg.rx_light && rx_active()) { /* the light as after a key */
@@ -9092,6 +9507,8 @@ int main(void)
         case S_LOG: draw_log(); break;
         case S_LOGV: draw_logv(); break;
         case S_LDEL: draw_ldel(); break;
+        case S_CHLIST: draw_chlist(); break;
+        case S_MEMNONE: draw_memnone(); break;
         case S_MSET: draw_mset(); break;
         case S_SATS: draw_sats(); break;
         case S_CAL: draw_cal(); break;
