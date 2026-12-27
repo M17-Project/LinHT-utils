@@ -26,6 +26,14 @@
  *   -56 dBFS powered, -47 dBFS not, 2026-11-14). Switching off only the
  *   driver does not (-57.9 dBFS either way, 2026-12-05), and it ends the
  *   faint hiss of the class-D stage at the bottom.
+ *
+ * At boot alsactl restores the mixer of the last shutdown after this has
+ * set it (udev when the card comes, then alsa-restore.service, 2026-12-27:
+ * at 5.1 and 5.4 s, this at 4 s). The knob does not move, so the saved
+ * level stayed: sound with the knob at 0. For BOOT_S after the card is
+ * there the knob's level is written again every second. Later the
+ * controls are only written when the knob moves: the FART field UI sets
+ * its own speaker level while it runs.
  */
 #include <alsa/asoundlib.h>
 #include <fcntl.h>
@@ -35,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "knob.h"
@@ -47,8 +56,16 @@
 #define DB_KNEE -24.0     /* at KNEE_FRAC of the rotation */
 #define KNEE_FRAC 0.15
 #define DB_MAX 24.0       /* the top of the hardware, clean with speech */
+#define BOOT_S 30         /* the knob's level again and again after the card comes */
 
 static volatile sig_atomic_t quit;
+
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
 
 static void on_signal(int s)
 {
@@ -115,6 +132,7 @@ int main(void)
     snd_mixer_elem_t *ea, *ed;
     snd_mixer_t *m = NULL;
     int fd = -1, last_raw = -1000, last_a = -1, last_d = -1, last_sw = -1;
+    double opened = 0, again = 0; /* when the card came, the next write of the same level */
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -124,6 +142,15 @@ int main(void)
         if (!m && !(m = mixer_open(&ea, &ed))) { /* the card can come late at boot */
             sleep(1);
             continue;
+        }
+        if (!opened)
+            opened = again = now_s();
+        if (now_s() - opened < BOOT_S && now_s() >= again) {
+            /* the boot: as if nothing was written yet, the level once more */
+            last_raw = -1000;
+            last_a = last_sw = -1;
+            last_d = 4; /* above the top step: the driver goes down first, no jump up */
+            again += 1;
         }
         int raw = read_knob(fd);
         if (raw < 0 || abs(raw - last_raw) < JITTER) {
