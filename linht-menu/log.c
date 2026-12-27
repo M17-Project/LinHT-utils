@@ -142,9 +142,18 @@ void log_close(struct logger *lg, time_t now)
     lg->open_key[0] = '\0';
 }
 
+static void dmr_close(struct logger *lg, int s, time_t now)
+{
+    if (lg->dmr_id[s])
+        update(lg, lg->dmr_id[s], (int)(now - lg->dmr_ts[s]), NULL, false, 0, 0);
+    lg->dmr_id[s] = 0;
+}
+
 void log_end(struct logger *lg, time_t now)
 {
     log_close(lg, now);
+    for (int s = 0; s < 3; s++)
+        dmr_close(lg, s, now);
     lg->t_src[0] = lg->t_dst[0] = lg->t_what[0] = '\0';
     lg->cell[0] = lg->chan[0] = '\0';
     lg->frames = lg->bad = 0;
@@ -298,6 +307,114 @@ void log_feed(struct logger *lg, const char *mode, long freq, const char *own, b
         if (lg->open_kind == 's')
             log_close(lg, now);
         return;
+    }
+
+    /* DMR: CALL SLOT CC G|P SRC DST FLAGS, END SLOT SRC, ALIAS, GPS, DATA */
+    if (!strncmp(l, "DMR ", 4)) {
+        int s, cc;
+        char g, fl[8];
+        unsigned src, dst;
+        float lat, lon;
+        n = 0;
+        if (sscanf(l, "DMR CALL %d %d %c %u %u %7s", &s, &cc, &g, &src, &dst, fl) == 6 && s >= 0 && s <= 2) {
+            char k[40], ch[24];
+            dmr_close(lg, s, now);
+            snprintf(a, sizeof(a), "%u", src);
+            snprintf(b, sizeof(b), "%u", dst);
+            snprintf(k, sizeof(k), "%s%s%s", g == 'G' ? "group" : "private", strchr(fl, 'E') ? " emergency" : "",
+                     strchr(fl, 'X') ? " encrypted" : "");
+            if (s)
+                snprintf(ch, sizeof(ch), "TS%d CC%d", s, cc);
+            else
+                snprintf(ch, sizeof(ch), "CC%d", cc);
+            lg->dmr_id[s] = add(lg, now, mode, freq, "rx", a, b, "", false, 0, 0);
+            lg->dmr_ts[s] = now;
+            lg->dmr_src[s] = src;
+            set_col(lg, lg->dmr_id[s], "kind", k, 0);
+            set_col(lg, lg->dmr_id[s], "chan", ch, 0);
+        } else if (sscanf(l, "DMR END %d %u", &s, &src) == 2 && s >= 0 && s <= 2) {
+            if (lg->dmr_src[s] == src)
+                dmr_close(lg, s, now);
+        } else if (sscanf(l, "DMR ALIAS %d %u %n", &s, &src, &n) == 2 && n > 0 && s >= 0 && s <= 2) {
+            if (lg->dmr_id[s] && lg->dmr_src[s] == src)
+                set_col(lg, lg->dmr_id[s], "text", l + n, 0);
+        } else if (sscanf(l, "DMR GPS %d %u %f %f", &s, &src, &lat, &lon) == 4 && s >= 0 && s <= 2) {
+            if (lg->dmr_id[s] && lg->dmr_src[s] == src)
+                update(lg, lg->dmr_id[s], (int)(now - lg->dmr_ts[s]), NULL, true, lat, lon);
+        } else if (sscanf(l, "DMR DATA %d %d %c %u %u", &s, &cc, &g, &src, &dst) == 5) {
+            snprintf(a, sizeof(a), "%u", src);
+            snprintf(b, sizeof(b), "%u", dst);
+            long long id = add(lg, now, mode, freq, "rx", a, b, "data header", false, 0, 0);
+            set_col(lg, id, "kind", g == 'G' ? "group data" : "private data", 0);
+        }
+        return;
+    }
+
+    /* YSF, NXDN, D-STAR, dPMR: a call row each */
+    {
+        char x[4][24], gc;
+        int ran, dgid, dt, cc;
+        unsigned src, dst;
+        n = 0;
+        if (sscanf(l, "YSF CALL %23s %23s %c %d %d", x[0], x[1], &gc, &dgid, &dt) == 5) {
+            char k[40];
+            snprintf(k, sizeof(k), "%s DG-ID %d", gc == 'G' ? "group" : "individual", dgid);
+            open_row(lg, 'c', x[0], now, mode, freq, "rx", x[0], strcmp(x[1], "-") ? x[1] : "", "", false, 0, 0);
+            set_col(lg, lg->open_id, "kind", k, 0);
+            return;
+        }
+        if (sscanf(l, "YSF RPT %23s %23s %23s", x[0], x[1], x[2]) == 3) {
+            if (lg->open_kind == 'c' && !strcmp(lg->open_key, x[0])) {
+                char v[48];
+                snprintf(v, sizeof(v), "%s %s", x[1], x[2]);
+                set_col(lg, lg->open_id, "via", v, 0);
+            }
+            return;
+        }
+        if (sscanf(l, "NXDN CALL %d %c %u %u", &ran, &gc, &src, &dst) == 4) {
+            char ch[16];
+            snprintf(a, sizeof(a), "%u", src);
+            snprintf(b, sizeof(b), "%u", dst);
+            snprintf(ch, sizeof(ch), "RAN %d", ran);
+            open_row(lg, 'c', a, now, mode, freq, "rx", a, b, "", false, 0, 0);
+            set_col(lg, lg->open_id, "kind", gc == 'G' ? "group" : "individual", 0);
+            set_col(lg, lg->open_id, "chan", ch, 0);
+            return;
+        }
+        if (sscanf(l, "NXDN DATA %d %c %u %u", &ran, &gc, &src, &dst) == 4) {
+            snprintf(a, sizeof(a), "%u", src);
+            snprintf(b, sizeof(b), "%u", dst);
+            long long id = add(lg, now, mode, freq, "rx", a, b, "data", false, 0, 0);
+            set_col(lg, id, "kind", gc == 'G' ? "group data" : "individual data", 0);
+            return;
+        }
+        if (sscanf(l, "DSTAR CALL %23s %23s %23s %23s", x[0], x[1], x[2], x[3]) == 4) {
+            char v[48];
+            open_row(lg, 'c', x[0], now, mode, freq, "rx", x[0], strcmp(x[1], "-") ? x[1] : "", "", false, 0, 0);
+            snprintf(v, sizeof(v), "%s %s", x[2], x[3]);
+            set_col(lg, lg->open_id, "via", v, 0);
+            return;
+        }
+        if (sscanf(l, "DSTAR TEXT %23s %n", x[0], &n) == 1 && n > 0) {
+            if (lg->open_kind == 'c' && !strcmp(lg->open_key, x[0]))
+                set_col(lg, lg->open_id, "text", l + n, 0);
+            return;
+        }
+        if (sscanf(l, "DPMR CALL %23s %23s %d %3s", x[0], x[1], &cc, x[2]) == 4) {
+            char ch[16];
+            snprintf(ch, sizeof(ch), "CC %d", cc);
+            open_row(lg, 'c', x[1], now, mode, freq, "rx", x[1], x[0], "", false, 0, 0);
+            set_col(lg, lg->open_id, "chan", ch, 0);
+            if (x[2][0] == 'E')
+                set_col(lg, lg->open_id, "kind", "emergency", 0);
+            return;
+        }
+        if (!strncmp(l, "YSF END", 7) || !strncmp(l, "NXDN END", 8) || !strncmp(l, "DSTAR END", 9) ||
+            !strncmp(l, "DPMR END", 8)) {
+            if (lg->open_kind == 'c')
+                log_close(lg, now);
+            return;
+        }
     }
 
     /* DAPNET: PAGE RIC FUNC BAUD ERRORS ok|damaged TEXT, whole pages only */

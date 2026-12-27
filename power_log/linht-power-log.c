@@ -143,9 +143,13 @@ static void menu_mode(char *m, size_t n)
 /* which of the radio programs run: a short list, "-" for none */
 static void programs(char *out, size_t n)
 {
-    static const char *const names[] = { "linht-analog", "linht-m17", "linht-tetra", "linht-zmq-proxy" };
-    static const char *const shown[] = { "analog", "m17", "tetra", "zmq_proxy" };
-    bool on[5] = { 0 };
+    static const char *const names[] = { "linht-analog", "linht-dapnet", "linht-aprs", "linht-dmr", "linht-ysf",
+                                         "linht-nxdn", "linht-dstar", "linht-dpmr", "linht-m17", "linht-tetra",
+                                         "linht-zmq-proxy" };
+    static const char *const shown[] = { "analog", "dapnet", "aprs", "dmr", "ysf", "nxdn", "dstar", "dpmr", "m17",
+                                         "tetra", "zmq_proxy" };
+    enum { NP = sizeof(names) / sizeof(names[0]) };
+    bool on[NP + 1] = { 0 }; /* and som_rx */
     DIR *d = opendir("/proc");
     struct dirent *e;
 
@@ -160,7 +164,7 @@ static void programs(char *out, size_t n)
         if (fgets(c, sizeof(c), f))
             c[strcspn(c, "\n")] = '\0';
         fclose(f);
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < NP; i++)
             if (!strcmp(c, names[i]))
                 on[i] = true;
         if (!strcmp(c, "python3")) { /* som_rx of SATS: its command line */
@@ -173,7 +177,7 @@ static void programs(char *out, size_t n)
                     if (!cl[i])
                         cl[i] = ' ';
                 if (strstr(cl, "som_rx") || strstr(cl, "som_fm"))
-                    on[4] = true;
+                    on[NP] = true;
                 fclose(f);
             }
         }
@@ -181,10 +185,10 @@ static void programs(char *out, size_t n)
     if (d)
         closedir(d);
     out[0] = '\0';
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i <= NP; i++)
         if (on[i])
             snprintf(out + strlen(out), n - strlen(out), "%s%s", out[0] ? "+" : "",
-                     i < 4 ? shown[i] : "som_rx");
+                     i < NP ? shown[i] : "som_rx");
     if (!out[0])
         snprintf(out, n, "-");
 }

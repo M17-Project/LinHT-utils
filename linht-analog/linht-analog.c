@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
+ * Built once per program (Makefile): linht-analog (FM, AM, USB, LSB) and,
+ * with LINHT_DAPNET, LINHT_APRS, LINHT_DMR, LINHT_YSF, LINHT_NXDN, LINHT_DSTAR
+ * or LINHT_DPMR, linht-dapnet, linht-aprs, linht-dmr, linht-ysf, linht-nxdn,
+ * linht-dstar and linht-dpmr: that mode's decoder on the FM receiver's
+ * discriminator, receive only, no speaker.
+ *
  * linht-analog: the analog modes of the LinHT, FM, USB and LSB (receive and
  * transmit) and AM (receive), run by linht-menu like linht-m17 -R: it owns
  * the SX1255 and hw:SX1255, commands come on stdin, events go to stdout.
@@ -31,15 +37,39 @@
  * code, polynomial 0xC75, data = 0x800 | code, check bits on top, sent
  * LSB first at 134.4 bit/s, repeated. Normal: a 1 is a positive deviation.
  *
- * DAPNET (-m dapnet): FM receive on a 25 kHz channel, the speaker off, the
+ * linht-dapnet (DAPNET): FM receive on a 25 kHz channel, the speaker off, the
  * POCSAG decoder of pocsag.h on the discriminator (512, 1200 and 2400
  * bit/s, either polarity), every page as "PAGE RIC FUNC BAUD ERRORS ok|damaged
  * TEXT". It does not transmit.
  *
- * APRS (-m aprs): the same receiver with the AFSK 1200 decoder of aprs.h,
+ * linht-aprs (APRS): the same receiver with the AFSK 1200 decoder of aprs.h,
  * every packet as "APRS SRC LAT LON TO TEXT" (LAT and LON in degrees or "-",
  * TO the addressee of a message or "-", TEXT the object, comment, status
  * or message), the whole packet in TNC2 form to the journal. No transmit.
+ *
+ * linht-dmr (DMR): the receiver on a 12.5 kHz channel with dmr.h, signalling
+ * only (the voice is AMBE+2 and stays undecoded), no speaker, no transmit:
+ *   DMR CALL SLOT CC G|P SRC DST FLAGS   a call (FLAGS: E emergency, X
+ *                                        encrypted, - neither)
+ *   DMR END SLOT SRC                     its end (terminator or quiet)
+ *   DMR ALIAS SLOT SRC TEXT              the talker alias
+ *   DMR GPS SLOT SRC LAT LON             the position in the link control
+ *   DMR DATA SLOT CC G|P SRC DST FORMAT  a data header
+ *   DMR CSBK SLOT CC OPCODE SRC DST      a CSBK (OPCODE in hex)
+ * SLOT 0: not known (a mobile's uplink).
+ *
+ * linht-ysf, linht-nxdn, linht-dstar, linht-dpmr: the same, with
+ * ysf.h, nxdn.h, dstar.h, dpmr.h (fsk4.h their demodulator, dvfec.h their
+ * codes), signalling only:
+ *   YSF CALL SRC DST G|I DGID DT        DST "-" not known, DT the data type
+ *   YSF RPT SRC DOWN UP                 the repeater's callsigns
+ *   YSF END SRC
+ *   NXDN CALL|END|DATA RAN G|I SRC DST  unit and group IDs
+ *   DSTAR CALL MY YOUR RPT1 RPT2 FLAGS  MY as CALL/SUFFIX, FLAGS in hex
+ *   DSTAR TEXT MY TEXT                  the slow data text message
+ *   DSTAR END MY
+ *   DPMR CALL|END CALLED CALLING CC E|- the IDs as 7 digits, colour code
+ * Callsigns with spaces inside have them as "_".
  *
  * Emphasis: 6 dB/octave from 212 Hz (750 us, TIA-603), normalised to 1 kHz.
  * Pre-emphasis on transmit and de-emphasis on receive can be set apart.
@@ -71,8 +101,41 @@
 #include "../nr/nr.h"
 #include "../rxagc/rx_agc.h"
 #include "../rxagc/rx_meter.h"
-#include "aprs.h"
+#if defined(LINHT_DAPNET) || defined(LINHT_APRS) || defined(LINHT_DMR) || defined(LINHT_YSF) || \
+    defined(LINHT_NXDN) || defined(LINHT_DSTAR) || defined(LINHT_DPMR)
+#define LINHT_DATA /* a decoder program, receive only */
+#endif
+#if defined(LINHT_DAPNET)
+#define PROG "linht-dapnet"
+#define DM_ONE DM_DAPNET
 #include "pocsag.h"
+#elif defined(LINHT_APRS)
+#define PROG "linht-aprs"
+#define DM_ONE DM_APRS
+#include "aprs.h"
+#elif defined(LINHT_DMR)
+#define PROG "linht-dmr"
+#define DM_ONE DM_DMR
+#include "dmr.h"
+#elif defined(LINHT_YSF)
+#define PROG "linht-ysf"
+#define DM_ONE DM_YSF
+#include "ysf.h"
+#elif defined(LINHT_NXDN)
+#define PROG "linht-nxdn"
+#define DM_ONE DM_NXDN
+#include "nxdn.h"
+#elif defined(LINHT_DSTAR)
+#define PROG "linht-dstar"
+#define DM_ONE DM_DSTAR
+#include "dstar.h"
+#elif defined(LINHT_DPMR)
+#define PROG "linht-dpmr"
+#define DM_ONE DM_DPMR
+#include "dpmr.h"
+#else
+#define PROG "linht-analog"
+#endif
 
 #define SPI_DEV "/dev/spidev0.0"
 #define GPIO_CHIP "/dev/gpiochip0"
@@ -137,19 +200,45 @@ static pthread_mutex_t setl = PTHREAD_MUTEX_INITIALIZER;
 
 /* DAPNET and APRS: FM receive with a decoder, no speaker, no transmitter */
 static bool pager;
-static bool aprs_mode; /* APRS, else DAPNET */
+/* which decoder: DAPNET, APRS (wide channel), the digital voice modes
+ * (narrow, signalling only) */
+enum { DM_DAPNET, DM_APRS, DM_DMR, DM_YSF, DM_NXDN, DM_DSTAR, DM_DPMR };
+static const char *const dm_name[] = { "dapnet", "aprs", "dmr", "ysf", "nxdn", "dstar", "dpmr" };
+#ifdef LINHT_DATA
+enum { DM_FIRST = DM_ONE, DM_LAST = DM_ONE }; /* its own mode only */
+static int dmode = DM_ONE;
+#if defined(LINHT_DAPNET)
 static struct pocsag pg;
+#elif defined(LINHT_APRS)
 static struct aprs ap;
+#elif defined(LINHT_DMR)
+static struct dmr dm;
+#elif defined(LINHT_YSF)
+static struct ysf ys;
+#elif defined(LINHT_NXDN)
+static struct nxdn nx;
+#elif defined(LINHT_DSTAR)
+static struct dstar dsr;
+#else
+static struct dpmr dp;
+#endif
+#else
+enum { DM_FIRST = 1, DM_LAST = 0 }; /* linht-analog: none of them */
+static int dmode;
+#endif
 
 static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+#ifdef LINHT_DAPNET
 static void on_page(void *user, const struct pocsag_page *p)
 {
     (void)user;
     ev("PAGE %u %d %d %d %s %s", p->ric, p->func, p->baud, p->errors, p->damaged ? "damaged" : "ok",
        p->text);
 }
+#endif
 
+#ifdef LINHT_APRS
 static void on_aprs(void *user, const struct aprs_pkt *p)
 {
     char la[16] = "-", lo[16] = "-", text[300];
@@ -167,8 +256,77 @@ static void on_aprs(void *user, const struct aprs_pkt *p)
         if (*c == '\n' || *c == '\r')
             *c = ' ';
     ev("APRS %s %s %s %s %s", p->src, la, lo, p->msg ? p->msg_to : "-", text);
-    fprintf(stderr, "linht-analog: %s\n", p->tnc2); /* the journal */
+    fprintf(stderr, PROG ": %s\n", p->tnc2); /* the journal */
 }
+#endif
+#ifdef LINHT_DMR
+static void on_dmr(void *user, const struct dmr_ev *e)
+{
+    char t[48];
+    (void)user;
+    switch (e->type) {
+    case DMR_EV_CALL:
+        ev("DMR CALL %d %d %c %u %u %s%s%s", e->slot, e->cc, e->group ? 'G' : 'P', e->src, e->dst,
+           e->emergency ? "E" : "", e->encrypted ? "X" : "", e->emergency || e->encrypted ? "" : "-");
+        break;
+    case DMR_EV_END: ev("DMR END %d %u", e->slot, e->src); break;
+    case DMR_EV_ALIAS:
+        snprintf(t, sizeof(t), "%s", e->text);
+        ev("DMR ALIAS %d %u %s", e->slot, e->src, t);
+        break;
+    case DMR_EV_GPS: ev("DMR GPS %d %u %.5f %.5f", e->slot, e->src, e->lat, e->lon); break;
+    case DMR_EV_DATA:
+        ev("DMR DATA %d %d %c %u %u %d", e->slot, e->cc, e->group ? 'G' : 'P', e->src, e->dst, e->opcode);
+        break;
+    case DMR_EV_CSBK: ev("DMR CSBK %d %d %X %u %u", e->slot, e->cc, e->opcode, e->src, e->dst); break;
+    }
+}
+
+#endif
+#ifdef LINHT_YSF
+static void on_ysf(void *user, const struct ysf_ev *e)
+{
+    (void)user;
+    if (e->type == YSF_EV_CALL)
+        ev("YSF CALL %s %s %c %d %d", e->src, e->dst[0] ? e->dst : "-", e->group ? 'G' : 'I', e->dgid, e->dt);
+    else if (e->type == YSF_EV_RPT)
+        ev("YSF RPT %s %s %s", e->src, e->down[0] ? e->down : "-", e->up[0] ? e->up : "-");
+    else
+        ev("YSF END %s", e->src);
+}
+
+#endif
+#ifdef LINHT_NXDN
+static void on_nxdn(void *user, const struct nxdn_ev *e)
+{
+    (void)user;
+    ev("NXDN %s %d %c %u %u", e->type == NXDN_EV_CALL ? "CALL" : e->type == NXDN_EV_END ? "END" : "DATA", e->ran,
+       e->group ? 'G' : 'I', e->src, e->dst);
+}
+
+#endif
+#ifdef LINHT_DSTAR
+static void on_dstar(void *user, const struct dstar_ev *e)
+{
+    (void)user;
+    if (e->type == DSTAR_EV_CALL)
+        ev("DSTAR CALL %s %s %s %s %02X", e->my, e->your[0] ? e->your : "-", e->rpt1[0] ? e->rpt1 : "-",
+           e->rpt2[0] ? e->rpt2 : "-", e->flags);
+    else if (e->type == DSTAR_EV_TEXT)
+        ev("DSTAR TEXT %s %s", e->my, e->text);
+    else
+        ev("DSTAR END %s", e->my);
+}
+
+#endif
+#ifdef LINHT_DPMR
+static void on_dpmr(void *user, const struct dpmr_ev *e)
+{
+    (void)user;
+    ev("DPMR %s %s %s %d %s", e->type == DPMR_EV_CALL ? "CALL" : "END", e->called[0] ? e->called : "-",
+       e->calling[0] ? e->calling : "-", e->cc, e->emergency ? "E" : "-");
+}
+#endif
 
 static struct {
     float ppm, mix, att0, att1;
@@ -729,7 +887,7 @@ static void *radio_rx(void *arg)
             snd_pcm_start(p);
             continue;
         }
-        rx_level_feed("linht-analog", raw, (unsigned)n);
+        rx_level_feed(PROG, raw, (unsigned)n);
         rx_agc_poll(&agc);
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
             float complex z = raw[2 * i] / 2147483648.0f + I * (raw[2 * i + 1] / 2147483648.0f), y;
@@ -748,10 +906,25 @@ static void *radio_rx(void *arg)
             /* the discriminator, in units of the peak deviation */
             float f = cargf(y * conjf(d.prev)) * (IF_RATE / (2 * (float)M_PI)) / d.dev;
             d.prev = y;
-            if (pager && aprs_mode)
-                aprs_push(&ap, f);
-            else if (pager)
-                pocsag_push(&pg, f);
+            if (pager) {
+                switch (dmode) {
+#if defined(LINHT_DAPNET)
+                case DM_DAPNET: pocsag_push(&pg, f); break;
+#elif defined(LINHT_APRS)
+                case DM_APRS: aprs_push(&ap, f); break;
+#elif defined(LINHT_DMR)
+                case DM_DMR: dmr_push(&dm, f); break;
+#elif defined(LINHT_YSF)
+                case DM_YSF: ysf_push(&ys, f); break;
+#elif defined(LINHT_NXDN)
+                case DM_NXDN: nxdn_push(&nx, f); break;
+#elif defined(LINHT_DSTAR)
+                case DM_DSTAR: dstar_push(&dsr, f); break;
+#elif defined(LINHT_DPMR)
+                case DM_DPMR: dpmr_push(&dp, f); break;
+#endif
+                }
+            }
 
             /* noise: the second difference, large on noise, small on voice */
             float dd = f - 2 * d.d1 + d.d2;
@@ -997,7 +1170,7 @@ static void *watchdog(void *arg)
             linht_ctrl_pa_enable_set(false);
             linht_ctrl_tx_rx_switch_set(false);
             linht_ctrl_red_led_set(false);
-            fprintf(stderr, "linht-analog: watchdog\n");
+            fprintf(stderr, PROG ": watchdog\n");
             _exit(3); /* linht-tx-off does the SX1255 */
         }
     }
@@ -1386,7 +1559,7 @@ static bool radio_command(char *line)
             return true;
         }
         if (v && pager) {
-            ev("ERR no TX in %s", aprs_mode ? "APRS" : "DAPNET");
+            ev("ERR no TX in %s", dm_name[dmode]);
             return true;
         }
         if (v && !tx_active) {
@@ -1457,7 +1630,7 @@ static bool radio_command(char *line)
         say_settings();
     } else if (sscanf(line, "bw %15s", s) == 1) {
         pthread_mutex_lock(&setl);
-        set.wide = atof(s) > 20 || pager; /* DAPNET: 25 kHz, POCSAG deviates 4.5 kHz, APRS too */
+        set.wide = atof(s) > 20 || (pager && dmode <= DM_APRS); /* DAPNET: 25 kHz, POCSAG deviates 4.5 kHz, APRS too */
         set.gen++;
         pthread_mutex_unlock(&setl);
         say_settings();
@@ -1665,9 +1838,13 @@ static void usage(const char *p)
             "          [-t TONE] [-e EMPH]\n"
             "          [-g MIC_DB] [-n NR] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
             "          [-o DC] [-a AUDIO] [-C TX_CAL] [-G]\n"
-            "  -m  fm, am, usb, lsb, dapnet or aprs (fm), transmit in fm, usb and lsb, dapnet:\n"
-            "      POCSAG pages (PAGE RIC FUNC BAUD ERRORS ok|damaged TEXT), aprs: AFSK 1200\n"
-            "      packets (APRS SRC LAT LON TO TEXT), no speaker in either\n"
+#ifdef LINHT_DATA
+            "  -m  its own mode only (the default, the name of the program after linht-):\n"
+            "      dapnet PAGE, aprs APRS, dmr DMR, ysf YSF, nxdn NXDN, dstar DSTAR or dpmr\n"
+            "      DPMR lines, no voice, no speaker, no transmit\n"
+#else
+            "  -m  fm, am, usb or lsb, transmit in fm, usb and lsb\n"
+#endif
             "  -L  loopback test of the transmitter (FM, USB or LSB) into the chip's\n"
             "      receiver, nothing to the antenna: the I/Q to FILE (silence 3 s, 1 kHz\n"
             "      at 60 %% 3 s)\n"
@@ -1709,23 +1886,26 @@ int main(int argc, char **argv)
         case 'L': loop_path = optarg; break;
         case 'm':
             set.mode = -1;
+#ifndef LINHT_DATA
             for (int k = 0; k < 4; k++)
                 if (!strcmp(optarg, mode_name[k]))
                     set.mode = k;
-            if (!strcmp(optarg, "dapnet") || !strcmp(optarg, "aprs")) {
-                set.mode = A_FM;
-                pager = true;
-                aprs_mode = optarg[0] == 'a';
-            }
+#endif
+            for (int k = DM_FIRST; k <= DM_LAST; k++) /* this program's own */
+                if (!strcmp(optarg, dm_name[k])) {
+                    set.mode = A_FM;
+                    pager = true;
+                    dmode = k;
+                }
             if (set.mode < 0) {
-                fprintf(stderr, "linht-analog: bad mode %s\n", optarg);
+                fprintf(stderr, PROG ": bad mode %s\n", optarg);
                 return 1;
             }
             break;
         case 'w':
             if (sscanf(optarg, "%d:%d", &set.lo, &set.hi) != 2 || set.lo < 50 || set.hi > 3500 ||
                 set.hi < set.lo + 100) {
-                fprintf(stderr, "linht-analog: bad band %s\n", optarg);
+                fprintf(stderr, PROG ": bad band %s\n", optarg);
                 return 1;
             }
             break;
@@ -1736,7 +1916,7 @@ int main(int argc, char **argv)
         case 'r':
         case 't':
             if (!tone_parse(optarg, c == 'r' ? &set.rx_tone : &set.tx_tone)) {
-                fprintf(stderr, "linht-analog: bad tone %s\n", optarg);
+                fprintf(stderr, PROG ": bad tone %s\n", optarg);
                 return 1;
             }
             break;
@@ -1770,10 +1950,27 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 1;
     }
+#ifdef LINHT_DATA
+    pager = true; /* receive only, no speaker: signalling */
+    set.mode = A_FM;
+#endif
     if (pager) {
-        set.wide = true;
+        set.wide = dmode <= DM_APRS; /* the digital voice modes: 12.5 kHz (or 6.25) channels */
+#if defined(LINHT_DAPNET)
         pocsag_init(&pg, IF_RATE, on_page, NULL);
+#elif defined(LINHT_APRS)
         aprs_init(&ap, IF_RATE, on_aprs, NULL);
+#elif defined(LINHT_DMR)
+        dmr_init(&dm, IF_RATE, on_dmr, NULL);
+#elif defined(LINHT_YSF)
+        ysf_init(&ys, IF_RATE, on_ysf, NULL);
+#elif defined(LINHT_NXDN)
+        nxdn_init(&nx, IF_RATE, on_nxdn, NULL);
+#elif defined(LINHT_DSTAR)
+        dstar_init(&dsr, IF_RATE, on_dstar, NULL);
+#elif defined(LINHT_DPMR)
+        dpmr_init(&dp, IF_RATE, on_dpmr, NULL);
+#endif
     }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);

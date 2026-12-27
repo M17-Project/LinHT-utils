@@ -22,6 +22,17 @@
  * - TETRA: the call type (and "encrypted"), the cell (MCC-MNC, colour
  *   code, location area) in TMO, the channel state in DMO, and the
  *   bad-frame rate of the voice at the end of each row.
+ * - DMR: a row per call from DMR CALL to DMR END, on each slot apart (a
+ *   repeater carries two at once): source and destination IDs, the type
+ *   ("group" or "private", "emergency", "encrypted"), the slot and colour
+ *   code as the channel ("TS2 CC1"), the talker alias as the text, the
+ *   GPS position. Data headers are rows of their own, CSBKs are not
+ *   logged (preambles come by the dozen).
+ * - YSF, D-STAR, NXDN, dPMR: a row per call (CALL to END) with the
+ *   callsigns or IDs, YSF the call mode and DG-ID as the type and the
+ *   repeaters as "via", D-STAR RPT1 and RPT2 as "via" and the text
+ *   message as the text, NXDN the RAN and dPMR the colour code as the
+ *   channel, dPMR emergency in the type.
  *
  * Table log: id, ts (start, Unix time), dur (s), mode, freq (Hz), dir ("rx"
  * or "tx"), src, dst, text, lat, lon (degrees, NULL without a position),
@@ -61,6 +72,10 @@ struct logger {
     char cell[64], chan[48];
     unsigned frames, bad, open_frames, open_bad;
     bool tetra_open; /* the open row counts bad frames */
+    /* DMR: the open call of each slot (0 not known, 1, 2) */
+    long long dmr_id[3];
+    time_t dmr_ts[3];
+    unsigned dmr_src[3];
 };
 
 /* path NULL: LOG_DB. Makes the directory and the table when it is needed */

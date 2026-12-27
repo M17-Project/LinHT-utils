@@ -98,9 +98,34 @@ int main(int argc, char **argv)
     feed("RS41", 86, "SONDE X7654321 1 - - - 0 0 0 0 2.9 0 0");
     log_end(&lg, t0 + 90);
 
+    /* DMR: two calls at once on a repeater's slots, alias, GPS, data, CSBK */
+    feed("DMR", 100, "DMR CALL 1 1 G 1234567 9 -");
+    feed("DMR", 101, "DMR CALL 2 1 P 2345678 7654321 EX");
+    feed("DMR", 102, "DMR ALIAS 1 1234567 L1GMA Tester");
+    feed("DMR", 103, "DMR GPS 1 1234567 52.25000 21.00000");
+    feed("DMR", 104, "DMR CSBK 1 1 3D 1234567 7654321");
+    feed("DMR", 105, "DMR END 2 2345678");
+    feed("DMR", 106, "DMR END 2 2345678"); /* once more: nothing */
+    feed("DMR", 108, "DMR END 1 1234567");
+    feed("DMR", 110, "DMR DATA 0 1 P 1234567 7654321 2");
+    log_end(&lg, t0 + 120);
+
+    /* YSF, D-STAR, NXDN, dPMR: a call each */
+    feed("YSF", 130, "YSF CALL L1GMA ********** G 0 2");
+    feed("YSF", 131, "YSF RPT L1GMA B4LLS N0CALL");
+    feed("YSF", 136, "YSF END L1GMA");
+    feed("D-STAR", 140, "DSTAR CALL L1GMA/TEST CQCQCQ DIRECT DIRECT 00");
+    feed("D-STAR", 141, "DSTAR TEXT L1GMA/TEST Hello from L1GMA");
+    feed("D-STAR", 143, "DSTAR END L1GMA/TEST");
+    feed("NXDN", 150, "NXDN CALL 5 G 3001 200");
+    feed("NXDN", 152, "NXDN END 5 G 3001 200");
+    feed("dPMR", 160, "DPMR CALL 0000200 2600*01 2 E");
+    feed("dPMR", 165, "DPMR END 0000200 2600*01 2 E");
+    log_end(&lg, t0 + 170);
+
     int n = log_list(path, 0, 64, r);
     printf("     %d rows\n", n);
-    check(n == 13, "13 rows: 2 M17 (one sent), 3 TETRA TMO, 1 DMO, 1 RADE, 1 page, 2 APRS, 1 FT8, 2 RS41");
+    check(n == 20, "20 rows: 2 M17 (one sent), 3 TETRA TMO, 1 DMO, 1 RADE, 1 page, 2 APRS, 1 FT8, 2 RS41, 3 DMR, YSF, D-STAR, NXDN, dPMR");
 
     x = find(r, n, "M17", "L1GMA");
     check(x && !strcmp(x->dst, "ALL") && x->dur == 7 && x->can == 3 && !strcmp(x->kind, "voice") &&
@@ -148,9 +173,43 @@ int main(int argc, char **argv)
     x = find(r, n, "RS41", "X7654321");
     check(x && !x->pos && !strcmp(x->text, "no GPS fix"), "RS41: a second sonde, no fix yet");
 
-    check(log_count_since(path, t0 + 60) == 6, "rows since a time: 6");
+    x = find(r, n, "DMR", "1234567");
+    for (int i = 0; i < n; i++) /* the call, not the data header */
+        if (!strcmp(r[i].mode, "DMR") && !strcmp(r[i].src, "1234567") && !strcmp(r[i].kind, "group"))
+            x = &r[i];
+    check(x && !strcmp(x->dst, "9") && x->dur == 8 && !strcmp(x->chan, "TS1 CC1") && !strcmp(x->text, "L1GMA Tester") &&
+              x->pos && fabs(x->lat - 52.25) < 1e-4,
+          "DMR call on slot 1: group, 8 s, TS1 CC1, alias, GPS");
+    x = find(r, n, "DMR", "2345678");
+    check(x && !strcmp(x->dst, "7654321") && x->dur == 4 && !strcmp(x->kind, "private emergency encrypted") &&
+              !strcmp(x->chan, "TS2 CC1"),
+          "DMR call on slot 2 at the same time: private, emergency, encrypted, 4 s");
+    const struct log_row *dh = NULL;
+    int csbk = 0;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(r[i].mode, "DMR") && !strcmp(r[i].kind, "private data"))
+            dh = &r[i];
+        csbk += strstr(r[i].text, "3D") != NULL;
+    }
+    check(dh && !strcmp(dh->src, "1234567") && !strcmp(dh->dst, "7654321") && csbk == 0,
+          "DMR data header a row, the CSBK not");
+
+    x = find(r, n, "YSF", "L1GMA");
+    check(x && !strcmp(x->dst, "**********") && x->dur == 6 && !strcmp(x->kind, "group DG-ID 0") && !strcmp(x->via, "B4LLS N0CALL"),
+          "YSF call: callsigns, 6 s, group DG-ID 0, the repeaters");
+    x = find(r, n, "D-STAR", "L1GMA/TEST");
+    check(x && !strcmp(x->dst, "CQCQCQ") && x->dur == 3 && !strcmp(x->via, "DIRECT DIRECT") && !strcmp(x->text, "Hello from L1GMA"),
+          "D-STAR call: MY, YOUR, 3 s, the repeaters, the text");
+    x = find(r, n, "NXDN", "3001");
+    check(x && !strcmp(x->dst, "200") && x->dur == 2 && !strcmp(x->kind, "group") && !strcmp(x->chan, "RAN 5"),
+          "NXDN call: IDs, 2 s, group, RAN 5");
+    x = find(r, n, "dPMR", "2600*01");
+    check(x && !strcmp(x->dst, "0000200") && x->dur == 5 && !strcmp(x->kind, "emergency") && !strcmp(x->chan, "CC 2"),
+          "dPMR call: IDs, 5 s, emergency, CC 2");
+
+    check(log_count_since(path, t0 + 60) == 13, "rows since a time: 13");
     long long gone = r[0].id;
-    check(log_delete(path, gone) && !log_delete(path, gone) && log_list(path, 0, 64, r) == 12 && r[0].id != gone,
+    check(log_delete(path, gone) && !log_delete(path, gone) && log_list(path, 0, 64, r) == 19 && r[0].id != gone,
           "one row deleted, a second time nothing");
     printf("%s\n", fails ? "FAILED" : "all right");
     return fails != 0;

@@ -9,6 +9,8 @@
  *
  * RADIO picks the operating mode:
  *   M17         linht-m17 -R, PTT transmits, # writes an SMS, * settings.
+ *   (DAPNET, APRS, DMR, YSF, D-STAR, NXDN, dPMR: linht-dapnet, linht-aprs,
+ *   linht-dmr, ..., the same receiver with a decoder each, receive only)
  *   FM, AM,     linht-analog. PTT transmits in FM, USB and LSB (the SSB
  *   USB, LSB    filter of the RX screen also on transmit), AM receives only.
  *   RADE2       linht-rade, RADE V2 of FreeDV, PTT transmits.
@@ -88,6 +90,8 @@
 #define TETRA_BIN "/usr/bin/linht-tetra"
 #define M17_BIN "/usr/bin/linht-m17"
 #define ANALOG_BIN "/usr/bin/linht-analog"
+/* DAPNET, APRS and the digital voice modes: the same receiver, a program
+ * each, /usr/bin/linht-KEY (the mode's key) */
 #define RADE_BIN "/usr/bin/linht-rade"
 #define SONDE_BIN "/usr/bin/linht-sonde"
 #define FT8_BIN "/usr/bin/linht-ft8"
@@ -691,7 +695,7 @@ static void load_settings(void)
 }
 
 /* in the order of the RADIO list, kept in menu-state by key[] */
-enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_RS41, M_FT8, M_APRS, M_COUNT };
+enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_RS41, M_FT8, M_APRS, M_DMR, M_YSF, M_DSTAR, M_NXDN, M_DPMR, M_COUNT };
 #define M_REMOTE M_COUNT /* linht-cari, not a RADIO mode */
 
 static const struct {
@@ -705,8 +709,13 @@ static const struct {
     [M_RADE] = { "RADE2", "RADE2", "FreeDV voice", "rade", 500 },
     [M_DAPNET] = { "DAPNET", "DAPNET", "pager receive", "dapnet", 12500 },
     [M_RS41] = { "RS41", "RS41", "weather balloons", "rs41", 10000 },
-    [M_FT8] = { "FT8", "FT8", "FT8, FT4, WSPR receive", "ft8", 1000 },
+    [M_FT8] = { "FT8/FT4/WSPR", "FT8", "receive, * submode", "ft8", 1000 },
     [M_APRS] = { "APRS", "APRS", "packet receive", "aprs", 12500 },
+    [M_DMR] = { "DMR", "DMR", "signalling, no voice", "dmr", 12500 },
+    [M_YSF] = { "YSF", "YSF", "signalling, no voice", "ysf", 12500 },
+    [M_DSTAR] = { "D-STAR", "D-STAR", "signalling, no voice", "dstar", 6250 },
+    [M_NXDN] = { "NXDN", "NXDN", "signalling, no voice", "nxdn", 6250 },
+    [M_DPMR] = { "dPMR", "dPMR", "signalling, no voice", "dpmr", 6250 },
     [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
     [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
     [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
@@ -720,7 +729,8 @@ static struct {
          { [M_FM] = 433500000, [M_AM] = 433500000, [M_USB] = 432200000, [M_LSB] = 432200000,
            [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000,
            [M_RADE] = 432200000, [M_DAPNET] = 439987500, [M_RS41] = 403000000, [M_FT8] = 432174000,
-           [M_APRS] = 437825000 },
+           [M_APRS] = 437825000, [M_DMR] = 433450000, [M_YSF] = 433450000, [M_DSTAR] = 433450000,
+           [M_NXDN] = 433450000, [M_DPMR] = 433450000 },
          433475000 };
 
 /* close a file written to replace another, its data on the flash first: a
@@ -739,6 +749,32 @@ static struct {
     int n;
     unsigned heard, kept;
 } aprs_st;
+
+/* DMR: the last two calls heard (newest last), each with what is known of
+ * its caller */
+#define DMR_CALLS 2
+static struct {
+    struct {
+        int slot, cc;
+        bool group, emergency, encrypted, on;
+        unsigned src, dst;
+        char who[40];   /* callsign and name from Contacts or RadioID, else the alias, else the ID */
+        char alias[32];
+        bool known;     /* who came from Contacts or RadioID */
+    } c[DMR_CALLS];
+    int n;
+    unsigned calls;
+} dmr_st;
+
+/* YSF, D-STAR, NXDN, dPMR: the last two calls, two rows each */
+static struct {
+    struct {
+        bool on, emergency;
+        char key[24];   /* what its END names */
+        char a[40], b[40];
+    } c[2];
+    int n;
+} dv_st;
 
 /* MSG, New message: the mode a text goes out with. DAPNET is not there yet */
 static const int via_mode[] = { M_M17, M_DMO, M_TETRA, -1 };
@@ -1363,10 +1399,16 @@ static bool is_linear(int m)
     return is_ssb(m) || m == M_RADE;
 }
 
+/* YSF, D-STAR, NXDN, dPMR: signalling (linht-ysf, ...), one screen for all */
+static bool is_dv(int m)
+{
+    return m == M_YSF || m == M_DSTAR || m == M_NXDN || m == M_DPMR;
+}
+
 /* a mode run by its own program over pipes: TETRA and M17 */
 static bool is_analog(int m)
 {
-    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB || m == M_RADE || m == M_DAPNET || m == M_APRS;
+    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB || m == M_RADE || m == M_DAPNET || m == M_APRS || m == M_DMR || is_dv(m);
 }
 
 /* every mode of the RADIO list runs as a program of its own now */
@@ -1750,6 +1792,9 @@ static void tetra_start(int mode)
     sonde_pos = mode == M_RS41 || mode == M_APRS;
     aprs_st.n = 0;
     aprs_st.heard = aprs_st.kept = 0;
+    dmr_st.n = 0;
+    dmr_st.calls = 0;
+    dv_st.n = 0;
     tt.info_msg = tt.pages = tt.kept = 0;
     tt.page_ric = -1;
     system("systemctl stop linht-zmq-proxy.service");
@@ -1843,7 +1888,11 @@ static void tetra_start(int mode)
         dup2(b[1], STDOUT_FILENO);
         char pw[16];
         snprintf(pw, sizeof(pw), "%g", (double)*txp_of(mode)); /* the mode's level */
-        execl(ANALOG_BIN, "linht-analog", "-P", pw, "-m", modes[mode].key, "-f", f, "-x", ppm, "-l", lna,
+        bool own = mode == M_DAPNET || mode == M_APRS || mode == M_DMR || is_dv(mode);
+        char bin[48], name[24];
+        snprintf(name, sizeof(name), "linht-%s", own ? modes[mode].key : "analog");
+        snprintf(bin, sizeof(bin), "/usr/bin/%s", name);
+        execl(own ? bin : ANALOG_BIN, name, "-P", pw, "-m", modes[mode].key, "-f", f, "-x", ppm, "-l", lna,
               "-p", pga, "-A", att, "-M", mix, "-d", dac, "-o", dc, "-w", band,
               "-b", cfg.fm_wide ? "25" : "12.5", "-q", sq, "-s", sh, "-e", em, "-g", mic, "-n", nr,
               "-r", cfg.fm_rxtone, "-t", cfg.fm_txtone,
@@ -2215,8 +2264,168 @@ static void aprs_line(const char *l)
     snprintf(aprs_st.line[aprs_st.n++], sizeof(aprs_st.line[0]), "%.39s", row);
 }
 
+#define CONTACTS_DB "/var/lib/linht/contacts.db" /* the web UI's, the user's own first */
+#define RADIOID_DB "/var/lib/linht/radioid.db"
+
+/* "CALLSIGN Name" of a DMR ID, from Contacts, else RadioID: false if neither has it */
+static bool dmr_name(unsigned id, char *out, size_t n)
+{
+    static const char *const q[2] = {
+        "SELECT callsign, name FROM contacts WHERE kind = 'person' AND number = ?",
+        "SELECT callsign, name FROM people WHERE id = ?",
+    };
+    static const char *const db[2] = { CONTACTS_DB, RADIOID_DB };
+    bool found = false;
+
+    for (int i = 0; i < 2 && !found; i++) {
+        sqlite3 *d = NULL;
+        sqlite3_stmt *st = NULL;
+        if (access(db[i], R_OK) == 0 && sqlite3_open_v2(db[i], &d, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+            sqlite3_prepare_v2(d, q[i], -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(st, 1, id);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                const char *c = (const char *)sqlite3_column_text(st, 0), *nm = (const char *)sqlite3_column_text(st, 1);
+                snprintf(out, n, "%s%s%s", c ? c : "", c && nm && *c && *nm ? " " : "", nm ? nm : "");
+                found = out[0] != '\0';
+            }
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(d);
+    }
+    return found;
+}
+
+/* linht-dmr: DMR CALL, END, ALIAS (the rest goes to the LOG only) */
+static void dmr_line(const char *l)
+{
+    int slot, cc, n = 0;
+    char g, fl[8];
+    unsigned src, dst;
+
+    if (sscanf(l, "DMR CALL %d %d %c %u %u %7s", &slot, &cc, &g, &src, &dst, fl) == 6) {
+        if (dmr_st.n == DMR_CALLS) {
+            memmove(&dmr_st.c[0], &dmr_st.c[1], sizeof(dmr_st.c[0]) * (DMR_CALLS - 1));
+            dmr_st.n--;
+        }
+        typeof(dmr_st.c[0]) *c = &dmr_st.c[dmr_st.n++];
+        memset(c, 0, sizeof(*c));
+        c->slot = slot, c->cc = cc, c->group = g == 'G', c->src = src, c->dst = dst, c->on = true;
+        c->emergency = strchr(fl, 'E') != NULL;
+        c->encrypted = strchr(fl, 'X') != NULL;
+        c->known = dmr_name(src, c->who, sizeof(c->who));
+        if (!c->known)
+            snprintf(c->who, sizeof(c->who), "%u", src);
+        dmr_st.calls++;
+        tt.locked = true;
+        return;
+    }
+    if (sscanf(l, "DMR END %d %u", &slot, &src) == 2) {
+        for (int i = 0; i < dmr_st.n; i++)
+            if (dmr_st.c[i].slot == slot && dmr_st.c[i].src == src)
+                dmr_st.c[i].on = false;
+        tt.locked = false;
+        for (int i = 0; i < dmr_st.n; i++)
+            tt.locked |= dmr_st.c[i].on;
+        return;
+    }
+    if (sscanf(l, "DMR ALIAS %d %u %n", &slot, &src, &n) == 2 && n > 0) {
+        for (int i = 0; i < dmr_st.n; i++)
+            if (dmr_st.c[i].slot == slot && dmr_st.c[i].src == src) {
+                snprintf(dmr_st.c[i].alias, sizeof(dmr_st.c[i].alias), "%.31s", l + n);
+                if (!dmr_st.c[i].known) /* no name from the lists: the alias */
+                    snprintf(dmr_st.c[i].who, sizeof(dmr_st.c[i].who), "%.39s", l + n);
+            }
+    }
+}
+
+/* a new call of YSF, D-STAR, NXDN or dPMR on the screen */
+static void dv_new(const char *key, bool em, const char *a, const char *b)
+{
+    if (dv_st.n == 2) {
+        dv_st.c[0] = dv_st.c[1];
+        dv_st.n--;
+    }
+    typeof(dv_st.c[0]) *c = &dv_st.c[dv_st.n++];
+    memset(c, 0, sizeof(*c));
+    c->on = true;
+    c->emergency = em;
+    snprintf(c->key, sizeof(c->key), "%.23s", key);
+    snprintf(c->a, sizeof(c->a), "%.39s", a);
+    snprintf(c->b, sizeof(c->b), "%.39s", b);
+    tt.locked = true;
+}
+
+static void dv_end(const char *key)
+{
+    tt.locked = false;
+    for (int i = 0; i < dv_st.n; i++) {
+        if (!strcmp(dv_st.c[i].key, key))
+            dv_st.c[i].on = false;
+        tt.locked |= dv_st.c[i].on;
+    }
+}
+
+/* the newest call of key: its second row */
+static void dv_more(const char *key, const char *b)
+{
+    for (int i = dv_st.n - 1; i >= 0; i--)
+        if (!strcmp(dv_st.c[i].key, key)) {
+            snprintf(dv_st.c[i].b, sizeof(dv_st.c[i].b), "%.39s", b);
+            return;
+        }
+}
+
+/* YSF, NXDN, DSTAR, DPMR lines of linht-analog (the rest is for the LOG) */
+static void dv_line(const char *l)
+{
+    char x[5][24], a[64], b[64], g;
+    int n = 0, ran, dgid, dt, cc;
+    unsigned src, dst;
+
+    if (sscanf(l, "YSF CALL %23s %23s %c %d %d", x[0], x[1], &g, &dgid, &dt) == 5) {
+        snprintf(a, sizeof(a), "%s \u25b6 %s", x[0], !strcmp(x[1], "**********") ? "ALL" : x[1]);
+        snprintf(b, sizeof(b), "%s DG-ID %d", g == 'G' ? "group" : "individual", dgid);
+        dv_new(x[0], false, a, b);
+    } else if (sscanf(l, "YSF RPT %23s %23s %23s", x[0], x[1], x[2]) == 3) {
+        snprintf(b, sizeof(b), "via %s %s", x[1], x[2]);
+        dv_more(x[0], b);
+    } else if (sscanf(l, "YSF END %23s", x[0]) == 1) {
+        dv_end(x[0]);
+    } else if (sscanf(l, "NXDN CALL %d %c %u %u", &ran, &g, &src, &dst) == 4) {
+        snprintf(x[0], sizeof(x[0]), "%u", src);
+        snprintf(a, sizeof(a), "RAN%d %s%u", ran, g == 'G' ? "TG" : "\u25b6", dst);
+        snprintf(b, sizeof(b), "from %u", src);
+        dv_new(x[0], false, a, b);
+    } else if (sscanf(l, "NXDN END %d %c %u", &ran, &g, &src) == 3) {
+        snprintf(x[0], sizeof(x[0]), "%u", src);
+        dv_end(x[0]);
+    } else if (sscanf(l, "DSTAR CALL %23s %23s %23s %23s", x[0], x[1], x[2], x[3]) == 4) {
+        snprintf(a, sizeof(a), "%s \u25b6 %s", x[0], x[1]);
+        snprintf(b, sizeof(b), "%s %s", x[2], x[3]);
+        dv_new(x[0], false, a, b);
+    } else if (sscanf(l, "DSTAR TEXT %23s %n", x[0], &n) == 1 && n > 0) {
+        dv_more(x[0], l + n);
+    } else if (sscanf(l, "DSTAR END %23s", x[0]) == 1) {
+        dv_end(x[0]);
+    } else if (sscanf(l, "DPMR CALL %23s %23s %d %3s", x[0], x[1], &cc, x[2]) == 4) {
+        snprintf(a, sizeof(a), "CC%d \u25b6 %s", cc, x[0]);
+        snprintf(b, sizeof(b), "from %s", x[1]);
+        dv_new(x[1], x[2][0] == 'E', a, b);
+    } else if (sscanf(l, "DPMR END %23s %23s", x[0], x[1]) == 2) {
+        dv_end(x[1]);
+    }
+}
+
 static void analog_line(char *l)
 {
+    if (!strncmp(l, "DMR ", 4)) {
+        dmr_line(l);
+        return;
+    }
+    if (!strncmp(l, "YSF ", 4) || !strncmp(l, "NXDN ", 5) || !strncmp(l, "DSTAR ", 6) || !strncmp(l, "DPMR ", 5)) {
+        dv_line(l);
+        return;
+    }
     if (!strncmp(l, "PAGE ", 5)) {
         page_line(l);
         return;
@@ -6678,6 +6887,28 @@ static void draw_rx(void)
                        sd.km, sd.az, sd.el);
                 else if (sd.have && sd.pos)
                     kv(6, false, "Distance", C_DIM, "no own position");
+            } else if (is_dv(st.mode)) {
+                if (!dv_st.n)
+                    kv(4, false, "Calls", C_DIM, "waiting, %.0f dBFS", tt.level);
+                for (int i = 0; i < dv_st.n; i++) { /* two rows each, the newest below */
+                    int row = 4 + 2 * (2 - dv_st.n + i);
+                    const typeof(dv_st.c[0]) *c = &dv_st.c[i];
+                    text(2, 14 + 12 * row, c->emergency ? C_BAD : c->on ? C_OK : C_DIM, c->a);
+                    text(2, 14 + 12 * (row + 1), c->on ? C_TXT : C_DIM, c->b);
+                }
+            } else if (st.mode == M_DMR) {
+                if (!dmr_st.n)
+                    kv(4, false, "Calls", C_DIM, "waiting, %.0f dBFS", tt.level);
+                for (int i = 0; i < dmr_st.n; i++) { /* two rows each, the newest below */
+                    const typeof(dmr_st.c[0]) *c = &dmr_st.c[i];
+                    int row = 4 + 2 * (DMR_CALLS - dmr_st.n + i);
+                    char a[40];
+                    snprintf(a, sizeof(a), "%s%c %s%u CC%d%s%s", c->slot ? "TS" : "", c->slot ? '0' + c->slot : '-',
+                             c->group ? "TG" : "\u25b6", c->dst, c->cc, c->encrypted ? " enc" : "",
+                             c->emergency ? " EMERG" : "");
+                    text(2, 14 + 12 * row, c->emergency ? C_BAD : c->on ? C_OK : C_DIM, a);
+                    text(2, 14 + 12 * (row + 1), c->on ? C_TXT : C_DIM, c->who);
+                }
             } else if (st.mode == M_APRS) {
                 if (!aprs_st.n)
                     kv(4, false, "Packets", C_DIM, "waiting, %.0f dBFS", tt.level);
@@ -6752,7 +6983,7 @@ static void draw_rx(void)
            is_ssb(st.mode) ? "PTT  0-9 freq  * set" :
            st.mode == M_RADE ? "PTT  0-9 freq  * set" :
            st.mode == M_DAPNET ? "0-9 freq  * set" :
-           st.mode == M_RS41 || st.mode == M_APRS ? "0-9 freq  " AR_LR " step" :
+           st.mode == M_RS41 || st.mode == M_APRS || st.mode == M_DMR || is_dv(st.mode) ? "0-9 freq  " AR_LR " step" :
            st.mode == M_FT8 ? (f8.sub == 0 ? "* FT4  0-9 freq" : f8.sub == 1 ? "* WSPR  0-9 freq" : "* FT8  0-9 freq") :
            st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  " AR_LR " step  * NR", NULL);
 }
@@ -8335,7 +8566,7 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_PTT || k == K_PTT_UP) {
-            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41 || st.mode == M_FT8 || st.mode == M_APRS) {
+            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41 || st.mode == M_FT8 || st.mode == M_APRS || st.mode == M_DMR || is_dv(st.mode)) {
                 if (k == K_PTT)
                     say("receive only");
                 return;
