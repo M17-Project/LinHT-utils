@@ -139,11 +139,11 @@ static const struct ref refs[] = {
     { "N0CALL", "APRS", NULL, ";LEADER   *092345z4903.50N/07201.75W>088/036",
       "N0CALL>APRS:;LEADER   *092345z4903.50N/07201.75W>088/036", true, 49.05833333333333, -72.02916666666667,
       '/', '>', "LEADER", "", "", "088/036" },
-    { "N0CALL", "APRS", NULL, ":WU2Z     :Testing{003", "N0CALL>APRS::WU2Z     :Testing{003", false, 0, 0, 0, 0,
-      "", "WU2Z", "003", "Testing" },
+    { "N0CALL", "APRS", NULL, ":L1GMA    :Testing{003", "N0CALL>APRS::L1GMA    :Testing{003", false, 0, 0, 0, 0,
+      "", "L1GMA", "003", "Testing" },
     { "N0CALL", "APRS", NULL, ">Net Control Center", "N0CALL>APRS:>Net Control Center", false, 0, 0, 0, 0, "", "",
       "", "Net Control Center" },
-    { "N0CALL-9", "S32U6T", NULL, "`dI0l`F>/test", "N0CALL-9>S32U6T:`dI0l`F>/test", true, 33.42733333333334,
+    { "B4LLS-9", "S32U6T", NULL, "`dI0l`F>/test", "B4LLS-9>S32U6T:`dI0l`F>/test", true, 33.42733333333334,
       -72.75333333333333, '/', '>', "", "", "", "test" },
 };
 #define NREF (int)(sizeof(refs) / sizeof(refs[0]))

@@ -25,7 +25,7 @@ static time_t t0 = 1800000000;
 
 static void feed(const char *mode, int at, const char *line)
 {
-    log_feed(&lg, mode, 433000000, "N0CALL", true, line, t0 + at);
+    log_feed(&lg, mode, 433000000, "L1NHT", true, line, t0 + at);
 }
 
 /* the row of a source and a mode, newest first */
@@ -48,8 +48,8 @@ int main(int argc, char **argv)
     log_init(&lg, path);
 
     /* M17: a call with its META, then an own transmission */
-    feed("M17", 0, "CALL N0ABC > ALL CAN 3 TYPE 0005 DEC 0");
-    feed("M17", 1, "META ecd N0RPT N0GW");
+    feed("M17", 0, "CALL L1GMA > ALL CAN 3 TYPE 0005 DEC 0");
+    feed("M17", 1, "META ecd N0CALL B4LLS");
     feed("M17", 2, "META pos 52.10000 21.00000 0 100.0 0.0 0 1");
     feed("M17", 3, "META txt hello there");
     feed("M17", 7, "END 140");
@@ -81,15 +81,15 @@ int main(int argc, char **argv)
     /* RADE: a squelch opening is a row, FM's is not (the menu says which) */
     feed("RADE2", 50, "SQ open");
     feed("RADE2", 53, "SQ closed");
-    log_feed(&lg, "FM", 433000000, "N0CALL", false, "SQ open", t0 + 54);
-    log_feed(&lg, "FM", 433000000, "N0CALL", false, "SQ closed", t0 + 58);
+    log_feed(&lg, "FM", 433000000, "L1NHT", false, "SQ open", t0 + 54);
+    log_feed(&lg, "FM", 433000000, "L1NHT", false, "SQ closed", t0 + 58);
 
     /* one-line rows: a page, APRS, a decode */
     feed("DAPNET", 60, "PAGE 1234 3 1200 0 ok test page");
     feed("DAPNET", 61, "PAGE 1234 3 1200 2 damaged lost page");
-    feed("APRS", 62, "APRS N0ABC-9 52.05000 21.01000 - mobile");
-    feed("APRS", 63, "APRS N0XYZ - - N0CALL hi there");
-    feed("FT8", 64, "DEC ft8 120000 -12 0.2 1500 CQ N0ABC JO92");
+    feed("APRS", 62, "APRS L1GMA-9 52.05000 21.01000 - mobile");
+    feed("APRS", 63, "APRS B4LLS - - L1NHT hi there");
+    feed("FT8", 64, "DEC ft8 120000 -12 0.2 1500 CQ L1GMA JO92");
 
     /* RS41: one row per serial, the last position kept */
     feed("RS41", 70, "SONDE X1234567 100 52.0 21.0 5000 0 0 5 8 2.9 0 1");
@@ -102,12 +102,12 @@ int main(int argc, char **argv)
     printf("     %d rows\n", n);
     check(n == 13, "13 rows: 2 M17 (one sent), 3 TETRA TMO, 1 DMO, 1 RADE, 1 page, 2 APRS, 1 FT8, 2 RS41");
 
-    x = find(r, n, "M17", "N0ABC");
+    x = find(r, n, "M17", "L1GMA");
     check(x && !strcmp(x->dst, "ALL") && x->dur == 7 && x->can == 3 && !strcmp(x->kind, "voice") &&
-              !strcmp(x->via, "N0RPT N0GW") && x->pos && fabs(x->lat - 52.1) < 1e-4 &&
+              !strcmp(x->via, "N0CALL B4LLS") && x->pos && fabs(x->lat - 52.1) < 1e-4 &&
               !strcmp(x->text, "hello there") && x->bad < 0,
           "M17 call: destination, 7 s, CAN 3, voice, via, position, META text");
-    x = find(r, n, "M17", "N0CALL");
+    x = find(r, n, "M17", "L1NHT");
     check(x && !strcmp(x->dir, "tx") && x->dur == 4, "M17 own transmission: tx, 4 s");
 
     x = find(r, n, "TETRA TMO", "1001");
@@ -135,12 +135,12 @@ int main(int argc, char **argv)
 
     x = find(r, n, "DAPNET", "1234");
     check(x && !strcmp(x->text, "test page"), "DAPNET: the whole page, not the damaged one");
-    x = find(r, n, "APRS", "N0ABC-9");
+    x = find(r, n, "APRS", "L1GMA-9");
     check(x && x->pos && fabs(x->lon - 21.01) < 1e-6 && !strcmp(x->text, "mobile"), "APRS: position and comment");
-    x = find(r, n, "APRS", "N0XYZ");
-    check(x && !x->pos && !strcmp(x->dst, "N0CALL") && !strcmp(x->text, "hi there"), "APRS: a message");
+    x = find(r, n, "APRS", "B4LLS");
+    check(x && !x->pos && !strcmp(x->dst, "L1NHT") && !strcmp(x->text, "hi there"), "APRS: a message");
     x = find(r, n, "FT8", "");
-    check(x && strstr(x->text, "CQ N0ABC JO92") && strstr(x->text, "-12 dB"), "FT8: the decode and its SNR");
+    check(x && strstr(x->text, "CQ L1GMA JO92") && strstr(x->text, "-12 dB"), "FT8: the decode and its SNR");
 
     x = find(r, n, "RS41", "X1234567");
     check(x && x->dur == 16 && x->pos && fabs(x->lat - 52.2) < 1e-6 && !strcmp(x->text, "5200 m"),
