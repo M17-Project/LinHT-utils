@@ -53,6 +53,19 @@ it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
   example on the amateur radio bands of many countries, and between
   countries (ITU Radio Regulations 25.2A). You are responsible for
   checking the local rules before you use -k.**
+- TMO, receive only (`tetra_roam.h`, tested in `test_roam.c` against a
+  simulated network): calls are followed to the other carriers of the cell
+  and back (libtetra's retune). A lost cell (no lock for 2.5 s, or no good
+  block for 1 s) is searched for: the neighbour cells of the network
+  broadcast, the last cell and the configured frequency are measured, about
+  40 ms each, and tried from the strongest down, 3 s each; after the whole
+  list it waits 10 s on the configured frequency. With -r LEVEL (dB as the
+  S-meter's LEV) the neighbours are also measured every 3 s while the cell
+  is below that level, and a neighbour 6 dB stronger in two checks in a row
+  is moved to, not during a call. On a carrier that is not its cell's main
+  carrier it moves to the main one. The menu shows where it listens ("RX
+  on"). A transmission stays on the configured frequency. Not yet tried on
+  a real network.
 - Receives from 356 MHz (where the SX1255 PLL still locks) to 510 MHz,
   transmits only from 420 to 450 MHz.
 - The transmitter goes off at the end, on SIGTERM, after 180 s, when a

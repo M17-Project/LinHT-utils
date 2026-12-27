@@ -1207,6 +1207,8 @@ static struct {
     float snr;           /* RADE, dB in 3 kHz */
     int mode;            /* the mode it was started for */
     char info[4][64];  /* cell or channel, call, talker, text or error: 26 characters, UTF-8 */
+    long rx_hz;        /* TETRA TMO: where it listens when not on st.freq, 0 there */
+    char rx_why[10];   /* call (followed), main, lost or stronger (another cell), cell */
     int info_msg;      /* info[3] is this received message (its id), ENT opens it */
     long issi, gssi;   /* own identity and the default group */
     char sending[SMS_MAX + 1]; /* text message on its way */
@@ -2161,6 +2163,10 @@ static void tetra_line(char *l)
         tt.tx = true;
     } else if (!strncmp(l, "TX off", 6) || !strncmp(l, "RX ", 3)) {
         tt.tx = false;
+        if (l[0] == 'R')
+            tt.rx_hz = 0; /* a TUNE follows when it listens elsewhere */
+    } else if (sscanf(l, "TUNE %ld %9s", &tt.rx_hz, tt.rx_why) == 2) {
+        /* TMO: a call followed, another cell of the network */
     } else if (!strncmp(l, "SYNC ", 5)) {
         tt.locked = l[5] == '1';
     } else if (!strncmp(l, "VOICE ", 6)) {
@@ -6047,7 +6053,12 @@ static void draw_rx(void)
         snprintf(s, sizeof(s), "%ld kHz", sp / 1000);
     /* M17 with a call: its Link Setup Data needs the row */
     bool lsd = st.mode == M_M17 && tt.heard[0] && !tt.tx && tt.pid > 0;
-    if (!lsd)
+    /* TETRA TMO listening elsewhere: on a call's carrier, another cell */
+    bool away = st.mode == M_TETRA && tt.pid > 0 && tt.rx_hz &&
+                labs(tt.rx_hz - st.freq[st.mode]) >= 12500;
+    if (away)
+        kv(3, false, "RX on", C_WARN, "%.4f %s", tt.rx_hz / 1e6, tt.rx_why);
+    else if (!lsd)
         kv(3, false, "Step", C_VAL, "%s", s);
     if (st.mode == M_M17) {
         if (tt.tx) {

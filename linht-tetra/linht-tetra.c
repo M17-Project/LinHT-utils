@@ -12,7 +12,10 @@
  *   sds SSI TEXT      send a text message (SDS) to SSI, an ISSI or a group
  *   quit              also the end of the input
  * Lines on stdout: RX, TX, SYNC, CELL, CALL, CHANNEL, TALK, TEXT, STAT, KEYS,
- * TXKEY, ERR.
+ * TXKEY, ERR, and in TMO "TUNE HZ WHY" when the receiver moves: call (to
+ * the carrier of a call), main (back to the cell's main carrier), lost or
+ * stronger (another cell of the network), cell (after a transmission, the
+ * cell it roamed to).
  *
  * -k N encrypts DMO transmissions with SCK number N of the key file
  * (DM-2-A). Encryption on the air is not allowed in many countries and on
@@ -59,6 +62,7 @@
 static struct cal_tables ctab;
 #include "slots.h"
 #include "tetra_keys.h"
+#include "tetra_roam.h"
 #include "../rxagc/rx_agc.h"
 #include "../rxagc/rx_meter.h"
 
@@ -87,6 +91,7 @@ static struct {
     const char *wav; /* speech from a file instead of the microphone */
     int tx_sck;      /* -k: DMO TX encryption with this SCK, 0 in clear */
     bool tx_nokey;   /* -k without such a key: nothing is transmitted */
+    float roam_weak; /* -r: TMO, measure the neighbours below this level, NAN never */
 } cfg = {
     /* MNI 260-1717, group 1000, speech in timeslot 2. The ISSI (by
      * convention the DMR ID) is not set: no transmitting until -u gives it.
@@ -94,6 +99,7 @@ static struct {
     .s = { false, 260, 1717, 1, 0, 1000, 433475000, .tn = 2 },
     .mix = -19.5f, .amplitude = 0.8f, .lna = 48, .pga = 24,
     .cal = "/var/lib/linht/factory/tx_cal.yaml",
+    .roam_weak = NAN,
 };
 
 static volatile sig_atomic_t quit_sig;
@@ -178,6 +184,23 @@ static void rf_tune(uint32_t f)
 {
     sx1255_set_rx_freq(rf_hz(f));
     sx1255_set_tx_freq(rf_hz(f));
+}
+
+/*
+ * TMO: where the receiver listens can differ from cfg.s.freq, the one the
+ * transmitter uses: a call followed to another carrier of the cell
+ * (libtetra's retune), another cell of the network (tetra_roam.h). Only the
+ * receiver moves, a transmission stays on cfg.s.freq.
+ */
+static struct roam roam;
+static uint32_t rx_hz;
+static bool following; /* on the carrier of a call */
+
+static void rx_tune(uint32_t f)
+{
+    rx_hz = f;
+    sx1255_set_rx_freq(rf_hz(f));
+    roam_tuned(&roam, f);
 }
 
 static void sx_setup(void)
@@ -483,7 +506,26 @@ static void on_event(void *user, const struct tetra_event *e)
     case TETRA_EV_CELL:
         say("CELL %u-%u cc %u", e->u.cell->mcc, e->u.cell->mnc,
             e->u.cell->colour_code);
+        if (!cfg.s.dmo)
+            roam_cell(&roam, e->u.cell->mcc, e->u.cell->mnc, e->u.cell->dl_freq_hz);
         break;
+    case TETRA_EV_NETWORK: {
+        const struct tetra_network *nw = e->u.network;
+        uint32_t hz[TETRA_MAX_NEIGHBOURS];
+        int n = 0;
+
+        /* the neighbours of this network, where their band is known */
+        for (int i = 0; i < nw->nneighbours && i < TETRA_MAX_NEIGHBOURS; i++) {
+            const struct tetra_neighbour *b = &nw->neighbour[i];
+            if ((b->mcc == 0xffff || b->mcc == roam.mcc) && (b->mnc == 0xffff || b->mnc == roam.mnc))
+                hz[n++] = b->dl_freq_hz;
+        }
+        if (!cfg.s.dmo && n != roam.nnb)
+            fprintf(stderr, "linht-tetra: %d neighbour cells\n", n);
+        if (!cfg.s.dmo)
+            roam_neighbours(&roam, hz, n);
+        break;
+    }
     case TETRA_EV_CHANNEL:
         say("CHANNEL %s %u", chan_name[e->u.channel.state & 3],
             e->u.channel.master_ssi);
@@ -543,6 +585,76 @@ static void on_soft(void *user, const int8_t *s, unsigned n)
         tetra_tmo_push_soft(&tmo, s, n);
 }
 
+/* libtetra: a call on another carrier of the cell, or back to the main one */
+static bool on_retune(void *user, const struct tetra_retune *r)
+{
+    (void)user;
+    if (cfg.s.dmo || !r->freq_hz || r->freq_hz < F_MIN || r->freq_hz > F_MAX)
+        return false;
+    rx_tune(r->freq_hz);
+    following = r->reason == TETRA_RETUNE_CALL;
+    say("TUNE %u %s", r->freq_hz, following ? "call" : "main");
+    return true;
+}
+
+static void tmo_setup(const struct tetra_rx_config *rc)
+{
+    tetra_tmo_init(&tmo, rc);
+#if TETRA_ENABLE_CRYPTO
+    if (nkeys) {
+        tetra_tmo_set_key_provider(&tmo, tmo_key, NULL);
+        tetra_tmo_set_cck_provider(&tmo, tmo_cck, NULL);
+    }
+#endif
+}
+
+/*
+ * The level of another carrier for tetra_roam.h: a short visit, about 40 ms,
+ * as the S-meter measures (rx_meter.h), back to rx_hz after it. The
+ * demodulator gets silence of the same length, so that the slot timing of
+ * the cell stays (a click in a call: roam_tick() measures outside calls).
+ */
+static float probe(snd_pcm_t *p, struct dem *d, int32_t *raw, float complex *x, uint32_t hz)
+{
+    static const float complex zero[1024];
+    const float complex cdc = cal_tab_at(&ctab.rxdc, hz),
+                        ciq = cal_rx_iq(&ctab, hz, rx_agc_pga(&agc, cfg.pga));
+    struct rx_meter m;
+    double sum = 0;
+    long cnt = 0;
+
+    rx_meter_init(&m, 125000, 25000);
+    m.every = 1 << 30; /* the sum alone */
+    sx1255_set_rx_freq(rf_hz(hz));
+    for (int b = 0; b < 6; b++) { /* 1 to settle, 4 to measure, 1 back */
+        snd_pcm_sframes_t n = snd_pcm_readi(p, raw, 1024);
+
+        if (n < 0) {
+            if (snd_pcm_recover(p, (int)n, 1) < 0)
+                break;
+            snd_pcm_start(p);
+            continue;
+        }
+        if (b == 5)
+            sx1255_set_rx_freq(rf_hz(rx_hz));
+        if (b >= 1 && b <= 4) {
+            for (snd_pcm_sframes_t i = 0; i < n; i++) {
+                float complex v = (raw[2 * i] + I * (float)raw[2 * i + 1]) / 2147483648.f;
+                x[i] = cal_iq(v - cdc, ciq);
+                rx_meter_push(&m, x[i]);
+            }
+            if (b >= 2) { /* the filter settled */
+                sum += m.sum;
+                cnt += m.n;
+            }
+            m.sum = 0;
+            m.n = 0;
+        }
+        dem_push(d, zero, (unsigned)n);
+    }
+    return cnt ? (float)(10 * log10(sum / cnt + 1e-15) + rx_agc_reduction(&agc)) : -150.f;
+}
+
 static void *rx_thread(void *arg)
 {
     static int32_t raw[2 * 1024];
@@ -552,6 +664,7 @@ static void *rx_thread(void *arg)
     long last = now_s();
     unsigned long over = 0;
     unsigned unlocked = 0;
+    uint32_t crc_seen = 0;
     struct dem *d = dem_new(MOD_RATE, on_soft, NULL);
     snd_pcm_t *p = pcm_open(RF_CAPTURE, SND_PCM_STREAM_CAPTURE,
                             SND_PCM_FORMAT_S32_LE, 2, 96000, 1024, 16384, 1);
@@ -560,12 +673,14 @@ static void *rx_thread(void *arg)
     memset(&rc, 0, sizeof(rc));
     rc.cb = on_event;
     rc.promiscuous = true;
-    tetra_tmo_init(&tmo, &rc);
+    rc.retune = on_retune;
+    tmo_setup(&rc);
     tetra_dmo_init(&dmo, &rc);
+    /* TMO: where it listened before (a transmission tunes cfg.s.freq) */
+    following = false;
+    rx_tune(cfg.s.dmo ? cfg.s.freq : roam.rx_hz);
 #if TETRA_ENABLE_CRYPTO
     if (nkeys) {
-        tetra_tmo_set_key_provider(&tmo, tmo_key, NULL);
-        tetra_tmo_set_cck_provider(&tmo, tmo_cck, NULL);
         tetra_dmo_set_key_provider(&dmo, dmo_key, NULL);
         tetra_dmo_set_carrier(&dmo, dmo_cn(cfg.s.freq));
     }
@@ -598,8 +713,8 @@ static void *rx_thread(void *arg)
         rx_agc_poll(&agc); /* this thread alone touches the gains while receiving */
         /* the CAL corrections for where it listens: its DC, its IQ imbalance
          * (with the PGA gain the AGC set) */
-        const float complex cdc = cal_tab_at(&ctab.rxdc, cfg.s.freq),
-                            ciq = cal_rx_iq(&ctab, cfg.s.freq, rx_agc_pga(&agc, cfg.pga));
+        const float complex cdc = cal_tab_at(&ctab.rxdc, rx_hz),
+                            ciq = cal_rx_iq(&ctab, rx_hz, rx_agc_pga(&agc, cfg.pga));
         for (snd_pcm_sframes_t i = 0; i < n; i++) {
             float complex v = (raw[2 * i] + I * (float)raw[2 * i + 1]) / 2147483648.f;
 
@@ -607,10 +722,31 @@ static void *rx_thread(void *arg)
             dc += 2e-5f * (v - dc); /* what is left of the SX1255's DC offset */
             x[i] = v - dc;
             pw += crealf(x[i]) * crealf(x[i]) + cimagf(x[i]) * cimagf(x[i]);
-            if (rx_meter_push(&meter, x[i]))
+            if (rx_meter_push(&meter, x[i])) {
                 say("LEV %.1f", (double)(meter.db + rx_agc_reduction(&agc)));
+                roam_level(&roam, meter.db + rx_agc_reduction(&agc), mono_ms());
+            }
         }
         dem_push(d, x, (unsigned)n);
+        if (!cfg.s.dmo) {
+            uint32_t ok = tetra_tmo_crc_ok(&tmo);
+            struct roam_step st = roam_tick(&roam, mono_ms(), tetra_tmo_locked(&tmo), ok != crc_seen,
+                                            following || voice_at != 0);
+
+            crc_seen = ok;
+            if (st.what == ROAM_PROBE) {
+                roam_probed(&roam, st.hz, probe(p, d, raw, x, st.hz));
+            } else if (st.what == ROAM_TUNE) {
+                rx_tune(st.hz);
+                if (strcmp(st.why, "main") != 0) { /* another cell: its own timing */
+                    tmo_setup(&rc);
+                    crc_seen = 0;
+                    dem_reacquire(d);
+                }
+                following = false;
+                say("TUNE %u %s", st.hz, st.why);
+            }
+        }
         if (voice_at && mono_ms() - voice_at > 400) { /* 7 TDMA frames */
             voice_at = 0;
             say("VOICE 0");
@@ -1268,6 +1404,9 @@ static void rx_start(void)
     atomic_store(&rx_run, true);
     rx_active = pthread_create(&rx_t, NULL, rx_thread, NULL) == 0;
     say("RX %s %u", cfg.s.dmo ? "dmo" : "tmo", cfg.s.freq);
+    /* TMO after a transmission: back on the cell it roamed to, not cfg.s.freq */
+    if (!cfg.s.dmo && !roam_same(roam.rx_hz, cfg.s.freq))
+        say("TUNE %u cell", roam.rx_hz);
 }
 
 static void rx_stop(void)
@@ -1395,11 +1534,13 @@ static bool command(char *line)
             rx_stop();
             cfg.s.freq = v;
             rf_tune(v);
+            roam_init(&roam, v, cfg.roam_weak, mono_ms());
             rx_start();
         }
     } else if (sscanf(line, "mode %7s", w) == 1 && !tx_active) {
         rx_stop();
         cfg.s.dmo = !strcmp(w, "dmo");
+        roam_init(&roam, cfg.s.freq, cfg.roam_weak, mono_ms());
         rx_start();
     } else if (!strncmp(line, "quit", 4)) {
         return false;
@@ -1413,6 +1554,7 @@ static void usage(const char *p)
             "usage: %s [-m tmo|dmo] [-f hz] [-c mcc:mnc:cc] [-u ssi] [-g gssi] [-t 2..4]\n"
             "          [-M mixer_db] [-A amplitude] [-w watts] [-C tx_cal.yaml]\n"
             "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T] [-W file] [-K] [-P] [-G]\n"
+            "          [-r level]\n"
             "  -u  own ISSI, without it nothing is transmitted\n"
             "  -k  DMO: encrypt the transmissions with SCK number N of the key file (DM-2-A).\n"
             "      Encryption may be illegal where you are (amateur bands in many countries):\n"
@@ -1422,6 +1564,9 @@ static void usage(const char *p)
             "  -K  no LO leakage calibration before each transmission\n"
             "  -P  DMO: keep the board PA on between bursts\n"
             "  -G  no receive AGC: the gains of -l, -p and -a stay\n"
+            "  -r  TMO: below this level (dB as LEV) measure the neighbour cells every 3 s\n"
+            "      and move to one 6 dB stronger. Without it only a lost cell is searched.\n"
+            "      TMO always follows calls to other carriers of the cell (receive only)\n"
             "  -n  2: noise reduction for the microphone\n"
             "  -W  speech from a file (raw 16-bit 8 kHz mono, looped), for tests\n"
             "  -w  a power level in W (0.1 0.2 0.5 1 2 5, at most 1.2 W average): mixer and\n"
@@ -1438,7 +1583,7 @@ int main(int argc, char **argv)
     bool go = true;
     pthread_t wt, st, kt;
 
-    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:n:k:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:n:k:r:")) != -1) {
         unsigned a, b, c;
 
         switch (opt) {
@@ -1468,6 +1613,7 @@ int main(int argc, char **argv)
         case 'a': sscanf(optarg, "%f:%f", &cfg.atten0, &cfg.atten1); break;
         case 'n': atomic_store(&nr_mode, atoi(optarg)); break;
         case 'x': cfg.ppm = (float)atof(optarg); break;
+        case 'r': cfg.roam_weak = (float)atof(optarg); break;
         case 'T': cfg.tone = true; break;
         case 'K': cfg.nocal = true; break;
         case 'P': cfg.nogate = true; break;
@@ -1534,6 +1680,7 @@ int main(int argc, char **argv)
         else
             say("TXKEY SCK %d TEA%d", cfg.tx_sck, cfg.s.alg);
     }
+    roam_init(&roam, cfg.s.freq, cfg.roam_weak, mono_ms());
     rx_start();
 
     while (go && !quit_sig) {
