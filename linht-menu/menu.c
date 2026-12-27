@@ -735,6 +735,20 @@ static const char *const via_name[] = { "M17", "TETRA DMO", "TETRA TMO", "DAPNET
 #define VIA_N 4
 static int msg_via, via_sel;
 
+/* FT8: the last decodes of linht-ft8 (newest last), the submode and the
+ * dial frequency of each: st.freq[M_FT8] is the one of the submode in use,
+ * freq[] keeps all three (f_ft8, f_ft4, f_wspr in the state file) */
+#define FT8_LINES 4
+static struct {
+    char line[FT8_LINES][40]; /* "HHMM SNR TEXT" */
+    int n;
+    unsigned total;
+    int sub; /* 0 FT8, 1 FT4, 2 WSPR: * steps through them */
+    long freq[3];
+} f8 = { .freq = { 432174000, 432174000, 432300000 } };
+static const char *const f8_sub[3] = { "FT8", "FT4", "WSPR" };
+static const char *const f8_arg[3] = { "ft8", "ft4", "wspr" };
+
 static void load_state(void)
 {
     char *t = read_file(STATE_FILE);
@@ -761,6 +775,18 @@ static void load_state(void)
     /* M17: vfo_0 of settings.yaml */
     if (cfg.m17_freq >= F_MIN && cfg.m17_freq <= F_MAX)
         st.freq[M_M17] = cfg.m17_freq;
+    /* FT8, FT4, WSPR: f_ft8 is FT8's own, the others beside it */
+    f8.freq[0] = st.freq[M_FT8];
+    for (int i = 1; i < 3; i++) {
+        char k[16];
+        snprintf(k, sizeof(k), "f_%s", f8_arg[i]);
+        long f = (long)yaml_num(t, k, f8.freq[i]);
+        if (f >= F_MIN && f <= F_MAX)
+            f8.freq[i] = f;
+    }
+    int sub = (int)yaml_num(t, "ft8_sub", 0);
+    f8.sub = sub >= 0 && sub < 3 ? sub : 0;
+    st.freq[M_FT8] = f8.freq[f8.sub];
     if (yaml_first(t, "msg_via", m, sizeof(m)))
         for (int i = 0; i < VIA_N; i++)
             if (via_mode[i] >= 0 && !strcmp(m, modes[via_mode[i]].key))
@@ -778,8 +804,10 @@ static void save_state(void)
     if (!f)
         return;
     fprintf(f, "mode: %s\n", modes[st.mode].key);
+    f8.freq[f8.sub] = st.freq[M_FT8];
     for (int i = 0; i < M_COUNT; i++)
-        fprintf(f, "f_%s: %ld\n", modes[i].key, st.freq[i]);
+        fprintf(f, "f_%s: %ld\n", modes[i].key, i == M_FT8 ? f8.freq[0] : st.freq[i]);
+    fprintf(f, "f_ft4: %ld\nf_wspr: %ld\nft8_sub: %d\n", f8.freq[1], f8.freq[2], f8.sub);
     fprintf(f, "f_spec: %ld\n", st.f_spec);
     fprintf(f, "msg_via: %s\n", modes[via_mode[msg_via]].key);
     if (close_synced(f) == 0)
@@ -908,16 +936,6 @@ static struct {
 } sd;
 static bool sonde_pos; /* the GNSS position is wanted (RS41 runs) */
 
-/* FT8: the last decodes of linht-ft8, newest last, and FT4 or FT8 */
-#define FT8_LINES 5
-static struct {
-    char line[FT8_LINES][40]; /* "HHMM SNR TEXT" */
-    int n;
-    unsigned total;
-    int sub; /* 0 FT8, 1 FT4, 2 WSPR: * steps through them */
-} f8;
-static const char *const f8_sub[3] = { "FT8", "FT4", "WSPR" };
-static const char *const f8_arg[3] = { "ft8", "ft4", "wspr" };
 
 static void refresh_live(void)
 {
@@ -6200,7 +6218,7 @@ static void draw_rx(void)
                 labs(tt.rx_hz - st.freq[st.mode]) >= 12500;
     if (away)
         kv(3, false, "RX on", C_WARN, "%.4f %s", tt.rx_hz / 1e6, tt.rx_why);
-    else if (!lsd && st.mode != M_FT8)
+    else if (!lsd)
         kv(3, false, "Step", C_VAL, "%s", s);
     if (st.mode == M_M17) {
         if (tt.tx) {
@@ -6312,9 +6330,9 @@ static void draw_rx(void)
         } else if (tt.pid > 0) {
             if (st.mode == M_FT8) {
                 if (!f8.n)
-                    kv(3, false, f8_sub[f8.sub], C_DIM, "waiting, %.0f dBFS", tt.level);
-                for (int i = 0; i < f8.n; i++) /* newest at the bottom */
-                    text(2, 14 + 12 * (3 + FT8_LINES - f8.n + i), i == f8.n - 1 ? C_OK : C_VAL, f8.line[i]);
+                    kv(4, false, f8_sub[f8.sub], C_DIM, "waiting, %.0f dBFS", tt.level);
+                for (int i = 0; i < f8.n; i++) /* under the step, newest at the bottom */
+                    text(2, 14 + 12 * (4 + FT8_LINES - f8.n + i), i == f8.n - 1 ? C_OK : C_VAL, f8.line[i]);
             } else if (st.mode == M_RS41) {
                 double age = now_s() - sd.t;
                 char a[16];
@@ -8028,10 +8046,13 @@ static void keys_rx(enum key k)
             dset_open();
             return;
         }
-        if (k == K_STAR && !n && st.mode == M_FT8) { /* FT8, FT4, WSPR: the decodes of the last go */
+        if (k == K_STAR && !n && st.mode == M_FT8) { /* FT8, FT4, WSPR, each on its own frequency */
+            f8.freq[f8.sub] = st.freq[M_FT8];
             f8.sub = (f8.sub + 1) % 3;
-            f8.n = 0;
-            tetra_cmd("mode %s\n", f8_arg[f8.sub]);
+            st.freq[M_FT8] = f8.freq[f8.sub];
+            f8.n = 0; /* the decodes of the last submode go */
+            tetra_cmd("mode %s\nfreq %ld\n", f8_arg[f8.sub], st.freq[M_FT8]);
+            save_state();
             return;
         }
         if (k == K_STAR && !n && !tt.tx && !is_analog(st.mode) && st.mode != M_RS41 && st.mode != M_FT8) {
