@@ -8000,7 +8000,9 @@ static void draw_system(void)
         kv(4, false, "Memory free", C_VAL, "%lu MB",
            (unsigned long)((si.freeram + si.bufferram) * (uint64_t)si.mem_unit >> 20));
     }
-    if (statvfs("/", &fs) == 0)
+    /* the data partition (/home: files, uploads, updates), as linht-web
+     * shows it; "/" is the 4 GiB system slot, rewritten by each update */
+    if (statvfs("/home", &fs) == 0 || statvfs("/", &fs) == 0)
         kv(5, false, "Storage free", C_VAL, "%.1f GB", fs.f_bavail * (double)fs.f_frsize / 1e9);
     struct ifaddrs *ifa, *i;
     if (getifaddrs(&ifa) == 0) {
