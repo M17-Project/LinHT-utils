@@ -6889,6 +6889,8 @@ static void keys_tkey(enum key k)
         tke.k.type = tke.k.type == TK_SCK ? TK_CCK : TK_SCK;
     } else if (row == TE_ALG && (k == K_LEFT || k == K_RIGHT)) {
         tke.k.alg = (tke.k.alg + (k == K_RIGHT ? 0 : 1)) % 3 + 1;
+    } else if (row == TE_NUM && k == K_0 && len == 0) {
+        say("SCK number: 1-32"); /* no SCK 0, and no leading zero */
     } else if (f && k >= K_0 && k <= K_9 && len < max) {
         /* the numbers: a digit that takes one out of its range is not taken */
         static const struct { int row; long top; const char *why; } lim[] = {
@@ -6966,8 +6968,13 @@ static void draw_tkey(void)
             kv(i, sel, lab[r[i]], C_VAL, "\u25c0 TEA%d \u25b6", tke.k.alg);
         else if (r[i] == TE_KEY) /* 20 digits: the line below the label */
             kv(i, sel, lab[r[i]], strlen(f) == 2 * TK_BYTES ? C_VAL : C_WARN, "%s%s", f, sel ? "_" : "");
-        else
-            kv(i, sel, lab[r[i]], C_VAL, "%s%s", r[i] == TE_ID && !f[0] && !sel ? "any" : f, sel ? "_" : "");
+        else if (r[i] == TE_NUM) { /* 1-32, red until it is one */
+            int v = atoi(f);
+            kv(i, sel, lab[r[i]], v >= 1 && v <= 32 ? C_VAL : C_BAD, "%s%s",
+               !f[0] && !sel ? "1-32" : f, sel ? "_" : "");
+        } else /* MCC and MNC are needed, the CCK ID is not */
+            kv(i, sel, lab[r[i]], !f[0] && r[i] != TE_ID ? C_BAD : C_VAL, "%s%s",
+               r[i] == TE_ID && !f[0] && !sel ? "any" : f, sel ? "_" : "");
     }
     {
         int row = r[tke.sel < n ? tke.sel : 0];
