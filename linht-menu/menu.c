@@ -61,6 +61,7 @@
 #include "font6x12.h"
 #include "keypad.h"
 #include "sms_edit.h"
+#include "log.h"
 #include "lcd_backlight.h"
 #include "../linht-cal/caltab.h"
 #include "../linht-tetra/tetra_keys.h"
@@ -690,7 +691,7 @@ static void load_settings(void)
 }
 
 /* in the order of the RADIO list, kept in menu-state by key[] */
-enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_RS41, M_FT8, M_COUNT };
+enum mode { M_FM, M_AM, M_USB, M_LSB, M_M17, M_DMO, M_TETRA, M_RADE, M_DAPNET, M_RS41, M_FT8, M_APRS, M_COUNT };
 #define M_REMOTE M_COUNT /* linht-cari, not a RADIO mode */
 
 static const struct {
@@ -705,6 +706,7 @@ static const struct {
     [M_DAPNET] = { "DAPNET", "DAPNET", "pager receive", "dapnet", 12500 },
     [M_RS41] = { "RS41", "RS41", "weather balloons", "rs41", 10000 },
     [M_FT8] = { "FT8", "FT8", "FT8, FT4, WSPR receive", "ft8", 1000 },
+    [M_APRS] = { "APRS", "APRS", "packet receive", "aprs", 12500 },
     [M_M17] = { "M17", "M17", "voice and SMS", "m17", 12500 },
     [M_DMO] = { "TETRA DMO", "T/DMO", "TETRA voice, direct", "dmo", 12500 },
     [M_TETRA] = { "TETRA TMO", "T/TMO", "TETRA voice, base station", "tetra", 12500 },
@@ -717,7 +719,8 @@ static struct {
 } st = { M_M17,
          { [M_FM] = 433500000, [M_AM] = 433500000, [M_USB] = 432200000, [M_LSB] = 432200000,
            [M_M17] = 433475000, [M_DMO] = 433625000, [M_TETRA] = 433625000,
-           [M_RADE] = 432200000, [M_DAPNET] = 439987500, [M_RS41] = 403000000, [M_FT8] = 432174000 },
+           [M_RADE] = 432200000, [M_DAPNET] = 439987500, [M_RS41] = 403000000, [M_FT8] = 432174000,
+           [M_APRS] = 437825000 },
          433475000 };
 
 /* close a file written to replace another, its data on the flash first: a
@@ -728,6 +731,14 @@ static int close_synced(FILE *f)
 
     return fclose(f) == 0 && r == 0 ? 0 : -1;
 }
+
+/* APRS: the last stations heard (newest last), the counts */
+#define APRS_LINES 4
+static struct {
+    char line[APRS_LINES][40];
+    int n;
+    unsigned heard, kept;
+} aprs_st;
 
 /* MSG, New message: the mode a text goes out with. DAPNET is not there yet */
 static const int via_mode[] = { M_M17, M_DMO, M_TETRA, -1 };
@@ -934,7 +945,7 @@ static struct {
     bool from;                        /* the distance below is known */
     double km, az, el;
 } sd;
-static bool sonde_pos; /* the GNSS position is wanted (RS41 runs) */
+static bool sonde_pos; /* the GNSS position is wanted (RS41 or APRS runs) */
 
 
 static void refresh_live(void)
@@ -1286,6 +1297,9 @@ static const char *mset_enc(void); /* M17 SET, Encryption: the key name, "" off 
 /* something changed: the next frame is drawn at once (else once a second) */
 static bool need_draw = true;
 
+/* LOG: every line of a mode program goes to it (log.c) */
+static struct logger lgr;
+
 /* text messages go to the database, protocol TETRA or M17 */
 /* the id of the new row, 0 if it was not stored */
 static int msg_store(const char *proto, const char *src, const char *dst, const char *text,
@@ -1352,7 +1366,7 @@ static bool is_linear(int m)
 /* a mode run by its own program over pipes: TETRA and M17 */
 static bool is_analog(int m)
 {
-    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB || m == M_RADE || m == M_DAPNET;
+    return m == M_FM || m == M_AM || m == M_USB || m == M_LSB || m == M_RADE || m == M_DAPNET || m == M_APRS;
 }
 
 /* every mode of the RADIO list runs as a program of its own now */
@@ -1475,6 +1489,7 @@ static void tetra_gone(void)
     tt.tx = tt.locked = tt.voice = tt.call = false;
     tt.len = 0;
     system(TX_OFF);
+    log_end(&lgr, time(NULL)); /* LOG: an open call ends */
 }
 
 /*
@@ -1732,7 +1747,9 @@ static void tetra_start(int mode)
     memset(&sd, 0, sizeof(sd));
     f8.n = 0;
     f8.total = 0;
-    sonde_pos = mode == M_RS41;
+    sonde_pos = mode == M_RS41 || mode == M_APRS;
+    aprs_st.n = 0;
+    aprs_st.heard = aprs_st.kept = 0;
     tt.info_msg = tt.pages = tt.kept = 0;
     tt.page_ric = -1;
     system("systemctl stop linht-zmq-proxy.service");
@@ -2155,10 +2172,57 @@ static void page_line(const char *l)
     msg_wake = true;
 }
 
+static bool own_bearing(double lat, double lon, double *km, double *az);
+
+/* APRS: "APRS SRC LAT LON TO TEXT" of linht-analog. The last stations on
+ * the screen (distance and bearing when both positions are known),
+ * messages to the own callsign (with any SSID) kept in MSG */
+static void aprs_line(const char *l)
+{
+    char src[12], la[16], lo[16], to[12], row[64];
+    int n = 0;
+
+    if (sscanf(l, "APRS %11s %15s %15s %11s %n", src, la, lo, to, &n) < 4)
+        return;
+    const char *text = n ? l + n : "";
+    aprs_st.heard++;
+    if (strcmp(to, "-")) {
+        size_t cl = strlen(cfg.call);
+        bool mine = cl && !strncasecmp(to, cfg.call, cl) && (to[cl] == '\0' || to[cl] == '-');
+        bool ack = (!strncmp(text, "ack", 3) || !strncmp(text, "rej", 3)) && strlen(text) <= 8;
+        snprintf(row, sizeof(row), "%s>%s %s", src, to, text);
+        if (mine && !ack && text[0] && (tt.info_msg = msg_store("APRS", src, to, text, false))) {
+            aprs_st.kept++;
+            snprintf(tt.info[3], sizeof(tt.info[3]), "message"); /* drawn as the envelope */
+            say("message received");
+            ring_want = now_s();
+            msg_wake = true;
+        }
+    } else if (strcmp(la, "-")) {
+        double lat = atof(la), lon = atof(lo), km, az;
+        if (own_bearing(lat, lon, &km, &az))
+            snprintf(row, sizeof(row), km < 10 ? "%s %.1fkm %03.0f\u00b0 %s" : "%s %.0fkm %03.0f\u00b0 %s", src, km, az,
+                     text);
+        else
+            snprintf(row, sizeof(row), "%s %.2f %.2f %s", src, lat, lon, text);
+    } else
+        snprintf(row, sizeof(row), "%s %s", src, text);
+    if (aprs_st.n == APRS_LINES) {
+        memmove(aprs_st.line[0], aprs_st.line[1], sizeof(aprs_st.line[0]) * (APRS_LINES - 1));
+        aprs_st.n--;
+    }
+    /* about 26 characters fit on a row: the end of a long one goes */
+    snprintf(aprs_st.line[aprs_st.n++], sizeof(aprs_st.line[0]), "%.39s", row);
+}
+
 static void analog_line(char *l)
 {
     if (!strncmp(l, "PAGE ", 5)) {
         page_line(l);
+        return;
+    }
+    if (!strncmp(l, "APRS ", 5)) {
+        aprs_line(l);
         return;
     }
     if (!strncmp(l, "STAT level", 10)) {
@@ -2267,6 +2331,15 @@ static void tetra_line(char *l)
     float v;
 
     tt.seen = now_s();
+    if (tt.mode < M_COUNT && strncmp(l, "LEV ", 4)) { /* LOG, not CARI */
+        char own[16];
+        long f = is_tetra(tt.mode) && tt.rx_hz > 0 ? tt.rx_hz : tt.tx && tt.tx_hz > 0 ? tt.tx_hz : st.freq[tt.mode];
+        if (is_tetra(tt.mode))
+            snprintf(own, sizeof(own), "%ld", tt.issi);
+        else
+            snprintf(own, sizeof(own), "%.15s", cfg.call);
+        log_feed(&lgr, modes[tt.mode].name, f, own, tt.mode == M_RADE, l, time(NULL)); /* no FM squelch rows */
+    }
     if (sscanf(l, "LEV %f", &v) == 1) {
         tt.level = v;
         tt.has_lev = true;
@@ -2403,7 +2476,8 @@ static void tetra_stop(void)
 
 enum screen { S_MAIN, S_MODES, S_RX, S_POWER, S_SYSTEM, S_TWRITE, S_TSEND, S_TSET, S_SETUP, S_SPEC, S_GNSS,
               S_MSET, S_MEDIT, S_SATS, S_SAT, S_CAL, S_MSGS, S_MSG, S_MDEL, S_MVIA, S_FSET, S_REMOTE,
-              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET, S_TKEYS, S_TKEY, S_TCWARN, S_MKEYS, S_MKEY };
+              S_FART, S_DEMO, S_LSD, S_EXTRA, S_XRUN, S_SIG, S_TONE, S_PICS, S_DSET, S_TKEYS, S_TKEY, S_TCWARN, S_MKEYS, S_MKEY,
+              S_LOG, S_LOGV, S_LDEL };
 
 static sms_edit_t tsms;   /* TETRA text message being written */
 static char tsend_to[10]; /* its destination, digits */
@@ -2589,6 +2663,24 @@ static void cell_status(int i, char *s, size_t n, Color *c)
         snprintf(s, n, "enable");
         *c = C_VAL;
         break;
+    case 5: { /* LOG: the rows of today, looked up every 10 s */
+        static double at = -100;
+        static int today = -1;
+        if (now_s() - at > 10) {
+            time_t t = time(NULL);
+            struct tm m;
+            localtime_r(&t, &m);
+            m.tm_hour = m.tm_min = m.tm_sec = 0;
+            today = log_count_since(NULL, mktime(&m));
+            at = now_s();
+        }
+        if (today >= 0) {
+            snprintf(s, n, "%d today", today < 99999 ? today : 99999);
+            *c = today ? C_VAL : C_DIM;
+        } else
+            snprintf(s, n, "empty");
+        break;
+    }
     case 11:
         snprintf(s, n, "apps");
         break;
@@ -2599,7 +2691,7 @@ static void cell_status(int i, char *s, size_t n, Color *c)
 
 #define CELLS 12
 static const char *cell_name[CELLS] = { "RADIO", "FART", "MSG", "GNSS", "SPECTR",
-                                        "APRS", "SETUP", "SYSTEM", "POWER",
+                                        "LOG", "SETUP", "SYSTEM", "POWER",
                                         "SATS", "CARI", "EXTRA" };
 static const char *const cell_key[CELLS] = { "1", "2", "3", "4", "5", "6", "7", "8", "9",
                                              "*", "0", "#" };
@@ -4433,6 +4525,20 @@ static void sonde_from(void)
     sd.el = d < 1 ? 90 : atan2(sd.alt - sv.alt - d * d / (2 * r), d) * 180 / M_PI;
 }
 
+/* the distance (km) and bearing (degrees) from the own GNSS position, false
+ * without one */
+static bool own_bearing(double lat, double lon, double *km, double *az)
+{
+    sats_pos();
+    if (!sv.have_pos)
+        return false;
+    double p1 = sv.lat * M_PI / 180, p2 = lat * M_PI / 180, dl = (lon - sv.lon) * M_PI / 180;
+    double a = pow(sin((p2 - p1) / 2), 2) + cos(p1) * cos(p2) * pow(sin(dl / 2), 2);
+    *km = 2 * 6371 * atan2(sqrt(a), sqrt(1 - a));
+    *az = fmod(atan2(sin(dl) * cos(p2), cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl)) * 180 / M_PI + 360, 360);
+    return true;
+}
+
 static void sats_calc(bool now)
 {
     if (!now && now_s() < sv.next_calc)
@@ -5097,6 +5203,219 @@ static void keys_msgs(enum key k)
         break;
     case K_ESC: scr = S_MAIN; break;
     default: break;
+    }
+}
+
+/* ---- LOG: what was heard and sent (log.c), newest first ---- */
+
+#define LG_MAX 200 /* rows in the list */
+#define LG_ROWS 8
+static struct log_row lg_rows[LG_MAX];
+static int lg_n, lg_sel, lg_top, lg_scroll;
+
+static void log_open(void)
+{
+    lg_n = log_list(NULL, 0, LG_MAX, lg_rows);
+    if (lg_n < 0)
+        lg_n = 0;
+    lg_sel = lg_top = 0;
+    scr = S_LOG;
+}
+
+/* "TETRA TMO" as "T/TMO": the short name of the mode */
+static const char *log_mode(const char *m)
+{
+    for (int i = 0; i < M_COUNT; i++)
+        if (!strcmp(m, modes[i].name))
+            return modes[i].tile;
+    return m;
+}
+
+static void log_dur(int d, char *out, size_t n)
+{
+    if (d < 60)
+        snprintf(out, n, "%d s", d);
+    else if (d < 3600)
+        snprintf(out, n, "%d:%02d", d / 60, d % 60);
+    else
+        snprintf(out, n, "%d:%02d:%02d", d / 3600, d / 60 % 60, d % 60);
+}
+
+static void draw_log(void)
+{
+    header("LOG");
+    if (!lg_n) {
+        text(2, 26, C_DIM, "nothing logged yet");
+        footer("ESC back", NULL);
+        return;
+    }
+    if (lg_sel < lg_top)
+        lg_top = lg_sel;
+    if (lg_sel >= lg_top + LG_ROWS)
+        lg_top = lg_sel - LG_ROWS + 1;
+    for (int k = 0; k < LG_ROWS && lg_top + k < lg_n; k++) {
+        const struct log_row *x = &lg_rows[lg_top + k];
+        int y = 14 + 12 * k;
+        char t[8], who[40], line[48];
+        time_t ts = (time_t)x->ts;
+        struct tm m;
+
+        if (lg_top + k == lg_sel)
+            rect(0, y - 1, W, 12, C_SEL);
+        localtime_r(&ts, &m);
+        strftime(t, sizeof(t), "%H:%M", &m);
+        if (!strcmp(x->dir, "tx"))
+            snprintf(who, sizeof(who), "\u25b6 sent");
+        else if (x->src[0])
+            snprintf(who, sizeof(who), "%s", x->src);
+        else if (x->text[0])
+            snprintf(who, sizeof(who), "%s", x->text);
+        else
+            snprintf(who, sizeof(who), "signal");
+        text(2, y, C_DIM, t);
+        snprintf(line, sizeof(line), "%-5.5s", log_mode(x->mode));
+        text(2 + 6 * FW, y, C_WARN, line);
+        utf8_cut(line, sizeof(line), who, 14);
+        text(2 + 12 * FW, y, C_TXT, line);
+    }
+    footer("ENT details  P1 del  ESC", NULL);
+}
+
+/* the rows of one entry: label and value, as many as it has */
+static int logv_lines(const struct log_row *x, char lab[][10], char val[][64], int max)
+{
+    int n = 0;
+    char b[64];
+    time_t ts = (time_t)x->ts;
+    struct tm m;
+
+#define ADD(L, ...)                                                                                           \
+    do {                                                                                                      \
+        if (n < max) {                                                                                        \
+            snprintf(lab[n], 10, "%s", L);                                                                    \
+            snprintf(val[n], 64, __VA_ARGS__);                                                                \
+            n++;                                                                                              \
+        }                                                                                                     \
+    } while (0)
+    localtime_r(&ts, &m);
+    strftime(b, sizeof(b), "%d.%m.%y %H:%M:%S", &m);
+    ADD("Time", "%s", b);
+    ADD("Mode", "%s %s", x->mode, !strcmp(x->dir, "tx") ? "sent" : "heard");
+    if (x->freq > 0)
+        ADD("Freq", "%ld.%04ld MHz", x->freq / 1000000, x->freq % 1000000 / 100);
+    if (x->src[0])
+        ADD(!strcmp(x->dir, "tx") ? "Own" : "From", "%s", x->src);
+    if (x->dst[0])
+        ADD("To", "%s", x->dst);
+    if (x->dur > 0) {
+        log_dur(x->dur, b, sizeof(b));
+        ADD("Length", "%s", b);
+    }
+    if (x->can >= 0)
+        ADD("CAN", "%d", x->can);
+    if (x->kind[0])
+        ADD("Type", "%s", x->kind);
+    if (x->via[0])
+        ADD("Via", "%s", x->via);
+    if (x->cell[0])
+        ADD("Cell", "%s", x->cell);
+    if (x->chan[0])
+        ADD("Channel", "%s", x->chan);
+    if (x->bad >= 0)
+        ADD("Bad fr.", "%.1f %%", x->bad);
+    if (x->pos) {
+        ADD("Lat", "%.5f%c", fabs(x->lat), x->lat < 0 ? 'S' : 'N');
+        ADD("Lon", "%.5f%c", fabs(x->lon), x->lon < 0 ? 'W' : 'E');
+        double km, az;
+        if (own_bearing(x->lat, x->lon, &km, &az))
+            ADD("Dist", km < 10 ? "%.1f km %03.0f\u00b0" : "%.0f km %03.0f\u00b0", km, az);
+    }
+#undef ADD
+    return n;
+}
+
+static void draw_logv(void)
+{
+    char lab[20][10], val[20][64];
+    const struct log_row *x = &lg_rows[lg_sel];
+    int n = logv_lines(x, lab, val, 20);
+    int text_rows = x->text[0] ? wrap(x->text, 0, 0, 0) : 0; /* counted only */
+    int total = n + text_rows;
+
+    header("LOG");
+    if (lg_scroll > total - LG_ROWS)
+        lg_scroll = total > LG_ROWS ? total - LG_ROWS : 0;
+    for (int k = 0; k < LG_ROWS && lg_scroll + k < n; k++)
+        kv(k, false, lab[lg_scroll + k], C_VAL, "%s", val[lg_scroll + k]);
+    if (text_rows) { /* the text under the values, wrapped */
+        int first = lg_scroll > n ? lg_scroll - n : 0, at = n - lg_scroll > 0 ? n - lg_scroll : 0;
+        if (at < LG_ROWS)
+            wrap(x->text, first, LG_ROWS - at, 14 + 12 * at);
+    }
+    footer(lg_scroll + LG_ROWS < total ? "P1 del  \u25bc more  ESC" : "P1 del  ESC back", NULL);
+}
+
+static void keys_log(enum key k)
+{
+    switch (k) {
+    case K_UP: if (lg_sel > 0) lg_sel--; break;
+    case K_DOWN: if (lg_sel < lg_n - 1) lg_sel++; break;
+    case K_ENT:
+        if (lg_n) {
+            lg_scroll = 0;
+            scr = S_LOGV;
+        }
+        break;
+    case K_LEFT:
+        if (lg_n)
+            scr = S_LDEL;
+        break;
+    case K_ESC: scr = S_MAIN; break;
+    default: break;
+    }
+}
+
+static void keys_logv(enum key k)
+{
+    switch (k) {
+    case K_UP: if (lg_scroll > 0) lg_scroll--; break;
+    case K_DOWN: lg_scroll++; break; /* draw_logv keeps the last rows */
+    case K_LEFT: scr = S_LDEL; break;
+    case K_ESC: scr = S_LOG; break;
+    default: break;
+    }
+}
+
+/* delete the selected entry? From the list or from its details */
+static void draw_ldel(void)
+{
+    const struct log_row *x = &lg_rows[lg_sel];
+    char t[24];
+    time_t ts = (time_t)x->ts;
+    struct tm m;
+
+    header("DELETE?");
+    localtime_r(&ts, &m);
+    strftime(t, sizeof(t), "%d.%m.%y %H:%M", &m);
+    kv(0, false, "Time", C_VAL, "%s", t);
+    kv(1, false, "Mode", C_VAL, "%s", x->mode);
+    if (x->src[0] || x->text[0])
+        kv(2, false, !strcmp(x->dir, "tx") ? "Own" : "From", C_VAL, "%.20s", x->src[0] ? x->src : x->text);
+    footer("ENT delete  ESC keep", NULL);
+}
+
+static void keys_ldel(enum key k)
+{
+    if (k == K_ENT) {
+        say(log_delete(NULL, lg_rows[lg_sel].id) ? "deleted" : "delete failed");
+        int keep = lg_sel;
+        lg_n = log_list(NULL, 0, LG_MAX, lg_rows);
+        if (lg_n < 0)
+            lg_n = 0;
+        lg_sel = keep < lg_n ? keep : lg_n ? lg_n - 1 : 0;
+        scr = S_LOG;
+    } else if (k == K_ESC) {
+        scr = S_LOG;
     }
 }
 
@@ -5942,6 +6261,9 @@ static void open_cell(int i)
     case 10:
         remote_open();
         break;
+    case 5:
+        log_open();
+        break;
     case 11:
         scr = S_EXTRA;
         break;
@@ -6356,6 +6678,12 @@ static void draw_rx(void)
                        sd.km, sd.az, sd.el);
                 else if (sd.have && sd.pos)
                     kv(6, false, "Distance", C_DIM, "no own position");
+            } else if (st.mode == M_APRS) {
+                if (!aprs_st.n)
+                    kv(4, false, "Packets", C_DIM, "waiting, %.0f dBFS", tt.level);
+                for (int i = 0; i < aprs_st.n; i++) /* under the step, newest at the bottom */
+                    text(2, 14 + 12 * (4 + APRS_LINES - aprs_st.n + i), i == aprs_st.n - 1 ? C_OK : C_VAL,
+                         aprs_st.line[i]);
             } else if (st.mode == M_DAPNET)
                 kv(4, false, "Pages", tt.pages ? C_OK : C_DIM, "%d heard, %d kept", tt.pages, tt.kept);
             else if (st.mode == M_FM && cfg.fm_sq)
@@ -6424,7 +6752,7 @@ static void draw_rx(void)
            is_ssb(st.mode) ? "PTT  0-9 freq  * set" :
            st.mode == M_RADE ? "PTT  0-9 freq  * set" :
            st.mode == M_DAPNET ? "0-9 freq  * set" :
-           st.mode == M_RS41 ? "0-9 freq  " AR_LR " step" :
+           st.mode == M_RS41 || st.mode == M_APRS ? "0-9 freq  " AR_LR " step" :
            st.mode == M_FT8 ? (f8.sub == 0 ? "* FT4  0-9 freq" : f8.sub == 1 ? "* WSPR  0-9 freq" : "* FT8  0-9 freq") :
            st.mode == M_FM ? "PTT  # 1750  * set  0-9" : "0-9 freq  " AR_LR " step  * NR", NULL);
 }
@@ -8007,7 +8335,7 @@ static void keys_rx(enum key k)
             return;
         }
         if (k == K_PTT || k == K_PTT_UP) {
-            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41 || st.mode == M_FT8) {
+            if (st.mode == M_AM || st.mode == M_DAPNET || st.mode == M_RS41 || st.mode == M_FT8 || st.mode == M_APRS) {
                 if (k == K_PTT)
                     say("receive only");
                 return;
@@ -8283,6 +8611,7 @@ int main(void)
         fprintf(stderr, "linht-menu: the clock's correction cannot be set\n");
     mkdir(RING_DIR, 0755); /* for the file manager of linht-web */
     load_state();
+    log_init(&lgr, NULL);
 
     key_open(); /* a key pressed while the menu appears counts */
     SetTraceLogLevel(LOG_WARNING);
@@ -8378,6 +8707,9 @@ int main(void)
             case S_TCWARN: keys_tcwarn(k); break;
             case S_MKEYS: keys_mkeys(k); break;
             case S_MKEY: keys_mkey(k); break;
+            case S_LOG: keys_log(k); break;
+            case S_LOGV: keys_logv(k); break;
+            case S_LDEL: keys_ldel(k); break;
             case S_MSET: keys_mset(k); break;
             case S_SATS: keys_sats(k); break;
             case S_CAL: keys_cal(k); break;
@@ -8526,6 +8858,9 @@ int main(void)
         case S_TCWARN: draw_tcwarn(); break;
         case S_MKEYS: draw_mkeys(); break;
         case S_MKEY: draw_mkey(); break;
+        case S_LOG: draw_log(); break;
+        case S_LOGV: draw_logv(); break;
+        case S_LDEL: draw_ldel(); break;
         case S_MSET: draw_mset(); break;
         case S_SATS: draw_sats(); break;
         case S_CAL: draw_cal(); break;

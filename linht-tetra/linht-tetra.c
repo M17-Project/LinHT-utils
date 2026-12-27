@@ -11,7 +11,7 @@
  *   mode tmo | dmo
  *   sds SSI TEXT      send a text message (SDS) to SSI, an ISSI or a group
  *   quit              also the end of the input
- * Lines on stdout: RX, TX, SYNC, CELL, CALL, CHANNEL, TALK, TEXT, STAT, KEYS,
+ * Lines on stdout: RX, TX, SYNC, CELL, LA, CALL, CHANNEL, TALK, TEXT, STAT, KEYS,
  * TXKEY, ERR, and in TMO "TUNE HZ WHY" when the receiver moves: call (to
  * the carrier of a call), main (back to the cell's main carrier), lost or
  * stronger (another cell of the network), cell (after a transmission, the
@@ -506,6 +506,8 @@ static void on_event(void *user, const struct tetra_event *e)
     case TETRA_EV_CELL:
         say("CELL %u-%u cc %u", e->u.cell->mcc, e->u.cell->mnc,
             e->u.cell->colour_code);
+        if (e->u.cell->have_sysinfo) /* the location area, for the LOG */
+            say("LA %u", e->u.cell->location_area);
         if (!cfg.s.dmo)
             roam_cell(&roam, e->u.cell->mcc, e->u.cell->mnc, e->u.cell->dl_freq_hz);
         break;

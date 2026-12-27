@@ -25,7 +25,7 @@ T9 (`#` switches the mode).
 | 3 MSG | the M17 SMS, TETRA SDS and DAPNET pages received and sent, `/var/lib/linht/messages.db` (the menu makes its table at the first message). New message asks the mode it goes out with (M17, TETRA DMO, TETRA TMO, DAPNET not yet), the last choice is kept. ENT on a received SMS or SDS replies in its mode |
 | 4 GNSS | the receiver, fix, position and altitude, from linht-gnssd |
 | 5 SPECTR | a spectrum and waterfall over 500, 250 or 125 kHz, 10 dB per division, 15 while a signal needs it |
-| 6 APRS | not yet |
+| 6 LOG | what the radio heard and sent, newest first, in `/home/log/log.db` (it stays over updates): calls of M17 (CAN, payload, via, position, META text) and TETRA (talker, call type, cell with location area or DMO channel, bad voice frames, each talker a row), own transmissions (FM too), RADE signals from squelch opening to closing (FM squelch openings are not logged), DAPNET pages, APRS packets, FT8/FT4/WSPR decodes, one row per RS41. ENT shows all of an entry, P1 deletes it. `log.c` writes it, the web UI's Log lists, exports (CSV, ADIF) and deletes |
 | 7 SETUP | the settings below |
 | 8 SYSTEM | image version, kernel, uptime, CPU, free memory and storage, USB network |
 | 9 POWER | battery, charger, USB input, from linht-chargerd |
@@ -46,6 +46,7 @@ The header shows the satellite icon only when GNSS is on in Setup, and
 | RADE2 | `linht-rade` | RADE V2, the neural speech modem of FreeDV, shows the SNR and the frequency error of what it receives, `*` sets the power |
 | RS41 | `linht-sonde` | receives Vaisala RS41 radiosondes (weather balloons, 400 to 406 MHz), does not transmit: serial number, height with climb rate, distance, bearing and elevation from the own position (GNSS, else Setup's QTH), latitude and longitude |
 | FT8 | `linht-ft8` | receives FT8, FT4 and WSPR (`*` steps through them), does not transmit: the last decodes with time, SNR and message, 432.174 MHz to start with (WSPR: 432.300 MHz) |
+| APRS | `linht-analog -m aprs` | receives APRS at 1200 bit/s, does not transmit: the last stations with distance and bearing from the own position, messages to the own callsign go to MSG. 437.825 MHz to start with (the ISS when its packet is on UHF) |
 | DAPNET | `linht-analog -m dapnet` | receives the pages of the amateur paging network (POCSAG, 439.9875 MHz in most of Europe), does not transmit. Pages to the own RICs and to the chosen news rubrics go to MSG, the others are only counted |
 
 All of them open `hw:SX1255` themselves, so `linht-zmq-proxy` is stopped
@@ -226,6 +227,7 @@ follows.
 | `/usr/share/linht/settings.yaml` | `settings:` blocks `fm`, `ssb`, `m17`, `display`, `keyboard`, `gnss`, `qth`, `rx_agc`, `rf` (the calibration), `callsign`, `dmr_id`, `tetra_issi`, `timezone`, the `tetra:` section and `channels.vfo_0.extra` (CAN, destination, META, signed) |
 | `/var/lib/linht/menu-state` | the frequency of each mode and the last mode |
 | `/var/lib/linht/messages.db` | the messages (SQLite) |
+| `/home/log/log.db` | the LOG (SQLite, table `log`, see `log.h`), made at the first entry |
 | `/var/lib/linht/m17-meta-text` | the M17 META text |
 | `/var/lib/linht/tle.txt` | the TLEs of SATS |
 

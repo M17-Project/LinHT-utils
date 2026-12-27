@@ -42,8 +42,28 @@ Each page is one line on stdout:
 FUNC is 0 to 3 (A to D, 3 is alphanumeric), ERRORS the bits corrected. linht-menu keeps the pages to
 the RICs and rubrics of DAPNET SET.
 
+## APRS
+
+`aprs.h` decodes APRS at 1200 bit/s (AFSK, Bell 202) on the discriminator: mark and space by two
+correlators over one bit, each against its own envelope (one tone often comes 6 dB louder than the
+other), a bit clock that follows the changes of the tones, NRZI, HDLC with bit stuffing, and only
+frames whose FCS is right. Of the AX.25 UI frames it reads positions (plain, compressed, Mic-E),
+objects, status and messages, as in the APRS Protocol Reference 1.0.1.
+
+Each packet is one line on stdout, the whole packet in TNC2 form (`SRC>DST,PATH:info`) goes to the
+journal:
+
+    APRS SRC LAT LON TO TEXT
+
+LAT and LON are degrees (north and east positive) or `-`, TO is the addressee of a message or `-`,
+TEXT the object name, comment, status or message text. 9600 bit/s (G3RUH) is not decoded yet.
+
 ## Tests
 
 `make test` builds and runs `test_pocsag` on the PC, no radio needed: pages built by a POCSAG
 transmitter in the test go through the decoder at all three rates, inverted, with bit errors, a
 carrier offset, noise, a gap and a cut transmission, and 5 minutes of noise must give no page.
+`test_aprs` sends six APRS packets (a position with a path, a compressed one, an object, a message,
+a status, Mic-E) as AFSK through the decoder, with a louder and a softer mark tone, noise and an
+offset, and compares what it makes of them with aprslib 0.7.2. A wrong bit must be refused by the
+FCS, and 5 minutes of noise must give no packet.

@@ -36,6 +36,11 @@
  * bit/s, either polarity), every page as "PAGE RIC FUNC BAUD ERRORS ok|damaged
  * TEXT". It does not transmit.
  *
+ * APRS (-m aprs): the same receiver with the AFSK 1200 decoder of aprs.h,
+ * every packet as "APRS SRC LAT LON TO TEXT" (LAT and LON in degrees or "-",
+ * TO the addressee of a message or "-", TEXT the object, comment, status
+ * or message), the whole packet in TNC2 form to the journal. No transmit.
+ *
  * Emphasis: 6 dB/octave from 212 Hz (750 us, TIA-603), normalised to 1 kHz.
  * Pre-emphasis on transmit and de-emphasis on receive can be set apart.
  */
@@ -66,6 +71,7 @@
 #include "../nr/nr.h"
 #include "../rxagc/rx_agc.h"
 #include "../rxagc/rx_meter.h"
+#include "aprs.h"
 #include "pocsag.h"
 
 #define SPI_DEV "/dev/spidev0.0"
@@ -129,9 +135,11 @@ static struct {
          .mic_db = 12, .txpll = 75 };
 static pthread_mutex_t setl = PTHREAD_MUTEX_INITIALIZER;
 
-/* DAPNET: FM receive with the POCSAG decoder, no speaker, no transmitter */
+/* DAPNET and APRS: FM receive with a decoder, no speaker, no transmitter */
 static bool pager;
+static bool aprs_mode; /* APRS, else DAPNET */
 static struct pocsag pg;
+static struct aprs ap;
 
 static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -140,6 +148,26 @@ static void on_page(void *user, const struct pocsag_page *p)
     (void)user;
     ev("PAGE %u %d %d %d %s %s", p->ric, p->func, p->baud, p->errors, p->damaged ? "damaged" : "ok",
        p->text);
+}
+
+static void on_aprs(void *user, const struct aprs_pkt *p)
+{
+    char la[16] = "-", lo[16] = "-", text[300];
+
+    (void)user;
+    if (p->pos) {
+        snprintf(la, sizeof(la), "%.5f", p->lat);
+        snprintf(lo, sizeof(lo), "%.5f", p->lon);
+    }
+    if (p->object[0])
+        snprintf(text, sizeof(text), "%s%s%s", p->object, p->text[0] ? " " : "", p->text);
+    else
+        snprintf(text, sizeof(text), "%s", p->text);
+    for (char *c = text; *c; c++) /* one line */
+        if (*c == '\n' || *c == '\r')
+            *c = ' ';
+    ev("APRS %s %s %s %s %s", p->src, la, lo, p->msg ? p->msg_to : "-", text);
+    fprintf(stderr, "linht-analog: %s\n", p->tnc2); /* the journal */
 }
 
 static struct {
@@ -720,7 +748,9 @@ static void *radio_rx(void *arg)
             /* the discriminator, in units of the peak deviation */
             float f = cargf(y * conjf(d.prev)) * (IF_RATE / (2 * (float)M_PI)) / d.dev;
             d.prev = y;
-            if (pager)
+            if (pager && aprs_mode)
+                aprs_push(&ap, f);
+            else if (pager)
                 pocsag_push(&pg, f);
 
             /* noise: the second difference, large on noise, small on voice */
@@ -1356,7 +1386,7 @@ static bool radio_command(char *line)
             return true;
         }
         if (v && pager) {
-            ev("ERR no TX in DAPNET");
+            ev("ERR no TX in %s", aprs_mode ? "APRS" : "DAPNET");
             return true;
         }
         if (v && !tx_active) {
@@ -1427,7 +1457,7 @@ static bool radio_command(char *line)
         say_settings();
     } else if (sscanf(line, "bw %15s", s) == 1) {
         pthread_mutex_lock(&setl);
-        set.wide = atof(s) > 20 || pager; /* DAPNET: 25 kHz, POCSAG deviates 4.5 kHz */
+        set.wide = atof(s) > 20 || pager; /* DAPNET: 25 kHz, POCSAG deviates 4.5 kHz, APRS too */
         set.gen++;
         pthread_mutex_unlock(&setl);
         say_settings();
@@ -1635,8 +1665,9 @@ static void usage(const char *p)
             "          [-t TONE] [-e EMPH]\n"
             "          [-g MIC_DB] [-n NR] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
             "          [-o DC] [-a AUDIO] [-C TX_CAL] [-G]\n"
-            "  -m  fm, am, usb, lsb or dapnet (fm), transmit in fm, usb and lsb, dapnet:\n"
-            "      POCSAG pages (PAGE RIC FUNC BAUD ERRORS ok|damaged TEXT), no speaker\n"
+            "  -m  fm, am, usb, lsb, dapnet or aprs (fm), transmit in fm, usb and lsb, dapnet:\n"
+            "      POCSAG pages (PAGE RIC FUNC BAUD ERRORS ok|damaged TEXT), aprs: AFSK 1200\n"
+            "      packets (APRS SRC LAT LON TO TEXT), no speaker in either\n"
             "  -L  loopback test of the transmitter (FM, USB or LSB) into the chip's\n"
             "      receiver, nothing to the antenna: the I/Q to FILE (silence 3 s, 1 kHz\n"
             "      at 60 %% 3 s)\n"
@@ -1681,9 +1712,10 @@ int main(int argc, char **argv)
             for (int k = 0; k < 4; k++)
                 if (!strcmp(optarg, mode_name[k]))
                     set.mode = k;
-            if (!strcmp(optarg, "dapnet")) {
+            if (!strcmp(optarg, "dapnet") || !strcmp(optarg, "aprs")) {
                 set.mode = A_FM;
                 pager = true;
+                aprs_mode = optarg[0] == 'a';
             }
             if (set.mode < 0) {
                 fprintf(stderr, "linht-analog: bad mode %s\n", optarg);
@@ -1741,6 +1773,7 @@ int main(int argc, char **argv)
     if (pager) {
         set.wide = true;
         pocsag_init(&pg, IF_RATE, on_page, NULL);
+        aprs_init(&ap, IF_RATE, on_aprs, NULL);
     }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
