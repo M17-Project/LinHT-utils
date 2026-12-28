@@ -565,8 +565,12 @@ void m17_rx_iq(struct m17_rx *rx, const int32_t *iq, unsigned frames)
 
         if (!dsp_cdec_push(&rx->dec, x, &y))
             continue;
-        /* DC block, as the flowgraph's IIR (1 - z^-1) / (1 - 0.999 z^-1) */
-        rx->dc_y = y - rx->dc_x + 0.999f * rx->dc_y;
+        /* DC block (1 - z^-1) / (1 - 0.99997 z^-1), about 2.7 s: what CAL
+         * leaves of the DC (drift, gain steps). The flowgraph's 0.999 (80 ms)
+         * learned the carrier of a preamble within a few Hz of the channel and
+         * cost the LSF and the first frames (on the air: 8 to 12 Hz off, 160 ms
+         * preamble, as jancona/m17 #63 found for its SX1255 hotspots) */
+        rx->dc_y = y - rx->dc_x + 0.99997f * rx->dc_y;
         rx->dc_x = y;
         y = rx->dc_y;
         float f = cargf(y * conjf(rx->prev)) * disc;
