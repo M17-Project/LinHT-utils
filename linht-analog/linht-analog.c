@@ -576,7 +576,8 @@ static snd_pcm_t *audio_open(snd_pcm_stream_t dir, int mode)
 
 struct rxdsp {
     struct dsp_cdec chan;   /* 125k -> 25k */
-    float complex dc, prev;
+    double complex dc;      /* double: its step is 3e-6 of the signal */
+    float complex prev;
     struct dsp_rs sub1;     /* 25k -> 5k, sub-audio */
     struct biquad sub_lp[2];
     float sub_dc;
@@ -894,8 +895,11 @@ static void *radio_rx(void *arg)
 
             pw += crealf(z) * crealf(z) + cimagf(z) * cimagf(z);
             z = cal_iq(z - cdc, ciq);
-            d.dc += 2e-4f * (z - d.dc); /* about 4 Hz, what is left of the DC */
-            if (!dsp_cdec_push(&d.chan, z - d.dc, &y))
+            /* what CAL leaves of the DC (drift, gain steps), about 2.7 s. The
+             * former 40 ms (2e-4) took away a carrier within a few Hz of the
+             * channel: AM lost it (the audio distorted), an FM carrier sank */
+            d.dc += 3e-6 * (z - d.dc);
+            if (!dsp_cdec_push(&d.chan, (float complex)(z - d.dc), &y))
                 continue;
             if (rx_meter_push(&meter, y))
                 ev("LEV %.1f", meter.db + rx_agc_reduction(&agc));
