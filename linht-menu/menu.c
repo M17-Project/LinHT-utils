@@ -277,6 +277,44 @@ static void rtext(int xr, int y, Color c, const char *s)
     text(xr - FW * text_len(s), y, c, s);
 }
 
+/*
+ * A line longer than cols characters scrolls: it stands for a second and a
+ * half, moves left by 4 characters a second to its end, stands there again,
+ * and starts over. The main loop draws more often while one is shown.
+ */
+static bool marquee_on;
+static double now_s(void);
+
+static void marquee(int x, int y, Color c, const char *s, int cols)
+{
+    int len = text_len(s);
+
+    if (len <= cols) {
+        text(x, y, c, s);
+        return;
+    }
+    marquee_on = true;
+    const double hold = 1.5, cps = 4;
+    int over = len - cols;
+    double period = 2 * hold + over / cps, t = fmod(now_s(), period);
+    int skip = t < hold ? 0 : t < hold + over / cps ? (int)((t - hold) * cps) : over;
+    const char *p = s;
+    for (int i = 0; i < skip; i++)
+        p = utf8_next(p);
+    char b[160];
+    utf8_cut(b, sizeof(b), p, cols);
+    text(x, y, c, b);
+}
+
+/* the same place, cut to cols characters: an older line stands still */
+static void marquee0(int x, int y, Color c, const char *s, int cols)
+{
+    char b[160];
+
+    utf8_cut(b, sizeof(b), s, cols);
+    text(x, y, c, b);
+}
+
 static void ctext(int y, Color c, const char *s)
 {
     text((W - FW * text_len(s)) / 2, y, c, s);
@@ -747,9 +785,10 @@ static int close_synced(FILE *f)
 /* APRS: the last stations heard (newest last), the counts */
 #define APRS_LINES 4
 static struct {
-    char line[APRS_LINES][40];
+    char line[APRS_LINES][100];
     int n;
     unsigned heard, kept;
+    double t; /* the last packet */
 } aprs_st;
 
 /* DMR: the last two calls heard (newest last), each with what is known of
@@ -2120,7 +2159,12 @@ static void m17_call(char d[10], const char *s)
 static bool rx_active(void)
 {
     return tt.pid > 0 && !tt.tx &&
-           (tt.mode == M_M17 ? tt.call : is_tetra(tt.mode) ? tt.voice : (tt.mode == M_FM || tt.mode == M_RADE) && tt.locked);
+           (tt.mode == M_M17 ? tt.call : is_tetra(tt.mode) ? tt.voice :
+            /* an APRS packet, an RS41 frame: just now */
+            tt.mode == M_APRS ? now_s() - aprs_st.t < 1.5 :
+            tt.mode == M_RS41 ? sd.have && now_s() - sd.t < 1.5 :
+            /* a call of DMR, YSF, D-STAR, NXDN, dPMR: from its CALL to its END */
+            (tt.mode == M_FM || tt.mode == M_RADE || tt.mode == M_DMR || is_dv(tt.mode)) && tt.locked);
 }
 
 /*
@@ -2406,6 +2450,7 @@ static void aprs_line(const char *l)
         return;
     const char *text = n ? l + n : "";
     aprs_st.heard++;
+    aprs_st.t = now_s();
     if (strcmp(to, "-")) {
         size_t cl = strlen(cfg.call);
         bool mine = cl && !strncasecmp(to, cfg.call, cl) && (to[cl] == '\0' || to[cl] == '-');
@@ -2431,8 +2476,8 @@ static void aprs_line(const char *l)
         memmove(aprs_st.line[0], aprs_st.line[1], sizeof(aprs_st.line[0]) * (APRS_LINES - 1));
         aprs_st.n--;
     }
-    /* about 26 characters fit on a row: the end of a long one goes */
-    snprintf(aprs_st.line[aprs_st.n++], sizeof(aprs_st.line[0]), "%.39s", row);
+    /* 26 characters fit on a row: the newest scrolls when longer */
+    snprintf(aprs_st.line[aprs_st.n++], sizeof(aprs_st.line[0]), "%s", row);
 }
 
 #define CONTACTS_DB "/var/lib/linht/contacts.db" /* the web UI's, the user's own first */
@@ -2686,12 +2731,12 @@ static void sonde_line(char *l)
 /* linht-ft8: a decode, the counts, an error */
 static void ft8_line(char *l)
 {
-    char md[4], hms[8], text[40];
+    char md[5], hms[8], text[40]; /* FT8, FT4, WSPR */
     int snr;
     float dt, fq, lev;
     unsigned tot;
 
-    if (sscanf(l, "DEC %3s %7s %d %f %f %39[^\n]", md, hms, &snr, &dt, &fq, text) == 6) {
+    if (sscanf(l, "DEC %4s %7s %d %f %f %39[^\n]", md, hms, &snr, &dt, &fq, text) == 6) {
         if (f8.n == FT8_LINES) {
             memmove(f8.line[0], f8.line[1], sizeof(f8.line[0]) * (FT8_LINES - 1));
             f8.n--;
@@ -2869,8 +2914,8 @@ static int sel_power;    /* row */
 static char toast[32];
 static double toast_until;
 static char entry[16];   /* frequency being typed on the RX screen */
-static int step_idx = 4; /* 12.5 kHz */
-static const long steps[] = { 100, 500, 1000, 6250, 12500, 25000, 100000, 250000, 500000, 1000000 };
+static int step_idx = 5; /* 12.5 kHz */
+static const long steps[] = { 100, 500, 1000, 6250, 10000, 12500, 25000, 100000, 250000, 500000, 1000000 };
 #define STEPS_N (int)(sizeof(steps) / sizeof(steps[0]))
 static volatile sig_atomic_t quit;
 
@@ -7202,11 +7247,14 @@ static void draw_rx(void)
                 text(2, 14 + 12 * 4, C_TXT, b);
             }
         } else if (tt.pid > 0) {
+            /* the lists end above row 7 while it shows the info line (a new message) */
+            const int up = tt.info[3][0] && ssbf_sel != 2 && ssbf_sel != 3;
             if (st.mode == M_FT8) {
                 if (!f8.n)
                     kv(4, false, f8_sub[f8.sub], C_DIM, "waiting, %.0f dBFS", tt.level);
-                for (int i = 0; i < f8.n; i++) /* under the step, newest at the bottom */
-                    text(2, 14 + 12 * (4 + FT8_LINES - f8.n + i), i == f8.n - 1 ? C_OK : C_VAL, f8.line[i]);
+                for (int i = up && f8.n == FT8_LINES; i < f8.n; i++) /* under the step, newest at the bottom */
+                    (i == f8.n - 1 ? marquee : marquee0)(2, 14 + 12 * (4 + FT8_LINES - f8.n + i - up),
+                                                         i == f8.n - 1 ? C_OK : C_VAL, f8.line[i], 26);
             } else if (st.mode == M_RS41) {
                 double age = now_s() - sd.t;
                 char a[16];
@@ -7233,31 +7281,31 @@ static void draw_rx(void)
             } else if (is_dv(st.mode)) {
                 if (!dv_st.n)
                     kv(4, false, "Calls", C_DIM, "waiting, %.0f dBFS", tt.level);
-                for (int i = 0; i < dv_st.n; i++) { /* two rows each, the newest below */
-                    int row = 4 + 2 * (2 - dv_st.n + i);
+                for (int i = up && dv_st.n == 2; i < dv_st.n; i++) { /* two rows each, the newest below */
+                    int row = 4 + 2 * (2 - dv_st.n + i) - up;
                     const typeof(dv_st.c[0]) *c = &dv_st.c[i];
-                    text(2, 14 + 12 * row, c->emergency ? C_BAD : c->on ? C_OK : C_DIM, c->a);
-                    text(2, 14 + 12 * (row + 1), c->on ? C_TXT : C_DIM, c->b);
+                    (i == dv_st.n - 1 ? marquee : marquee0)(2, 14 + 12 * row, c->emergency ? C_BAD : c->on ? C_OK : C_DIM, c->a, 26);
+                    (i == dv_st.n - 1 ? marquee : marquee0)(2, 14 + 12 * (row + 1), c->on ? C_TXT : C_DIM, c->b, 26);
                 }
             } else if (st.mode == M_DMR) {
                 if (!dmr_st.n)
                     kv(4, false, "Calls", C_DIM, "waiting, %.0f dBFS", tt.level);
-                for (int i = 0; i < dmr_st.n; i++) { /* two rows each, the newest below */
+                for (int i = up && dmr_st.n == DMR_CALLS; i < dmr_st.n; i++) { /* two rows each, the newest below */
                     const typeof(dmr_st.c[0]) *c = &dmr_st.c[i];
-                    int row = 4 + 2 * (DMR_CALLS - dmr_st.n + i);
+                    int row = 4 + 2 * (DMR_CALLS - dmr_st.n + i) - up;
                     char a[40];
                     snprintf(a, sizeof(a), "%s%c %s%u CC%d%s%s", c->slot ? "TS" : "", c->slot ? '0' + c->slot : '-',
                              c->group ? "TG" : "\u25b6", c->dst, c->cc, c->encrypted ? " enc" : "",
                              c->emergency ? " EMERG" : "");
                     text(2, 14 + 12 * row, c->emergency ? C_BAD : c->on ? C_OK : C_DIM, a);
-                    text(2, 14 + 12 * (row + 1), c->on ? C_TXT : C_DIM, c->who);
+                    (i == dmr_st.n - 1 ? marquee : marquee0)(2, 14 + 12 * (row + 1), c->on ? C_TXT : C_DIM, c->who, 26);
                 }
             } else if (st.mode == M_APRS) {
                 if (!aprs_st.n)
                     kv(4, false, "Packets", C_DIM, "waiting, %.0f dBFS", tt.level);
-                for (int i = 0; i < aprs_st.n; i++) /* under the step, newest at the bottom */
-                    text(2, 14 + 12 * (4 + APRS_LINES - aprs_st.n + i), i == aprs_st.n - 1 ? C_OK : C_VAL,
-                         aprs_st.line[i]);
+                for (int i = up && aprs_st.n == APRS_LINES; i < aprs_st.n; i++) /* under the step, newest at the bottom */
+                    (i == aprs_st.n - 1 ? marquee : marquee0)(2, 14 + 12 * (4 + APRS_LINES - aprs_st.n + i - up),
+                                                              i == aprs_st.n - 1 ? C_OK : C_VAL, aprs_st.line[i], 26);
             } else if (st.mode == M_DAPNET)
                 kv(4, false, "Pages", tt.pages ? C_OK : C_DIM, "%d heard, %d kept", tt.pages, tt.kept);
             else if (st.mode == M_FM && cfg.fm_sq)
@@ -9473,12 +9521,15 @@ int main(void)
         if (scr == S_MAIN && wall.tv_sec != last_sec)
             need_draw = true;
         last_sec = wall.tv_sec;
+        if (marquee_on && now_s() - last_draw >= 0.25) /* a line scrolls */
+            need_draw = true;
         if (!first_frame && !need_draw && scr != S_SPEC && scr != S_DEMO && scr != S_XRUN && now_s() - last_draw < 1.0) {
             const long to_sec = (1000000000L - wall.tv_nsec) / 1000 + 500;
-            usleep(scr == S_MAIN && to_sec < 100000 ? (useconds_t)to_sec : 100000); /* not WaitTime: raylib may busy-wait the end of it */
+            usleep(scr == S_MAIN && to_sec < 100000 ? (useconds_t)to_sec : marquee_on ? 50000 : 100000); /* not WaitTime: raylib may busy-wait the end of it */
             continue;
         }
         need_draw = false;
+        marquee_on = false;
         last_draw = now_s();
         /* what moves gets more frames than the menus do */
         static int fps = 10;
