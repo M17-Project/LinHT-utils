@@ -1,11 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * Built once per program (Makefile): linht-analog (FM, AM, USB, LSB) and,
- * with LINHT_DAPNET, LINHT_APRS, LINHT_DMR, LINHT_YSF, LINHT_NXDN, LINHT_DSTAR
- * or LINHT_DPMR, linht-dapnet, linht-aprs, linht-dmr, linht-ysf, linht-nxdn,
- * linht-dstar and linht-dpmr: that mode's decoder on the FM receiver's
- * discriminator, receive only, no speaker.
- *
  * linht-analog: the analog modes of the LinHT, FM, USB and LSB (receive and
  * transmit) and AM (receive), run by linht-menu like linht-m17 -R: it owns
  * the SX1255 and hw:SX1255, commands come on stdin, events go to stdout.
@@ -37,39 +31,10 @@
  * code, polynomial 0xC75, data = 0x800 | code, check bits on top, sent
  * LSB first at 134.4 bit/s, repeated. Normal: a 1 is a positive deviation.
  *
- * linht-dapnet (DAPNET): FM receive on a 25 kHz channel, the speaker off, the
- * POCSAG decoder of pocsag.h on the discriminator (512, 1200 and 2400
- * bit/s, either polarity), every page as "PAGE RIC FUNC BAUD ERRORS ok|damaged
- * TEXT". It does not transmit.
- *
- * linht-aprs (APRS): the same receiver with the AFSK 1200 decoder of aprs.h,
- * every packet as "APRS SRC LAT LON TO TEXT" (LAT and LON in degrees or "-",
- * TO the addressee of a message or "-", TEXT the object, comment, status
- * or message), the whole packet in TNC2 form to the journal. No transmit.
- *
- * linht-dmr (DMR): the receiver on a 12.5 kHz channel with dmr.h, signalling
- * only (the voice is AMBE+2 and stays undecoded), no speaker, no transmit:
- *   DMR CALL SLOT CC G|P SRC DST FLAGS   a call (FLAGS: E emergency, X
- *                                        encrypted, - neither)
- *   DMR END SLOT SRC                     its end (terminator or quiet)
- *   DMR ALIAS SLOT SRC TEXT              the talker alias
- *   DMR GPS SLOT SRC LAT LON             the position in the link control
- *   DMR DATA SLOT CC G|P SRC DST FORMAT  a data header
- *   DMR CSBK SLOT CC OPCODE SRC DST      a CSBK (OPCODE in hex)
- * SLOT 0: not known (a mobile's uplink).
- *
- * linht-ysf, linht-nxdn, linht-dstar, linht-dpmr: the same, with
- * ysf.h, nxdn.h, dstar.h, dpmr.h (fsk4.h their demodulator, dvfec.h their
- * codes), signalling only:
- *   YSF CALL SRC DST G|I DGID DT        DST "-" not known, DT the data type
- *   YSF RPT SRC DOWN UP                 the repeater's callsigns
- *   YSF END SRC
- *   NXDN CALL|END|DATA RAN G|I SRC DST  unit and group IDs
- *   DSTAR CALL MY YOUR RPT1 RPT2 FLAGS  MY as CALL/SUFFIX, FLAGS in hex
- *   DSTAR TEXT MY TEXT                  the slow data text message
- *   DSTAR END MY
- *   DPMR CALL|END CALLED CALLING CC E|- the IDs as 7 digits, colour code
- * Callsigns with spaces inside have them as "_".
+ * The receiver (the chip, the AGC, CAL, the FM channel, the discriminator,
+ * the noise squelch) is rx.c, which ../linht-digital shares: its programs
+ * (DAPNET, APRS, DMR, YSF, NXDN, D-STAR, dPMR) are that receiver with a
+ * decoder.
  *
  * Emphasis: 6 dB/octave from 212 Hz (750 us, TIA-603), normalised to 1 kHz.
  * Pre-emphasis on transmit and de-emphasis on receive can be set apart.
@@ -95,61 +60,23 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "rx.h"
 #include "../linht-m17/dsp.h"
 #include "../linht-cal/caltab.h"
 #include "../linht-tetra/mod.h"
 #include "../nr/nr.h"
 #include "../rxagc/rx_agc.h"
 #include "../rxagc/rx_meter.h"
-#if defined(LINHT_DAPNET) || defined(LINHT_APRS) || defined(LINHT_DMR) || defined(LINHT_YSF) || \
-    defined(LINHT_NXDN) || defined(LINHT_DSTAR) || defined(LINHT_DPMR)
-#define LINHT_DATA /* a decoder program, receive only */
-#endif
-#if defined(LINHT_DAPNET)
-#define PROG "linht-dapnet"
-#define DM_ONE DM_DAPNET
-#include "pocsag.h"
-#elif defined(LINHT_APRS)
-#define PROG "linht-aprs"
-#define DM_ONE DM_APRS
-#include "aprs.h"
-#elif defined(LINHT_DMR)
-#define PROG "linht-dmr"
-#define DM_ONE DM_DMR
-#include "dmr.h"
-#elif defined(LINHT_YSF)
-#define PROG "linht-ysf"
-#define DM_ONE DM_YSF
-#include "ysf.h"
-#elif defined(LINHT_NXDN)
-#define PROG "linht-nxdn"
-#define DM_ONE DM_NXDN
-#include "nxdn.h"
-#elif defined(LINHT_DSTAR)
-#define PROG "linht-dstar"
-#define DM_ONE DM_DSTAR
-#include "dstar.h"
-#elif defined(LINHT_DPMR)
-#define PROG "linht-dpmr"
-#define DM_ONE DM_DPMR
-#include "dpmr.h"
-#else
 #define PROG "linht-analog"
-#endif
 
-#define SPI_DEV "/dev/spidev0.0"
-#define GPIO_CHIP "/dev/gpiochip0"
-#define SX_RST_PIN 22
-#define RF_CAPTURE "hw:SX1255"
-#define RF_PLAYBACK "hw:SX1255,1"
-#define F_MIN 356000000u    /* the PLL locks from 356 MHz ... */
-#define F_MAX 511999969u    /* ... to the top of the frequency register */
+#define F_MIN RX_F_MIN
+#define F_MAX RX_F_MAX
 #define F_MIN_TX 420000000u /* transmit: 420 to 450 MHz only */
 #define F_MAX_TX 450000000u
 #define TX_MAX_S 180
 
-#define RF_RATE 125000
-#define IF_RATE 25000 /* after the channel filter */
+#define RF_RATE RX_RATE
+#define IF_RATE RX_IF_RATE /* after the channel filter */
 #define SUB_RATE 5000 /* sub-audio, for CTCSS and DCS */
 #define AUDIO_RATE 48000
 #define DCS_BPS 134.4
@@ -198,136 +125,6 @@ static struct {
          .mic_db = 12, .txpll = 75 };
 static pthread_mutex_t setl = PTHREAD_MUTEX_INITIALIZER;
 
-/* DAPNET and APRS: FM receive with a decoder, no speaker, no transmitter */
-static bool pager;
-/* which decoder: DAPNET, APRS (wide channel), the digital voice modes
- * (narrow, signalling only) */
-enum { DM_DAPNET, DM_APRS, DM_DMR, DM_YSF, DM_NXDN, DM_DSTAR, DM_DPMR };
-static const char *const dm_name[] = { "dapnet", "aprs", "dmr", "ysf", "nxdn", "dstar", "dpmr" };
-#ifdef LINHT_DATA
-enum { DM_FIRST = DM_ONE, DM_LAST = DM_ONE }; /* its own mode only */
-static int dmode = DM_ONE;
-#if defined(LINHT_DAPNET)
-static struct pocsag pg;
-#elif defined(LINHT_APRS)
-static struct aprs ap;
-#elif defined(LINHT_DMR)
-static struct dmr dm;
-#elif defined(LINHT_YSF)
-static struct ysf ys;
-#elif defined(LINHT_NXDN)
-static struct nxdn nx;
-#elif defined(LINHT_DSTAR)
-static struct dstar dsr;
-#else
-static struct dpmr dp;
-#endif
-#else
-enum { DM_FIRST = 1, DM_LAST = 0 }; /* linht-analog: none of them */
-static int dmode;
-#endif
-
-static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-
-#ifdef LINHT_DAPNET
-static void on_page(void *user, const struct pocsag_page *p)
-{
-    (void)user;
-    ev("PAGE %u %d %d %d %s %s", p->ric, p->func, p->baud, p->errors, p->damaged ? "damaged" : "ok",
-       p->text);
-}
-#endif
-
-#ifdef LINHT_APRS
-static void on_aprs(void *user, const struct aprs_pkt *p)
-{
-    char la[16] = "-", lo[16] = "-", text[300];
-
-    (void)user;
-    if (p->pos) {
-        snprintf(la, sizeof(la), "%.5f", p->lat);
-        snprintf(lo, sizeof(lo), "%.5f", p->lon);
-    }
-    if (p->object[0])
-        snprintf(text, sizeof(text), "%s%s%s", p->object, p->text[0] ? " " : "", p->text);
-    else
-        snprintf(text, sizeof(text), "%s", p->text);
-    for (char *c = text; *c; c++) /* one line */
-        if (*c == '\n' || *c == '\r')
-            *c = ' ';
-    ev("APRS %s %s %s %s %s", p->src, la, lo, p->msg ? p->msg_to : "-", text);
-    fprintf(stderr, PROG ": %s\n", p->tnc2); /* the journal */
-}
-#endif
-#ifdef LINHT_DMR
-static void on_dmr(void *user, const struct dmr_ev *e)
-{
-    char t[48];
-    (void)user;
-    switch (e->type) {
-    case DMR_EV_CALL:
-        ev("DMR CALL %d %d %c %u %u %s%s%s", e->slot, e->cc, e->group ? 'G' : 'P', e->src, e->dst,
-           e->emergency ? "E" : "", e->encrypted ? "X" : "", e->emergency || e->encrypted ? "" : "-");
-        break;
-    case DMR_EV_END: ev("DMR END %d %u", e->slot, e->src); break;
-    case DMR_EV_ALIAS:
-        snprintf(t, sizeof(t), "%s", e->text);
-        ev("DMR ALIAS %d %u %s", e->slot, e->src, t);
-        break;
-    case DMR_EV_GPS: ev("DMR GPS %d %u %.5f %.5f", e->slot, e->src, e->lat, e->lon); break;
-    case DMR_EV_DATA:
-        ev("DMR DATA %d %d %c %u %u %d", e->slot, e->cc, e->group ? 'G' : 'P', e->src, e->dst, e->opcode);
-        break;
-    case DMR_EV_CSBK: ev("DMR CSBK %d %d %X %u %u", e->slot, e->cc, e->opcode, e->src, e->dst); break;
-    }
-}
-
-#endif
-#ifdef LINHT_YSF
-static void on_ysf(void *user, const struct ysf_ev *e)
-{
-    (void)user;
-    if (e->type == YSF_EV_CALL)
-        ev("YSF CALL %s %s %c %d %d", e->src, e->dst[0] ? e->dst : "-", e->group ? 'G' : 'I', e->dgid, e->dt);
-    else if (e->type == YSF_EV_RPT)
-        ev("YSF RPT %s %s %s", e->src, e->down[0] ? e->down : "-", e->up[0] ? e->up : "-");
-    else
-        ev("YSF END %s", e->src);
-}
-
-#endif
-#ifdef LINHT_NXDN
-static void on_nxdn(void *user, const struct nxdn_ev *e)
-{
-    (void)user;
-    ev("NXDN %s %d %c %u %u", e->type == NXDN_EV_CALL ? "CALL" : e->type == NXDN_EV_END ? "END" : "DATA", e->ran,
-       e->group ? 'G' : 'I', e->src, e->dst);
-}
-
-#endif
-#ifdef LINHT_DSTAR
-static void on_dstar(void *user, const struct dstar_ev *e)
-{
-    (void)user;
-    if (e->type == DSTAR_EV_CALL)
-        ev("DSTAR CALL %s %s %s %s %02X", e->my, e->your[0] ? e->your : "-", e->rpt1[0] ? e->rpt1 : "-",
-           e->rpt2[0] ? e->rpt2 : "-", e->flags);
-    else if (e->type == DSTAR_EV_TEXT)
-        ev("DSTAR TEXT %s %s", e->my, e->text);
-    else
-        ev("DSTAR END %s", e->my);
-}
-
-#endif
-#ifdef LINHT_DPMR
-static void on_dpmr(void *user, const struct dpmr_ev *e)
-{
-    (void)user;
-    ev("DPMR %s %s %s %d %s", e->type == DPMR_EV_CALL ? "CALL" : "END", e->called[0] ? e->called : "-",
-       e->calling[0] ? e->calling : "-", e->cc, e->emergency ? "E" : "-");
-}
-#endif
-
 static struct {
     float ppm, mix, att0, att1;
     float txw, scale; /* -P / "power": watts (0: -M as given), FM amplitude scale */
@@ -340,7 +137,6 @@ static struct {
 static volatile sig_atomic_t quit;
 static struct cal_tables ctab; /* Setup > Calibration (caltab.h) */
 static struct rx_agc agc;
-static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool rx_run, tx_run, tx_stop, tx_on;
 static atomic_long beat_main, beat_tx, tx_since;
 static uint32_t tx_freq;
@@ -356,13 +152,8 @@ static uint32_t tx_freq;
 static bool loop_test;
 static long loop_t0;
 
-static long long mono_ns(void)
-{
-    struct timespec t;
-
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000000000LL + t.tv_nsec;
-}
+#define ev rx_ev
+#define mono_ns rx_mono_ns
 
 static long now_s(void)
 {
@@ -374,19 +165,6 @@ static long mono_ms(void)
     return (long)(mono_ns() / 1000000LL);
 }
 
-static void ev(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void ev(const char *fmt, ...)
-{
-    va_list ap;
-
-    pthread_mutex_lock(&out_lock);
-    va_start(ap, fmt);
-    vprintf(fmt, ap);
-    va_end(ap);
-    putchar('\n');
-    fflush(stdout);
-    pthread_mutex_unlock(&out_lock);
-}
 
 static int32_t full(float v)
 {
@@ -506,40 +284,6 @@ static void hp300_init(struct biquad q[2], double fs)
 
 /* ---- receiver ------------------------------------------------------------- */
 
-static snd_pcm_t *rf_pcm(const char *dev, snd_pcm_stream_t dir, snd_pcm_uframes_t period,
-                         snd_pcm_uframes_t buffer, snd_pcm_uframes_t start)
-{
-    snd_pcm_t *p;
-    snd_pcm_hw_params_t *hw;
-    snd_pcm_sw_params_t *sw;
-    unsigned rate = 96000; /* nominal, the SX1255 is the clock master */
-    int r = snd_pcm_open(&p, dev, dir, 0);
-
-    if (r < 0) {
-        ev("ERR %s: %s", dev, snd_strerror(r));
-        return NULL;
-    }
-    snd_pcm_hw_params_alloca(&hw);
-    snd_pcm_sw_params_alloca(&sw);
-    snd_pcm_hw_params_any(p, hw);
-    if ((r = snd_pcm_hw_params_set_access(p, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
-        (r = snd_pcm_hw_params_set_format(p, hw, SND_PCM_FORMAT_S32_LE)) < 0 ||
-        (r = snd_pcm_hw_params_set_channels(p, hw, 2)) < 0 ||
-        (r = snd_pcm_hw_params_set_rate_near(p, hw, &rate, NULL)) < 0 ||
-        (r = snd_pcm_hw_params_set_period_size_near(p, hw, &period, NULL)) < 0 ||
-        (r = snd_pcm_hw_params_set_buffer_size_near(p, hw, &buffer)) < 0 ||
-        (r = snd_pcm_hw_params(p, hw)) < 0) {
-        ev("ERR %s: %s", dev, snd_strerror(r));
-        snd_pcm_close(p);
-        return NULL;
-    }
-    snd_pcm_sw_params_current(p, sw);
-    snd_pcm_sw_params_set_start_threshold(p, sw, start);
-    snd_pcm_sw_params_set_avail_min(p, sw, period);
-    snd_pcm_sw_params(p, sw);
-    snd_pcm_prepare(p);
-    return p;
-}
 
 /* the speaker, 48 kHz mono, written without waiting: its clock is not ours */
 static snd_pcm_t *audio_open(snd_pcm_stream_t dir, int mode)
@@ -576,7 +320,6 @@ static snd_pcm_t *audio_open(snd_pcm_stream_t dir, int mode)
 
 struct rxdsp {
     struct dsp_cdec chan;   /* 125k -> 25k */
-    double complex dc;      /* double: its step is 3e-6 of the signal */
     float complex prev;
     struct dsp_rs sub1;     /* 25k -> 5k, sub-audio */
     struct biquad sub_lp[2];
@@ -584,15 +327,7 @@ struct rxdsp {
     struct biquad de, hp[2];
     struct dsp_rs up;       /* 25k -> 48k */
     float dev;
-    /* noise squelch: the second difference of the discriminator */
-    float d1, d2;
-    double nacc;
-    int nn;
-    float noise;            /* 0 strong signal ... about 1 no signal */
-    double yacc;            /* the channel's energy in the block */
-    int settle;             /* blocks before the squelch may open */
-    bool open;
-    long closing;           /* ms when it began to close, 0 not */
+    struct rx_sq sq;        /* the noise squelch (rx.c) */
     /* CTCSS: Goertzel over 0.4 s at 5 kS/s, every 0.1 s */
     float hist[2000];
     int hn;
@@ -647,8 +382,7 @@ static void rx_build(struct rxdsp *d, int mode, bool wide, int lo, int hi)
     dsp_rs_free(&d->up8);
     memset(d, 0, sizeof(*d));
     d->mode = mode;
-    d->noise = 1;     /* no signal until measured: the squelch stays shut */
-    d->settle = 10;   /* 200 ms: the first blocks of the chip can be silent */
+    rx_sq_init(&d->sq);
     d->carrier = -1;  /* AM: from the first envelope, no burst at the start */
     if (mode != A_FM) {
         dsp_lowpass(ch, 201, 4500.0f / RF_RATE, 1);
@@ -662,9 +396,7 @@ static void rx_build(struct rxdsp *d, int mode, bool wide, int lo, int hi)
         dsp_rs_init(&d->up8, 144, 25, up8, 144 * 16);
         return;
     }
-    /* Carson: 2 x (2.5 + 3) or 2 x (5 + 3) kHz */
-    dsp_lowpass(ch, 201, (wide ? 8500.0f : 6000.0f) / RF_RATE, 1);
-    dsp_cdec_init(&d->chan, RF_RATE / IF_RATE, ch, 201);
+    rx_fm_channel(&d->chan, wide); /* Carson: 2 x (2.5 + 3) or 2 x (5 + 3) kHz */
     dsp_lowpass(s1, 101, 800.0f / IF_RATE, 1);
     dsp_rs_init(&d->sub1, 1, IF_RATE / SUB_RATE, s1, 101);
     {
@@ -816,11 +548,13 @@ static void nb_sample(struct rxdsp *d, float complex y, int16_t *pcm, int *pn)
     }
 }
 
+static struct rx_radio rxr; /* the receiver's settings of rad, for rx.c */
+
 static void *radio_rx(void *arg)
 {
-    static int32_t raw[2 * 1024];
+    static struct rx_front fr;
+    static float complex zb[RX_BLOCK];
     static struct rxdsp d;
-    snd_pcm_t *p = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
     snd_pcm_t *spk = NULL;
     struct nr *nr = NULL; /* opened when it is first needed */
     bool nr_on = false, nr_was = false;
@@ -830,25 +564,14 @@ static void *radio_rx(void *arg)
     int sq = 0;
     bool de = true;
     long last = now_s();
-    double pw = 0;
-    long pcnt = 0;
     struct rx_meter meter;
-    /* the noise measure below which the squelch opens, by level. Measured
-     * against the audio S+N/N (B210, 1 kHz at 1.5 kHz deviation, 2026-12-22):
-     * 0.01 17 dB, 0.03 11 dB, 0.07 10 dB, 0.25 4.5 dB, 0.38 2 dB, 0.7 below
-     * 1 dB, no signal 1.1. The levels open from about 2, 3, 4.5, 6, 8, 10, 12,
-     * 15 and 18 dB (they were 0.5 to 10.5 dB, and 3 opened on noise) */
-    const float sq_thr[10] = { 9, 0.38f, 0.30f, 0.21f, 0.15f, 0.10f, 0.07f, 0.035f, 0.02f, 0.01f };
 
     (void)arg;
     rx_agc_reapply(&agc);
-    if (p)
-        snd_pcm_start(p);
+    if (rx_front_open(&fr) < 0)
+        return NULL;
     rx_meter_init(&meter, IF_RATE, 0); /* behind the channel filter */
-    while (p && atomic_load(&rx_run)) {
-        int w = snd_pcm_wait(p, 200);
-        snd_pcm_sframes_t n;
-
+    while (atomic_load(&rx_run)) {
         pthread_mutex_lock(&setl);
         if (set.gen != gen) {
             gen = set.gen;
@@ -858,7 +581,7 @@ static void *radio_rx(void *arg)
             sq = set.sq;
             de = set.de;
             if (d.mode != A_FM) { /* no squelch, no tones */
-                d.open = d.tone_ok = true;
+                d.sq.open = d.tone_ok = true;
                 tone.kind = T_NONE;
             }
         }
@@ -871,35 +594,18 @@ static void *radio_rx(void *arg)
         uint32_t rt = set.retune, lf = set.freq;
         set.retune = 0;
         pthread_mutex_unlock(&setl);
-        /* the CAL corrections for where it listens: DC, IQ imbalance (with
-         * the PGA gain the AGC set) */
-        const float complex cdc = cal_tab_at(&ctab.rxdc, lf),
-                            ciq = cal_rx_iq(&ctab, lf, rx_agc_pga(&agc, rad.pga));
         if (rt) { /* here: this thread alone touches the chip while receiving */
-            sx1255_set_rx_freq((uint32_t)llround(rt * (1.0 + rad.ppm * 1e-6)));
+            rx_tune(&rxr, rt);
             ev("RX %s %u", mode_name[d.mode], rt);
         }
-        if (w == 0)
-            continue;
-        n = w < 0 ? w : snd_pcm_readi(p, raw, 1024);
-        if (n < 0) {
-            if (snd_pcm_recover(p, (int)n, 1) < 0)
-                break;
-            snd_pcm_start(p);
-            continue;
-        }
-        rx_level_feed(PROG, raw, (unsigned)n);
-        rx_agc_poll(&agc);
-        for (snd_pcm_sframes_t i = 0; i < n; i++) {
-            float complex z = raw[2 * i] / 2147483648.0f + I * (raw[2 * i + 1] / 2147483648.0f), y;
+        /* the CAL corrections and the DC (rx.c) */
+        int n = rx_front_read(&fr, &agc, &ctab, rad.pga, lf, PROG, zb);
+        if (n < 0)
+            break;
+        for (int i = 0; i < n; i++) {
+            float complex y;
 
-            pw += crealf(z) * crealf(z) + cimagf(z) * cimagf(z);
-            z = cal_iq(z - cdc, ciq);
-            /* what CAL leaves of the DC (drift, gain steps), about 2.7 s. The
-             * former 40 ms (2e-4) took away a carrier within a few Hz of the
-             * channel: AM lost it (the audio distorted), an FM carrier sank */
-            d.dc += 3e-6 * (z - d.dc);
-            if (!dsp_cdec_push(&d.chan, (float complex)(z - d.dc), &y))
+            if (!dsp_cdec_push(&d.chan, zb[i], &y))
                 continue;
             if (rx_meter_push(&meter, y))
                 ev("LEV %.1f", meter.db + rx_agc_reduction(&agc));
@@ -908,67 +614,9 @@ static void *radio_rx(void *arg)
                 continue;
             }
             /* the discriminator, in units of the peak deviation */
-            float f = cargf(y * conjf(d.prev)) * (IF_RATE / (2 * (float)M_PI)) / d.dev;
-            d.prev = y;
-            if (pager) {
-                switch (dmode) {
-#if defined(LINHT_DAPNET)
-                case DM_DAPNET: pocsag_push(&pg, f); break;
-#elif defined(LINHT_APRS)
-                case DM_APRS: aprs_push(&ap, f); break;
-#elif defined(LINHT_DMR)
-                case DM_DMR: dmr_push(&dm, f); break;
-#elif defined(LINHT_YSF)
-                case DM_YSF: ysf_push(&ys, f); break;
-#elif defined(LINHT_NXDN)
-                case DM_NXDN: nxdn_push(&nx, f); break;
-#elif defined(LINHT_DSTAR)
-                case DM_DSTAR: dstar_push(&dsr, f); break;
-#elif defined(LINHT_DPMR)
-                case DM_DPMR: dpmr_push(&dp, f); break;
-#endif
-                }
-            }
-
-            /* noise: the second difference, large on noise, small on voice */
-            float dd = f - 2 * d.d1 + d.d2;
-            d.d2 = d.d1;
-            d.d1 = f;
-            d.nacc += dd * dd;
-            d.yacc += crealf(y) * crealf(y) + cimagf(y) * cimagf(y);
-            if (++d.nn == IF_RATE / 50) { /* 20 ms */
-                /* no signal reads about 1 (measured 2026-12-05: 0.30 with 0.33,
-                 * the channel filter narrows the noise), full quieting 0 */
-                float ref = (float)(IF_RATE / d.dev) * (IF_RATE / d.dev) * 0.10f;
-                float v = (float)(d.nacc / d.nn) / ref;
-                /* a silent block (no samples yet, DC only) is no signal,
-                 * not a quieted one */
-                if (d.yacc / d.nn < 1e-14)
-                    v = 1;
-                /* light smoothing: the squelch follows the carrier within
-                 * one or two blocks, the hysteresis and the tail keep it
-                 * from flapping */
-                d.noise += (v < d.noise ? 0.6f : 0.5f) * (v - d.noise);
-                d.nacc = 0;
-                d.yacc = 0;
-                d.nn = 0;
-                bool was = d.open;
-                if (d.settle > 0)
-                    d.settle--;
-                else if (sq == 0)
-                    d.open = true;
-                else if (d.noise < sq_thr[sq]) {
-                    d.open = true;
-                    d.closing = 0;
-                } else if (d.open && d.noise > 1.3f * sq_thr[sq]) {
-                    if (!d.closing)
-                        d.closing = mono_ms();
-                    else if (mono_ms() - d.closing > 150) /* the tail */
-                        d.open = false;
-                }
-                if (d.open != was)
-                    ev("SQ %s", d.open ? "open" : "closed");
-            }
+            float f = rx_disc(y, &d.prev, d.dev);
+            if (rx_sq_push(&d.sq, f, y, d.dev, sq))
+                ev("SQ %s", d.sq.open ? "open" : "closed");
 
             /* sub-audio, 5 kS/s */
             float s;
@@ -1001,7 +649,7 @@ static void *radio_rx(void *arg)
             a = bq_run(&d.hp[1], bq_run(&d.hp[0], a));
             /* silent in the tail as well: the squelch holds open across a
              * short fade, but the noise after the carrier is not played */
-            if (!(d.open && d.tone_ok) || d.closing)
+            if (!(d.sq.open && d.tone_ok) || d.sq.closing)
                 a = 0;
             float o[3];
             int m = dsp_rs_push(&d.up, a, o);
@@ -1013,7 +661,7 @@ static void *radio_rx(void *arg)
             }
         }
         /* the speaker: open while the squelch is, closed 1 s after */
-        bool talk = d.open && d.tone_ok && !pager;
+        bool talk = d.sq.open && d.tone_ok;
         idle = talk ? 0 : idle + 1;
         if (!spk && talk)
             spk = audio_open(SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK), nr_was = false;
@@ -1041,15 +689,12 @@ static void *radio_rx(void *arg)
             }
         }
         pn = 0;
-        pcnt += n;
         if (now_s() != last) {
             last = now_s();
             ev("STAT level %.1f noise %.2f sq %s tone %s audio %.1f",
-               10 * log10(pw / (pcnt ? pcnt : 1) + 1e-15), d.mode == A_FM ? d.noise : 0,
-               d.open ? "open" : "closed", tone.kind == T_NONE ? "-" : d.tone_ok ? "ok" : "no",
+               rx_front_level(&fr), d.mode == A_FM ? d.sq.noise : 0,
+               d.sq.open ? "open" : "closed", tone.kind == T_NONE ? "-" : d.tone_ok ? "ok" : "no",
                10 * log10(d.apw / (d.apn ? d.apn : 1) + 1e-15));
-            pw = 0;
-            pcnt = 0;
             d.apw = 0;
             d.apn = 0;
         }
@@ -1057,10 +702,7 @@ static void *radio_rx(void *arg)
     nr_close(nr);
     if (spk)
         snd_pcm_close(spk);
-    if (p) {
-        snd_pcm_drop(p);
-        snd_pcm_close(p);
-    }
+    rx_front_close(&fr);
     return NULL;
 }
 
@@ -1107,12 +749,8 @@ static void *mic_thread(void *arg)
 
 static void sx_setup(uint32_t f, float mix)
 {
-    sx1255_reset();
-    sx1255_set_rate(SX1255_RATE_125K);
-    sx1255_set_rx_freq((uint32_t)llround(f * (1.0 + rad.ppm * 1e-6)));
+    rx_chip_setup(&rxr, f); /* the reset, the rate, the receiver */
     sx1255_set_tx_freq((uint32_t)llround(f * (1.0 + rad.ppm * 1e-6)));
-    sx1255_set_lna_gain((uint8_t)rad.lna);
-    sx1255_set_pga_gain((uint8_t)rad.pga);
     sx1255_set_dac_gain((int8_t)rad.dac);
     sx1255_set_mixer_gain(mix);
     sx1255_set_tx_pll_bw((uint16_t)set.txpll);
@@ -1120,11 +758,7 @@ static void sx_setup(uint32_t f, float mix)
 
 static void rf_off(void)
 {
-    linht_ctrl_pa_enable_set(false); /* board PA first */
-    sx1255_enable_tx_pa(false);
-    sx1255_enable_tx(false);
-    linht_ctrl_tx_rx_switch_set(false);
-    linht_ctrl_red_led_set(false);
+    rx_tx_off(); /* the board PA first */
     atomic_store(&tx_on, false);
 }
 
@@ -1341,7 +975,7 @@ static void *radio_tx(void *arg)
     mic.n = mic.head = 0;
     atomic_store(&mic_run, true);
     have_mic = pthread_create(&mt, NULL, mic_thread, NULL) == 0;
-    p = rf_pcm(RF_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 4096);
+    p = rx_pcm(RX_PLAYBACK, SND_PCM_STREAM_PLAYBACK, 1024, 8192, 4096);
     if (!p || rf_on(tx_freq, mix, !ssb) != 0) {
         ev("ERR transmitter");
         ok = false;
@@ -1562,10 +1196,6 @@ static bool radio_command(char *line)
             ev("ERR no TX in AM");
             return true;
         }
-        if (v && pager) {
-            ev("ERR no TX in %s", dm_name[dmode]);
-            return true;
-        }
         if (v && !tx_active) {
             pthread_mutex_lock(&setl);
             long f = (long)set.freq + (set.mode == A_FM ? set.shift : 0);
@@ -1601,7 +1231,7 @@ static bool radio_command(char *line)
         for (int k = 0; k < 4; k++)
             if (!strcmp(s, mode_name[k]))
                 m = k;
-        if (m < 0 || tx_active || pager) {
+        if (m < 0 || tx_active) {
             ev("ERR mode %s", s);
             return true;
         }
@@ -1634,7 +1264,7 @@ static bool radio_command(char *line)
         say_settings();
     } else if (sscanf(line, "bw %15s", s) == 1) {
         pthread_mutex_lock(&setl);
-        set.wide = atof(s) > 20 || (pager && dmode <= DM_APRS); /* DAPNET: 25 kHz, POCSAG deviates 4.5 kHz, APRS too */
+        set.wide = atof(s) > 20;
         set.gen++;
         pthread_mutex_unlock(&setl);
         say_settings();
@@ -1703,17 +1333,12 @@ static int radio(void)
     bool go = true;
     pthread_t wt;
 
-    if (sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0) {
+    if (rx_chip_open(&rxr, set.freq, &agc) != 0) { /* the attenuators and the AGC too */
         ev("ERR SX1255");
         return 1;
     }
     sx_setup(set.freq, rad.mix);
     rf_off();
-    if (linht_ctrl_atten_init() == 0) {
-        linht_ctrl_atten_set(1, rad.att0);
-        linht_ctrl_atten_set(2, rad.att1);
-    }
-    rx_agc_init(&agc, !rad.noagc, rad.lna, rad.pga, rad.att0, rad.att1);
     atomic_store(&beat_main, now_s());
     if (pthread_create(&wt, NULL, watchdog, NULL) != 0) {
         ev("ERR threads");
@@ -1764,9 +1389,7 @@ static int radio(void)
         pthread_join(tx_t, NULL);
     }
     rf_off();
-    sx1255_enable_rx(false);
-    sx1255_cleanup();
-    linht_ctrl_atten_cleanup();
+    rx_chip_close();
     return 0;
 }
 
@@ -1774,7 +1397,7 @@ static void *loop_capture(void *arg)
 {
     FILE *f = arg;
     static int32_t raw[2 * 1024];
-    snd_pcm_t *p = rf_pcm(RF_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
+    snd_pcm_t *p = rx_pcm(RX_CAPTURE, SND_PCM_STREAM_CAPTURE, 1024, 16384, 1);
 
     if (p)
         snd_pcm_start(p);
@@ -1798,7 +1421,7 @@ static int loop(const char *path)
     FILE *f = fopen(path, "wb");
     pthread_t c;
 
-    if (!f || sx1255_init(SPI_DEV, GPIO_CHIP, SX_RST_PIN) != 0) {
+    if (!f || sx1255_init(RX_SPI_DEV, RX_GPIO_CHIP, RX_RST_PIN) != 0) {
         ev("ERR %s", f ? "SX1255" : path);
         return 1;
     }
@@ -1842,13 +1465,7 @@ static void usage(const char *p)
             "          [-t TONE] [-e EMPH]\n"
             "          [-g MIC_DB] [-n NR] [-x PPM] [-l LNA] [-p PGA] [-A ATT0:ATT1] [-M MIX] [-d DAC]\n"
             "          [-o DC] [-a AUDIO] [-C TX_CAL] [-G]\n"
-#ifdef LINHT_DATA
-            "  -m  its own mode only (the default, the name of the program after linht-):\n"
-            "      dapnet PAGE, aprs APRS, dmr DMR, ysf YSF, nxdn NXDN, dstar DSTAR or dpmr\n"
-            "      DPMR lines, no voice, no speaker, no transmit\n"
-#else
             "  -m  fm, am, usb or lsb, transmit in fm, usb and lsb\n"
-#endif
             "  -L  loopback test of the transmitter (FM, USB or LSB) into the chip's\n"
             "      receiver, nothing to the antenna: the I/Q to FILE (silence 3 s, 1 kHz\n"
             "      at 60 %% 3 s)\n"
@@ -1890,17 +1507,9 @@ int main(int argc, char **argv)
         case 'L': loop_path = optarg; break;
         case 'm':
             set.mode = -1;
-#ifndef LINHT_DATA
             for (int k = 0; k < 4; k++)
                 if (!strcmp(optarg, mode_name[k]))
                     set.mode = k;
-#endif
-            for (int k = DM_FIRST; k <= DM_LAST; k++) /* this program's own */
-                if (!strcmp(optarg, dm_name[k])) {
-                    set.mode = A_FM;
-                    pager = true;
-                    dmode = k;
-                }
             if (set.mode < 0) {
                 fprintf(stderr, PROG ": bad mode %s\n", optarg);
                 return 1;
@@ -1954,28 +1563,7 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 1;
     }
-#ifdef LINHT_DATA
-    pager = true; /* receive only, no speaker: signalling */
-    set.mode = A_FM;
-#endif
-    if (pager) {
-        set.wide = dmode <= DM_APRS; /* the digital voice modes: 12.5 kHz (or 6.25) channels */
-#if defined(LINHT_DAPNET)
-        pocsag_init(&pg, IF_RATE, on_page, NULL);
-#elif defined(LINHT_APRS)
-        aprs_init(&ap, IF_RATE, on_aprs, NULL);
-#elif defined(LINHT_DMR)
-        dmr_init(&dm, IF_RATE, on_dmr, NULL);
-#elif defined(LINHT_YSF)
-        ysf_init(&ys, IF_RATE, on_ysf, NULL);
-#elif defined(LINHT_NXDN)
-        nxdn_init(&nx, IF_RATE, on_nxdn, NULL);
-#elif defined(LINHT_DSTAR)
-        dstar_init(&dsr, IF_RATE, on_dstar, NULL);
-#elif defined(LINHT_DPMR)
-        dpmr_init(&dp, IF_RATE, on_dpmr, NULL);
-#endif
-    }
+    rxr = (struct rx_radio){ rad.ppm, rad.lna, rad.pga, rad.att0, rad.att1, rad.noagc };
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     cal_tables_load(&ctab, NULL); /* none: no correction */
