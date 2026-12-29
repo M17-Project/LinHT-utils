@@ -9,7 +9,7 @@ PREFIX ?= /usr
 SRC = linht-analog.c ../linht-m17/dsp.c ../linht-tetra/mod.c ../nr/nr.c ../nr/gtcrn.c
 DEPS = $(SRC) ../linht-m17/dsp.h ../linht-tetra/mod.h ../nr/nr.h ../nr/gtcrn.h ../nr/gtcrn_weights.h \
 	../linht-cal/caltab.h ../rxagc/rx_agc.h ../rxagc/rx_level.h ../rxagc/rx_meter.h \
-	pocsag.h aprs.h dmr.h fsk4.h dvfec.h ysf.h nxdn.h dstar.h dpmr.h
+	pocsag.h aprs.h dmr.h fsk4.h mfilt.h dvfec.h ysf.h nxdn.h dstar.h dpmr.h
 
 # linht-analog: FM, AM, USB, LSB. The others, a program each from the same
 # source: the same receiver with that mode's decoder, receive only
@@ -37,7 +37,7 @@ TESTS = test_pocsag test_aprs test_dmr test_ysf test_nxdn test_dstar test_dpmr
 test: $(TESTS)
 	for t in $(TESTS); do ./$$t || exit 1; done
 
-test_%: test_%.c pocsag.h aprs.h dmr.h fsk4.h dvfec.h ysf.h nxdn.h dstar.h dpmr.h
+test_%: test_%.c pocsag.h aprs.h dmr.h fsk4.h mfilt.h dvfec.h ysf.h nxdn.h dstar.h dpmr.h
 	$(CC) -O2 -Wall -Wextra -std=gnu11 -o $@ $< -lm
 
 clean:

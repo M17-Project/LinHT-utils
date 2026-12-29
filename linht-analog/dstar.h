@@ -73,6 +73,9 @@ static inline void dstar_init(struct dstar *d, double fs, dstar_cb cb, void *use
     d->cb = cb;
     d->user = user;
     fsk4_init(&d->f, fs, 4800, true, 0.90f);
+    /* the average over a symbol, not a Gaussian (MMDVM's) or the GMSK pulse
+     * itself: both decoded fewer headers near the threshold, in software
+     * and on the air (2026-12-29) */
     dstar_pat(&d->f, DS_HDR, "010101010111011001010000");  /* bit sync, frame sync */
     dstar_pat(&d->f, DS_DATA, "101010101011010001101000"); /* data sync */
     dstar_pat(&d->f, DS_END, "101010100001001101011110");  /* the end of the end pattern */

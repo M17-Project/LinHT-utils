@@ -99,6 +99,14 @@ their demodulator (as that of DMR: a frame sync by its correlation coefficient, 
 levels and offset from the sync, two levels for D-STAR), `dvfec.h` their codes (Viterbi up to
 K = 7 with erasures, Golay 24,12, CRC-CCITT).
 
+The discriminator goes through the matched filter of each mode (`mfilt.h`, also for DMR): the root
+raised cosine of roll-off 0.2 for DMR, YSF and dPMR, for NXDN times x / sin x (its transmitter adds
+a sinc), as in MMDVM's firmware, limited to 4 kHz first (the noise between the bursts of a DMR
+mobile). D-STAR keeps the average over a bit, which decoded more headers than a Gaussian. Measured
+with the same transmissions from a USRP B210 near the threshold (2026-12-29), against the average
+over a symbol: DMR 62 events to 55, YSF 26 to 12, NXDN 46 to 18, dPMR 38 to 26. Built with
+`-DMF_OFF`, the decoders use the average again, for comparisons.
+
 - **YSF** (`ysf.h`, 4800 symbols/s): the FICH (frame type, call mode, data type, DG-ID) and the
   callsigns, destination and source, the repeater's downlink and uplink: from the header and the
   terminator, and from V/D mode 1 and 2 frames (a late start).

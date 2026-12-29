@@ -38,6 +38,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mfilt.h"
+
 #define DMR_BAUD 4800
 #define DMR_BUF 4096         /* samples kept: a burst and a half at 25 kS/s */
 #define DMR_SYNC_MIN 0.90f   /* correlation coefficient of a sync (noise: about 0.2 rms) */
@@ -94,10 +96,13 @@ struct dmr {
     double fs, sps;          /* sample rate, samples per symbol */
     float buf[DMR_BUF];
     int64_t n;               /* samples so far */
-    float box[8];            /* the moving average over a symbol */
+    float box[8];            /* the moving average over a symbol (MF_OFF) */
     int nbox, ibox;
     float boxsum;
+    struct mfilt mf;         /* the matched filter: root raised cosine 0.2 */
     float best, best_prev;   /* the sync peak being followed */
+    float last_r, pk_prev, pk_next; /* the correlation around the peak (mf_peak) */
+    int64_t last_n;
     double best_at;
     int best_kind, best_age;
     float best_pol, best_lev, best_dc;
@@ -704,6 +709,7 @@ static inline void dmr_init(struct dmr *d, double fs, dmr_cb cb, void *user)
     d->nbox = (int)lround(d->sps);
     if (d->nbox > 8)
         d->nbox = 8;
+    mf_init(&d->mf, MF_RRC, fs, DMR_BAUD);
     for (int s = 0; s < SY_N; s++) {
         float m = 0, q = 0;
         for (int k = 0; k < 24; k++) /* dibit 01 (+3) or 11 (-3): the first bit of the dibit */
@@ -737,12 +743,15 @@ static inline void dmr_quiet(struct dmr *d)
 /* one discriminator sample */
 static inline void dmr_push(struct dmr *d, float x)
 {
-    /* the average over a symbol: less noise, the symbol centres stay */
+#ifdef MF_OFF /* the average over a symbol, for comparisons */
     d->boxsum += x - d->box[d->ibox];
     d->box[d->ibox] = x;
     d->ibox = (d->ibox + 1) % d->nbox;
     d->buf[(uint64_t)d->n % DMR_BUF] = d->boxsum / d->nbox;
-    /* times are indices of buf: the lag of the average is the same for all */
+#else /* the matched filter (mfilt.h): with the transmitter's a raised cosine */
+    d->buf[(uint64_t)d->n % DMR_BUF] = mf_push(&d->mf, x);
+#endif
+    /* times are indices of buf: the lag of the filter is the same for all */
     double now = (double)d->n;
     d->n++;
 
@@ -777,9 +786,15 @@ static inline void dmr_push(struct dmr *d, float x)
         }
         bc = bk >= 0 ? bn / (d->sy_norm[bk] * sqrtf(q)) : 0;
         float a = fabsf(bc);
+        const bool cont = d->last_n == d->n - 1; /* the sample before was looked at too */
+        const float before = cont ? d->last_r : -1;
+        d->last_r = a;
+        d->last_n = d->n;
         if (a > DMR_SYNC_MIN - 0.15f)
             d->fine = 8;
         if (a > DMR_SYNC_MIN && a > d->best) {
+            d->pk_prev = before;
+            d->pk_next = -1;
             /* level and offset by least squares, v = dc + L s: the syncs
              * have more of one sign than of the other */
             float l = bn / (d->sy_norm[bk] * d->sy_norm[bk]); /* signed: the polarity */
@@ -792,16 +807,21 @@ static inline void dmr_push(struct dmr *d, float x)
             d->best_dc = mean - l * sm;
             (void)v;
             d->best_age = 0;
-        } else if (d->best > 0 && ++d->best_age > 3) {
-            /* the peak is behind: this burst, then one every 30 ms */
-            d->syncs++;
-            d->npend = 0;
-            for (int m = 0; m < 13 && d->npend < DMR_PENDING; m++)
-                d->pend[d->npend++] = (struct dmr_pending){ .at = d->best_at + m * 144 * d->sps, .m = m,
-                                                            .kind = d->best_kind, .pol = d->best_pol,
-                                                            .lev = d->best_lev, .dc = d->best_dc };
-            d->best = 0;
-            d->holdoff = d->best_at + 10 * d->sps; /* the same peak, once */
+        } else if (d->best > 0) {
+            if (now == d->best_at + 1)
+                d->pk_next = a;
+            if (++d->best_age > 3) {
+                /* the peak is behind: this burst, then one every 30 ms */
+                d->best_at += mf_peak(d->pk_prev, d->best, d->pk_next);
+                d->syncs++;
+                d->npend = 0;
+                for (int m = 0; m < 13 && d->npend < DMR_PENDING; m++)
+                    d->pend[d->npend++] = (struct dmr_pending){ .at = d->best_at + m * 144 * d->sps, .m = m,
+                                                                .kind = d->best_kind, .pol = d->best_pol,
+                                                                .lev = d->best_lev, .dc = d->best_dc };
+                d->best = 0;
+                d->holdoff = d->best_at + 10 * d->sps; /* the same peak, once */
+            }
         }
     }
     /* bursts whose last symbol is in */

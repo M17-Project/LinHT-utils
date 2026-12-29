@@ -68,6 +68,7 @@ static inline void nxdn_init(struct nxdn *x, double fs, nxdn_cb cb, void *user)
     x->cb = cb;
     x->user = user;
     fsk4_init(&x->f, fs, 2400, false, 0.90f);
+    fsk4_matched(&x->f, MF_RRC_ISINC);
     fsk4_pattern(&x->f, 0, fsw, 10);
     x->f.npat = 1;
 }

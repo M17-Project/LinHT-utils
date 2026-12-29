@@ -65,6 +65,7 @@ static inline void ysf_init(struct ysf *y, double fs, ysf_cb cb, void *user)
     y->cb = cb;
     y->user = user;
     fsk4_init(&y->f, fs, 4800, false, 0.90f);
+    fsk4_matched(&y->f, MF_RRC);
     fsk4_pattern(&y->f, 0, sync, 20);
     y->f.npat = 1;
 }

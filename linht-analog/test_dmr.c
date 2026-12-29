@@ -129,22 +129,40 @@ struct air {
     struct dmr *rx;
     double t;          /* symbols so far */
     float pol, dc, noise;
-    float lp;          /* the transmitter's filter */
+    float hist[9];     /* the last symbols, for the transmitter's pulses */
 };
 
-/* symbols (+-1, +-3) or, sym NULL, n symbols without a carrier (noise) */
+/* the root raised cosine pulse (roll-off 0.2) at t symbols, peak 1 */
+static double rrc_pulse(double t)
+{
+    const double a = 0.2;
+    if (fabs(t) < 1e-9)
+        return (1 - a + 4 * a / M_PI) / (1 - a + 4 * a / M_PI);
+    if (fabs(fabs(4 * a * t) - 1) < 1e-9)
+        return a / sqrt(2) * ((1 + 2 / M_PI) * sin(M_PI / (4 * a)) + (1 - 2 / M_PI) * cos(M_PI / (4 * a))) /
+               (1 - a + 4 * a / M_PI);
+    return (sin(M_PI * t * (1 - a)) + 4 * a * t * cos(M_PI * t * (1 + a))) /
+           (M_PI * t * (1 - (4 * a * t) * (4 * a * t))) / (1 - a + 4 * a / M_PI);
+}
+
+/* symbols (+-1, +-3) or, sym NULL, n symbols without a carrier (noise): a
+ * DMR transmitter shapes them with the root raised cosine, as MMDVM does */
 static void send(struct air *a, const int8_t *sym, int n)
 {
     const double sps = FS / DMR_BAUD;
     for (int k = 0; k < n; k++) {
+        memmove(a->hist, a->hist + 1, sizeof(a->hist) - sizeof(a->hist[0]));
+        a->hist[8] = sym ? sym[k] / 3.0f : 0; /* the newest, the pulse centred 4 symbols later */
         long from = (long)(a->t * sps), to = (long)((a->t + 1) * sps);
         for (long i = from; i < to; i++) {
             float x;
             if (sym) {
-                a->lp += 0.6f * (sym[k] / 3.0f - a->lp); /* about 4 kHz wide */
-                x = a->pol * a->lp + a->dc + a->noise * (float)gauss();
+                double v = 0, u = i / sps - a->t; /* within the symbol, 0..1 */
+                for (int j = 0; j < 9; j++)
+                    v += a->hist[j] * rrc_pulse(u + 8 - j - 4);
+                x = a->pol * (float)v + a->dc + a->noise * (float)gauss();
             } else {
-                a->lp = 0;
+                memset(a->hist, 0, sizeof(a->hist));
                 x = (float)gauss(); /* no carrier: the discriminator is noise */
             }
             dmr_push(a->rx, x);

@@ -2,7 +2,8 @@
 /*
  * fsk4.h: the demodulator of the 4FSK (and 2FSK) digital voice modes on
  * the FM discriminator of linht-analog, as that of dmr.h: the discriminator
- * averaged over a symbol, a frame sync found by its correlation coefficient
+ * through the matched filter of the mode (mfilt.h, set with fsk4_matched,
+ * else averaged over a symbol), a frame sync found by its correlation coefficient
  * at the exact symbol spacing (every second sample, then sample by
  * sample near a peak), either polarity, the outer level and the offset
  * from the sync by least squares, the symbols read at the spacing of the
@@ -18,6 +19,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "mfilt.h"
+
 #define F4_BUF 8192    /* samples kept: a frame and more at 25 kS/s */
 #define F4_PAT 4       /* syncs looked for at once */
 #define F4_LEN 32      /* symbols of a sync at most */
@@ -29,6 +32,8 @@ struct fsk4 {
     int64_t n;
     float box[16], boxsum;
     int nbox, ibox;
+    struct mfilt mf;             /* the matched filter of the mode, if set (fsk4_matched) */
+    bool matched;
     int npat, len[F4_PAT];
     float tp[F4_PAT][F4_LEN], tmean[F4_PAT], tnorm[F4_PAT]; /* the syncs, their mean taken away */
     int si[F4_LEN];              /* where the sync symbols are behind the newest sample */
@@ -36,6 +41,8 @@ struct fsk4 {
     float min_r;
     float best, b_pol, b_lev, b_dc;
     double best_at, holdoff;
+    float last_r, best_prev, best_next; /* the correlation around the peak (mf_peak) */
+    int64_t last_n;
     int best_kind, best_age, fine;
     /* the last sync found */
     int kind;
@@ -129,12 +136,27 @@ static inline double fsk4_now(const struct fsk4 *f)
 
 /* one discriminator sample: true when a sync was found (kind, pol, lev,
  * dc, at) */
+/* the mode's matched filter (mfilt.h) in place of the average over a symbol */
+static inline void fsk4_matched(struct fsk4 *f, int kind)
+{
+#ifdef MF_OFF /* the average, for comparisons */
+    (void)kind;
+    return;
+#endif
+    mf_init(&f->mf, kind, f->fs, f->fs / f->sps);
+    f->matched = true;
+}
+
 static inline bool fsk4_push(struct fsk4 *f, float x)
 {
-    f->boxsum += x - f->box[f->ibox];
-    f->box[f->ibox] = x;
-    f->ibox = (f->ibox + 1) % f->nbox;
-    f->buf[(uint64_t)f->n % F4_BUF] = f->boxsum / f->nbox;
+    if (f->matched) {
+        f->buf[(uint64_t)f->n % F4_BUF] = mf_push(&f->mf, x);
+    } else {
+        f->boxsum += x - f->box[f->ibox];
+        f->box[f->ibox] = x;
+        f->ibox = (f->ibox + 1) % f->nbox;
+        f->buf[(uint64_t)f->n % F4_BUF] = f->boxsum / f->nbox;
+    }
     double now = (double)f->n;
     f->n++;
     bool look = f->fine > 0 || !(f->n & 1);
@@ -167,9 +189,15 @@ static inline bool fsk4_push(struct fsk4 *f, float x)
             br = r, bn = c, bk = p;
     }
     float a = fabsf(br);
+    const bool cont = f->last_n == f->n - 1; /* the sample before was looked at too */
+    const float before = cont ? f->last_r : -1;
+    f->last_r = a;
+    f->last_n = f->n;
     if (a > f->min_r - 0.15f)
         f->fine = 8;
     if (a > f->min_r && a > f->best) {
+        f->best_prev = before;
+        f->best_next = -1;
         float l = bn / (f->tnorm[bk] * f->tnorm[bk]); /* signed: the polarity */
         f->best = a;
         f->best_at = now;
@@ -180,7 +208,10 @@ static inline bool fsk4_push(struct fsk4 *f, float x)
         f->best_age = 0;
         return false;
     }
+    if (f->best > 0 && now == f->best_at + 1)
+        f->best_next = a;
     if (f->best > 0 && ++f->best_age > 3) {
+        f->best_at += mf_peak(f->best_prev, f->best, f->best_next);
         f->kind = f->best_kind;
         f->pol = f->b_pol;
         f->lev = f->b_lev;

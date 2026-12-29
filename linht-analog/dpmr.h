@@ -75,6 +75,7 @@ static inline void dpmr_init(struct dpmr *d, double fs, dpmr_cb cb, void *user)
     d->user = user;
     d->cc = -1;
     fsk4_init(&d->f, fs, 2400, false, 0.92f);
+    fsk4_matched(&d->f, MF_RRC);
     for (int k = 0; k < 2; k++) {
         uint8_t b[3] = { 0, 0, 0 };
         for (int i = 0; i < 12; i++)
