@@ -34,10 +34,15 @@
  * there the knob's level is written again every second. Later the
  * controls are only written when the knob moves: the FART field UI sets
  * its own speaker level while it runs.
+ * alsa-lib's mixer keeps the values it knows and skips a write of the same
+ * value: what another program set (alsactl) comes into it only through the
+ * mixer's events, read before every write (2026-12-29: without them the
+ * writes after the restore were skipped, the saved level stayed).
  */
 #include <alsa/asoundlib.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -116,6 +121,18 @@ static snd_mixer_t *mixer_open(snd_mixer_elem_t **analog, snd_mixer_elem_t **dri
     return m;
 }
 
+/* what other programs set into the mixer's values, without waiting */
+static void mixer_sync(snd_mixer_t *m)
+{
+    struct pollfd p[8];
+    int n = snd_mixer_poll_descriptors(m, p, 8);
+    unsigned short re = 0;
+
+    if (n > 0 && poll(p, (nfds_t)n, 0) > 0 && snd_mixer_poll_descriptors_revents(m, p, (unsigned)n, &re) >= 0 &&
+        (re & POLLIN))
+        snd_mixer_handle_events(m);
+}
+
 static int read_knob(int fd)
 {
     char b[16];
@@ -143,6 +160,7 @@ int main(void)
             sleep(1);
             continue;
         }
+        mixer_sync(m);
         if (!opened)
             opened = again = now_s();
         if (now_s() - opened < BOOT_S && now_s() >= again) {
