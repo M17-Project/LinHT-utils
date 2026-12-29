@@ -7,8 +7,8 @@
  * from the carrier, symmetric. Measured 2026-12-07 through the chip's own
  * loopback (linht-cal txresp: a tone at each offset, the receiver retuned so
  * that the tone always lands at the same place in it, its own droop then the
- * same for all), repeatable to 0.1 dB, the same at 433.475 MHz mixer -19.5
- * and 446 MHz mixer -13.5, and within 0.3 dB of a B210 measurement over the
+ * same for all), repeatable to 0.1 dB, the same at two frequencies of the
+ * 70 cm band and two mixer gains, and within 0.3 dB of a B210 measurement over the
  * cable. A digital filter: the same in every chip, so a constant here.
  *
  * TXCOMP_TAPS is its inverse up to 45 kHz (+-0.02 dB, the measurement plus

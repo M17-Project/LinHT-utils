@@ -372,7 +372,7 @@ int main(void)
 
 			//Text
 			const char message[1024] = "Open-source hardware, Linux-based, SDR handheld transceiver. OpenHT successor with greatly simplified hardware - no FPGAs involved.";
-			DrawTextEx(customFont, "From: UR/SP5WWP\n", (Vector2){2.0f, 20.0f}, 14.0f, 0, ORANGE);
+			DrawTextEx(customFont, "From: L1NHT\n", (Vector2){2.0f, 20.0f}, 14.0f, 0, ORANGE);
 			DrawTextBoxed(customFont, message, (Rectangle){ 2, 40, RES_X-1-2, RES_Y-1-2 }, 14.0f, 0, true, WHITE);
             
         EndDrawing();

@@ -4,6 +4,17 @@ TETRA receiver and transmitter of the LinHT, TMO and DMO, in C: libtetra,
 OpenACELP, ALSA and the SX1255 at 125 kS/s. No GNU Radio. linht-menu starts
 it and controls it over stdin and stdout, see the top of `linht-tetra.c`.
 
+Received speech comes from OpenACELP (8 kHz) or, with `tetra: fargan: true`
+in settings.yaml, from FARGAN (16 kHz), a neural synthesis from the same
+frames (OpenACELP-neural, a submodule that also brings the OpenACELP for
+both directions, all compiled in). TETRA SET switches it, also during a
+call: linht-tetra reads the file again when it changes. `-E 0|1` sets it for
+the run instead (a memory channel). FARGAN takes 13.4 ms of one Cortex-A55
+for 30 ms of speech, linht-tetra about half a core during a call (a quarter
+with OpenACELP). It has no input for a bad frame: the last good frame is
+played again, twice at most, then silence until the next good one. What is
+sent does not change.
+
 - `slots.c` builds the transmit slots, `mod.c` modulates them and applies
   the LO and gain correction of `/var/lib/linht/factory/tx_cal.yaml`,
   `dem.c` is the demodulator. These three have no hardware in them.

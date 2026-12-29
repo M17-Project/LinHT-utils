@@ -54,7 +54,7 @@ from the same crystal, and the SAI of the i.MX93 counts it against the crystal
 of the processor. A Kalman filter takes out the slow drift of that second
 crystal, and the signal is shifted by the rest.
 
-On the air at 434.6 MHz (2026-12-18, RTL-SDR, five transmissions of 15 and
+On the air in the 70 cm band (2026-12-18, RTL-SDR, five transmissions of 15 and
 30 s at 0.1 to 1 W) 5 to 13 Hz were left after the first second. Received
 without any repair, the error of the decoded features was 0.51 to 0.73 in four
 of them and 1.05 in the first one, right after a compiler run had heated the

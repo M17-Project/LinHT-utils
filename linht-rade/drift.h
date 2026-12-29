@@ -3,7 +3,7 @@
  * drift.h: how far the frequency of the LinHT moves while it transmits.
  *
  * While it transmits the crystal of the SX1255 gets warm and the frequency
- * moves by up to 100 Hz at 434 MHz, differently after each pause. The SX1255
+ * moves by up to 100 Hz at 435 MHz, differently after each pause. The SX1255
  * also makes the clock of the I2S, so the SAI of the i.MX93 can count it (one
  * count is 125 ns) against its own clock (7.5 ns) from the crystal of the
  * processor. That one gets warm as well, but slowly and evenly.
@@ -31,7 +31,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define DRIFT_REF 434.6e6
+#define DRIFT_REF 435e6 /* the middle of the 70 cm band: the state in Hz there */
 #define DRIFT_T1 1.2
 #define DRIFT_T2 7.0
 #define DRIFT_TOFF 9.5  /* cooling in the pauses */

@@ -940,7 +940,7 @@ static void control(const uint8_t *b, int n)
  *             META pos LAT LON FLAGS ALT SPEED COURSE STATION | META raw HEX
  *             END FRAMES
  *             TEXT SRC > DST TEXT | TX on | TX off ... | SENT ok|FAILED | ERR ...
- * A callsign can have spaces ("SP5WWP  H", a module): they go out as "_",
+ * A callsign can have spaces ("L1NHT   H", a module): they go out as "_",
  * which the M17 alphabet does not have. META comes after CALL and when it
  * changes.
  */

@@ -4,6 +4,10 @@
  * without GNU Radio. libtetra decodes and builds the bursts, OpenACELP is
  * the speech codec, the SX1255 runs at 125 kS/s over ALSA. zmq_proxy must
  * not run, it holds the same sound card.
+ * Received speech: OpenACELP at 8 kHz, or FARGAN (OpenACELP-neural, 16 kHz,
+ * about 45 % of a core) with tetra: fargan: true in settings.yaml, read
+ * again when the file changes (TETRA SET switches it during a call), or
+ * -E 1 for the run (a memory channel).
  *
  * Commands on stdin, one per line:
  *   ptt 1 | ptt 0     transmit, receive
@@ -45,10 +49,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <liblinht-ctrl.h>
+#include <oafargan.h>
 #include <openacelp.h>
 #include <sx1255.h>
 #include <tetra/tetra.h>
@@ -72,6 +78,7 @@ static struct cal_tables ctab;
 #define RF_CAPTURE "hw:SX1255"
 #define RF_PLAYBACK "hw:SX1255,1"
 #define AUDIO_DEV "plughw:AUDIO"
+#define SETTINGS "/usr/share/linht/settings.yaml"
 #define TX_MAX_S 180
 #define F_MIN 356000000u    /* receive: the PLL of the SX1255 locks down to 356 MHz */
 #define F_MIN_TX 420000000u /* transmit: 420 to 450 MHz only */
@@ -278,30 +285,44 @@ static snd_pcm_t *pcm_open(const char *dev, snd_pcm_stream_t dir,
 
 /* ---- speaker ---------------------------------------------------------- */
 
+/*
+ * The receiver hands the speech frames to the speaker thread, which decodes
+ * them: FARGAN takes 13 ms a frame, too long for the receive thread.
+ * OpenACELP conceals a bad frame itself. FARGAN has no input for one: the
+ * last good frame again, two at most (60 ms), then silence, and FARGAN
+ * starts anew at the next good frame, as at the start of a call.
+ */
 #define SPK_FRAMES 64
 static struct {
-    int16_t pcm[SPK_FRAMES][OA_FRAME_SAMPLES];
+    uint8_t bits[SPK_FRAMES][OA_FRAME_BITS];
+    bool bfi[SPK_FRAMES], first[SPK_FRAMES];
     unsigned head, n;
     pthread_mutex_t lock;
 } spk = { .lock = PTHREAD_MUTEX_INITIALIZER };
+static atomic_bool spk_reset; /* the receiver started again: the decoders anew */
 
-static void spk_push(const int16_t *pcm)
+static void spk_push(const uint8_t *bits, bool bfi, bool first)
 {
     pthread_mutex_lock(&spk.lock);
-    if (spk.n < SPK_FRAMES)
-        memcpy(spk.pcm[(spk.head + spk.n++) % SPK_FRAMES], pcm,
-               sizeof(spk.pcm[0]));
+    if (spk.n < SPK_FRAMES) {
+        unsigned i = (spk.head + spk.n++) % SPK_FRAMES;
+        memcpy(spk.bits[i], bits, OA_FRAME_BITS);
+        spk.bfi[i] = bfi;
+        spk.first[i] = first;
+    }
     pthread_mutex_unlock(&spk.lock);
 }
 
-static bool spk_pop(int16_t *pcm)
+static bool spk_pop(uint8_t *bits, bool *bfi, bool *first)
 {
     bool ok;
 
     pthread_mutex_lock(&spk.lock);
     ok = spk.n > 0;
     if (ok) {
-        memcpy(pcm, spk.pcm[spk.head], sizeof(spk.pcm[0]));
+        memcpy(bits, spk.bits[spk.head], OA_FRAME_BITS);
+        *bfi = spk.bfi[spk.head];
+        *first = spk.first[spk.head];
         spk.head = (spk.head + 1) % SPK_FRAMES;
         spk.n--;
     }
@@ -309,17 +330,65 @@ static bool spk_pop(int16_t *pcm)
     return ok;
 }
 
+/* tetra: fargan: in settings.yaml, read again when the file has changed, or
+ * -E 0|1 for the run */
+static int fargan_fixed = -1;
+
+static bool fargan_on(void)
+{
+    static struct timespec seen;
+    static bool on;
+    struct stat st;
+
+    if (fargan_fixed >= 0)
+        return fargan_fixed;
+    if (stat(SETTINGS, &st) == 0 &&
+        (st.st_mtim.tv_sec != seen.tv_sec || st.st_mtim.tv_nsec != seen.tv_nsec)) {
+        FILE *f = fopen(SETTINGS, "r");
+        char l[256];
+        bool in = false;
+
+        seen = st.st_mtim;
+        on = false;
+        while (f && fgets(l, sizeof(l), f)) {
+            if (l[0] != ' ' && l[0] != '#' && l[0] != '\n')
+                in = !strncmp(l, "tetra:", 6); /* the top-level block */
+            else if (in && !strncmp(l, "  fargan:", 9)) {
+                const char *v = l + 9;
+                while (*v == ' ')
+                    v++;
+                on = !strncmp(v, "true", 4);
+            }
+        }
+        if (f)
+            fclose(f);
+    }
+    return on;
+}
+
 /* plays what comes, with a buffer for the gap of frame 18 (113 ms) */
 static void *speaker(void *arg)
 {
+    static oa_dec_t std;
+    oaf_decoder *nn = NULL; /* made when it is used first */
+    uint8_t last[OA_FRAME_BYTES]; /* FARGAN: the last good frame */
+    bool neural = false, fresh = true, have_last = false;
+    int bad_run = 0;
+    unsigned rate = 0;
     snd_pcm_t *p = NULL;
-    int16_t pcm[OA_FRAME_SAMPLES];
+    int16_t pcm[OAF_SAMPLES_PER_FRAME];
     int idle = 0;
 
     (void)arg;
+    oa_dec_init(&std, &oa_tables_tetra);
     for (;;) {
         unsigned n;
 
+        if (atomic_exchange(&spk_reset, false)) {
+            oa_dec_init(&std, &oa_tables_tetra);
+            fresh = true;
+            have_last = false;
+        }
         pthread_mutex_lock(&spk.lock);
         n = spk.n;
         pthread_mutex_unlock(&spk.lock);
@@ -327,18 +396,67 @@ static void *speaker(void *arg)
             usleep(10000);
             continue;
         }
+        bool want = fargan_on();
+        if (want != neural) {
+            if (want && !nn && !(nn = oaf_create())) {
+                fprintf(stderr, "linht-tetra: FARGAN: no memory\n");
+                want = false;
+            } else {
+                fprintf(stderr, "linht-tetra: speech from %s\n", want ? "FARGAN" : "OpenACELP");
+            }
+            neural = want;
+            fresh = true;
+            have_last = false;
+        }
+        const unsigned r = neural ? OAF_SAMPLE_RATE : 8000, ns = r / 1000 * 30; /* 30 ms */
+        if (p && rate != r) { /* switched during a call: the other rate */
+            snd_pcm_drop(p);
+            snd_pcm_close(p);
+            p = NULL;
+        }
         if (!p) {
-            p = pcm_open(AUDIO_DEV, SND_PCM_STREAM_PLAYBACK,
-                         SND_PCM_FORMAT_S16_LE, 1, 8000, 240, 1920, 480);
+            p = pcm_open(AUDIO_DEV, SND_PCM_STREAM_PLAYBACK, SND_PCM_FORMAT_S16_LE, 1, r, ns, 8 * ns, 2 * ns);
+            rate = r;
             idle = 0;
             if (!p) { /* a ringtone of the menu ends when a call begins */
                 usleep(200000);
                 continue;
             }
         }
-        if (spk_pop(pcm)) {
+        uint8_t bits[OA_FRAME_BITS];
+        bool bfi, first;
+        if (spk_pop(bits, &bfi, &first)) {
             idle = 0;
-            for (int i = 0; i < OA_FRAME_SAMPLES; i++) /* +6 dB */
+            if (!neural) {
+                oa_dec_frame(&std, bits, bfi, pcm);
+            } else {
+                uint8_t packed[OA_FRAME_BYTES];
+                bool play = true;
+                if (first) {
+                    fresh = true;
+                    have_last = false;
+                }
+                if (!bfi) {
+                    oa_bits_to_bytes(bits, packed);
+                    memcpy(last, packed, sizeof(last));
+                    have_last = true;
+                    bad_run = 0;
+                } else if (have_last && bad_run < 2) {
+                    bad_run++;
+                    memcpy(packed, last, sizeof(packed));
+                } else {
+                    play = false;
+                    fresh = true; /* anew at the next good frame */
+                    have_last = false;
+                }
+                if (play && fresh) {
+                    oaf_reset(nn);
+                    fresh = false;
+                }
+                if (!play || oaf_decode(nn, pcm, packed) != OAF_SAMPLES_PER_FRAME)
+                    memset(pcm, 0, sizeof(pcm));
+            }
+            for (unsigned i = 0; i < ns; i++) /* +6 dB */
                 pcm[i] = (int16_t)(pcm[i] > 16383 ? 32767 : pcm[i] < -16384 ? -32768 : 2 * pcm[i]);
         } else {
             memset(pcm, 0, sizeof(pcm));
@@ -350,7 +468,7 @@ static void *speaker(void *arg)
             p = NULL;
             continue;
         }
-        snd_pcm_sframes_t w = snd_pcm_writei(p, pcm, OA_FRAME_SAMPLES);
+        snd_pcm_sframes_t w = snd_pcm_writei(p, pcm, ns);
         if (w < 0 && snd_pcm_recover(p, (int)w, 1) < 0) {
             snd_pcm_close(p);
             p = NULL;
@@ -445,7 +563,6 @@ static uint16_t dmo_cn(uint32_t hz)
 }
 #endif
 static struct tetra_speech_ws speech_ws;
-static oa_dec_t voice;
 static unsigned rx_frames, rx_bad;
 static uint32_t talker;
 static int64_t voice_at; /* the last good speech frame, ms, 0: no speech */
@@ -553,23 +670,25 @@ static void on_event(void *user, const struct tetra_event *e)
     }
     case TETRA_EV_TRAFFIC: {
         struct tetra_speech sp;
-        int16_t pcm[OA_FRAME_SAMPLES];
+        bool first = false; /* a new talker or speech after a pause: FARGAN anew */
 
         tetra_speech_decode(&speech_ws, &e->u.traffic, &sp);
         if (e->u.traffic.talker_ssi != talker) {
             talker = e->u.traffic.talker_ssi;
             say("TALK %u", talker);
+            first = true;
         }
         if (!sp.bfi[0] || !sp.bfi[1]) {
-            if (!voice_at)
+            if (!voice_at) {
                 say("VOICE 1");
+                first = true;
+            }
             voice_at = mono_ms();
         }
         for (int f = 0; f < 2; f++) {
             rx_frames++;
             rx_bad += sp.bfi[f] != 0;
-            oa_dec_frame(&voice, sp.bits[f], sp.bfi[f], pcm);
-            spk_push(pcm);
+            spk_push(sp.bits[f], sp.bfi[f], first && f == 0);
         }
         break;
     }
@@ -687,7 +806,7 @@ static void *rx_thread(void *arg)
         tetra_dmo_set_carrier(&dmo, dmo_cn(cfg.s.freq));
     }
 #endif
-    oa_dec_init(&voice, &oa_tables_tetra);
+    atomic_store(&spk_reset, true); /* the speaker's decoders */
     rx_frames = rx_bad = 0;
     talker = 0;
     /* a transmission resets the chip: the AGC's gains again */
@@ -1556,7 +1675,7 @@ static void usage(const char *p)
             "usage: %s [-m tmo|dmo] [-f hz] [-c mcc:mnc:cc] [-u ssi] [-g gssi] [-t 2..4]\n"
             "          [-M mixer_db] [-A amplitude] [-w watts] [-C tx_cal.yaml]\n"
             "          [-l lna] [-p pga] [-a att0:att1] [-x ppm] [-T] [-W file] [-K] [-P] [-G]\n"
-            "          [-r level]\n"
+            "          [-r level] [-E 0|1]\n"
             "  -u  own ISSI, without it nothing is transmitted\n"
             "  -k  DMO: encrypt the transmissions with SCK number N of the key file (DM-2-A).\n"
             "      Encryption may be illegal where you are (amateur bands in many countries):\n"
@@ -1570,6 +1689,7 @@ static void usage(const char *p)
             "      and move to one 6 dB stronger. Without it only a lost cell is searched.\n"
             "      TMO always follows calls to other carriers of the cell (receive only)\n"
             "  -n  2: noise reduction for the microphone\n"
+            "  -E  FARGAN off (0) or on (1) for this run, instead of tetra: fargan (-1)\n"
             "  -W  speech from a file (raw 16-bit 8 kHz mono, looped), for tests\n"
             "  -w  a power level in W (0.1 0.2 0.5 1 2 5, at most 1.2 W average): mixer and\n"
             "      amplitude from rf: tx_levels_lin, -M -A ignored (stdin: power W)\n",
@@ -1585,7 +1705,7 @@ int main(int argc, char **argv)
     bool go = true;
     pthread_t wt, st, kt;
 
-    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:n:k:r:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:f:c:u:g:M:A:C:l:p:a:x:TW:KPGt:w:n:k:r:E:")) != -1) {
         unsigned a, b, c;
 
         switch (opt) {
@@ -1620,6 +1740,7 @@ int main(int argc, char **argv)
         case 'K': cfg.nocal = true; break;
         case 'P': cfg.nogate = true; break;
         case 'G': cfg.noagc = true; break;
+        case 'E': fargan_fixed = atoi(optarg) < 0 ? -1 : atoi(optarg) != 0; break;
         case 'W': cfg.wav = optarg; break;
         case 'k':
             cfg.tx_sck = atoi(optarg);

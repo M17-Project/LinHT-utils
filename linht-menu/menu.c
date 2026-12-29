@@ -495,6 +495,7 @@ static struct {
     char fm_rxtone[8], fm_txtone[8];
     int nr[5], nr_saved[5]; /* noise reduction, NR_RX | NR_TX, by nr_group() */
     bool fargan;            /* settings.m17.fargan: the neural voice, "F" in the M17 title */
+    bool tetra_fargan;      /* tetra.fargan: the same for TETRA (OpenACELP-neural) */
     /* settings.dapnet: the pages kept in MSG, the own RICs and the news
      * rubrics (1 to 95, RIC 1000 + rubric) */
     char dap_rics[64], dap_rubs[64];
@@ -643,6 +644,10 @@ static void load_settings(void)
         cfg.m17_w = (float)yaml_num(mb, "tx_power", 5);
         cfg.tetra_w = (float)yaml_num(tb, "tx_power", 2);
         cfg.tetra_sck = (int)yaml_num(tb, "tx_cipher", 0);
+        {
+            char fv[8];
+            cfg.tetra_fargan = tb && yaml_first(tb, "fargan", fv, sizeof(fv)) && !strcmp(fv, "true");
+        }
         if (cfg.tetra_sck < 0 || cfg.tetra_sck > 30)
             cfg.tetra_sck = 0;
         free(mb);
@@ -856,7 +861,7 @@ struct mem_ch {
     int lo, hi;             /* SSB, AM: the audio band, 0: the VFO's */
     int sub;                /* FT8: 0 FT8, 1 FT4, 2 WSPR */
     int nr;                 /* noise reduction 0..3 (off, rx, tx, both), -1: the VFO's */
-    int fargan;             /* M17: 0 off, 1 on, -1: the VFO's */
+    int fargan;             /* M17, TETRA: 0 off, 1 on, -1: the VFO's */
 };
 
 static struct {
@@ -2127,9 +2132,12 @@ static void tetra_start(int mode)
         snprintf(nr, sizeof(nr), "%d", mc && mc->nr >= 0 ? mc->nr : cfg.nr[nr_group(mode)]);
         mem_power(mode, cfg.tetra_w, pw, sizeof(pw)); /* TETRA SET, or the channel's */
         snprintf(sck, sizeof(sck), "%d", cfg.tetra_sck);      /* TX cipher, 0: clear */
+        /* FARGAN: a channel's own, else -1: tetra.fargan, which TETRA SET
+         * switches during a call */
+        const char *fg = mc && mc->fargan >= 0 ? (mc->fargan ? "1" : "0") : "-1";
         execl(TETRA_BIN, "linht-tetra", "-w", pw, "-m", mode == M_DMO ? "dmo" : "tmo",
               "-f", f, "-a", att, "-x", ppm, "-l", lna, "-p", pga, "-c", cell,
-              "-u", issi, "-g", gssi, "-t", tn, "-n", nr, "-k", sck,
+              "-u", issi, "-g", gssi, "-t", tn, "-n", nr, "-k", sck, "-E", fg,
               agc.enabled ? (char *)NULL : "-G", (char *)NULL);
         _exit(127);
     }
@@ -7086,7 +7094,7 @@ static void draw_rx(void)
         char t[16]; /* "FM NR": the noise reduction is on, for either direction,
                      * "M17 F": FARGAN speaks */
         const char *nr = cfg.nr[nr_group(st.mode)] ? " NR" : "",
-                   *fg = st.mode == M_M17 && cfg.fargan ? " F" : "";
+                   *fg = (st.mode == M_M17 && cfg.fargan) || (is_tetra(st.mode) && cfg.tetra_fargan) ? " F" : "";
         snprintf(t, sizeof(t), "%s%s%s", st.mode == M_FT8 ? f8_sub[f8.sub] : modes[st.mode].name, nr, fg);
         if (strlen(t) > 9) /* the clock: "TETRA TMO NR" as "T/TMO NR" */
             snprintf(t, sizeof(t), "%s%s%s", modes[st.mode].tile, nr, fg);
@@ -7666,9 +7674,10 @@ static void draw_tsend(void)
 }
 
 /* TETRA settings: the identity and the TMO timeslot, saved on ESC */
-#define TS_ROWS (TI_N + 4) /* the identity, TX power, noise reduction, cipher keys, TX cipher */
-#define TS_KEYS (TI_N + 2)
-#define TS_TXC (TI_N + 3)
+#define TS_ROWS (TI_N + 5) /* the identity, TX power, noise reduction, FARGAN, cipher keys, TX cipher */
+#define TS_FG (TI_N + 2)
+#define TS_KEYS (TI_N + 3)
+#define TS_TXC (TI_N + 4)
 static void tkeys_open(void);
 static struct {
     char v[TI_N][10];
@@ -7676,6 +7685,7 @@ static struct {
     bool typed;
     float w0;   /* the power when opened */
     int sck0;   /* the TX cipher when opened */
+    bool fg0;   /* FARGAN when opened */
     int pend;   /* TX cipher on: the SCK, until the warning is confirmed */
 } tset;
 
@@ -7707,6 +7717,7 @@ static void tset_open(void)
     tset.typed = false;
     tset.w0 = cfg.tetra_w;
     tset.sck0 = cfg.tetra_sck;
+    tset.fg0 = cfg.tetra_fargan;
     scr = S_TSET;
 }
 
@@ -7757,6 +7768,8 @@ static void keys_tset(enum key k)
         txp_step(st.mode, k == K_RIGHT ? 1 : -1);
     } else if (tset.sel == TI_N + 1 && (k == K_LEFT || k == K_RIGHT)) {
         nr_step(st.mode, 1);
+    } else if (tset.sel == TS_FG && (k == K_LEFT || k == K_RIGHT)) {
+        cfg.tetra_fargan = !cfg.tetra_fargan;
     } else if (tset.sel == TS_TXC && (k == K_LEFT || k == K_RIGHT)) {
         int x = txc_step(cfg.tetra_sck, k == K_RIGHT ? 1 : -1);
         if (x && !cfg.tetra_sck) { /* off to on: the warning first */
@@ -7802,6 +7815,11 @@ static void keys_tset(enum key k)
             snprintf(w, sizeof(w), "%g", (double)cfg.tetra_w);
             changed = true;
             ok = yaml_set("tetra", "tx_power", w, "#TX power level: 0.1 0.2 0.5 1 2 (2: 1.2 W)") == 0;
+        }
+        if (ok && cfg.tetra_fargan != tset.fg0) { /* linht-tetra reads it again: no restart */
+            changed = true;
+            ok = yaml_set("tetra", "fargan", cfg.tetra_fargan ? "true" : "false",
+                          "#neural voice (FARGAN) for received speech, 16 kHz, about half a CPU core") == 0;
         }
         if (ok && cfg.tetra_sck != tset.sck0) {
             char v[8];
@@ -7860,6 +7878,9 @@ static void draw_tset(void)
     }
     if (TI_N + 1 - top >= 0 && TI_N + 1 - top <= 7)
         kv(TI_N + 1 - top, tset.sel == TI_N + 1, "Noise red.", C_VAL, "\u25c0 %s \u25b6", nr_name(st.mode));
+    if (TS_FG - top >= 0 && TS_FG - top <= 7)
+        kv(TS_FG - top, tset.sel == TS_FG, "FARGAN", cfg.tetra_fargan ? C_OK : C_VAL, "\u25c0 %s \u25b6",
+           cfg.tetra_fargan ? "on" : "off");
     if (TS_KEYS - top <= 7) { /* the list scrolls: only the 8 rows above the footer */
         struct tetra_key k[TK_MAX];
         int n = tk_load(TETRA_KEYS_FILE, k, TK_MAX);
