@@ -9197,6 +9197,29 @@ static int cpu_use(void)
 }
 
 /* SYSTEM: version, uptime, memory, storage, USB network */
+/* SYSTEM: ENT shows the password that linht-web asks for over FART or a
+ * Wi-Fi (over USB it asks for none). Whoever holds the radio may know it. */
+#define WEB_PASSWORD_FILE "/var/lib/linht/web-password"
+static bool sys_pass;
+static char sys_pass_text[27];
+
+static void keys_system(enum key k)
+{
+    if (k == K_ESC) {
+        sys_pass = false;
+        scr = S_MAIN;
+    } else if (k == K_ENT) {
+        sys_pass = !sys_pass;
+        sys_pass_text[0] = 0;
+        char *t = sys_pass ? read_file(WEB_PASSWORD_FILE) : NULL;
+        if (t) {
+            snprintf(sys_pass_text, sizeof(sys_pass_text), "%s", t);
+            sys_pass_text[strcspn(sys_pass_text, "\r\n")] = 0;
+            free(t);
+        }
+    }
+}
+
 static void draw_system(void)
 {
     char ip[20] = "--";
@@ -9229,9 +9252,16 @@ static void draw_system(void)
                 inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, ip, sizeof(ip));
         freeifaddrs(ifa);
     }
-    kv(6, false, "USB net", strcmp(ip, "--") ? C_VAL : C_DIM, "%s", ip);
-    kv(7, false, "Run mode", C_VAL, "%s", lpm_short());
-    footer("ESC back", NULL);
+    if (sys_pass) {
+        /* the password of linht-web over other networks than USB, long
+         * ones get the whole next row */
+        kv(6, false, "Web password", C_VAL, "%s", "");
+        kv(7, false, "", sys_pass_text[0] ? C_VAL : C_DIM, "%s", sys_pass_text[0] ? sys_pass_text : "not made yet");
+    } else {
+        kv(6, false, "USB net", strcmp(ip, "--") ? C_VAL : C_DIM, "%s", ip);
+        kv(7, false, "Run mode", C_VAL, "%s", lpm_short());
+    }
+    footer("ESC back", sys_pass ? "ENT hide" : "ENT password");
 }
 
 /* ---- main ------------------------------------------------------------ */
@@ -9381,7 +9411,7 @@ int main(void)
             case S_MODES: keys_modes(k); break;
             case S_RX: keys_rx(k); break;
             case S_POWER: keys_power(k); break;
-            case S_SYSTEM: if (k == K_ESC) scr = S_MAIN; break;
+            case S_SYSTEM: keys_system(k); break;
             case S_REMOTE: keys_remote(k); break;
             case S_FART: break; /* the menu ends */
             case S_LSD: keys_lsd(k); break;
