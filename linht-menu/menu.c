@@ -1238,21 +1238,6 @@ static const char *lpm_short(void)
     return "--";
 }
 
-static void lpm_next(void)
-{
-    static const char *order[] = { "OD", "ND", "LD", "LD/625" };
-    const char *cur = lpm_short();
-    int i = 0;
-
-    for (int k = 0; k < 4; k++)
-        if (!strcmp(cur, order[k]))
-            i = k;
-    FILE *f = fopen(LPM_MODE, "w");
-    if (f) {
-        fprintf(f, "%d\n", (i + 1) % 4);
-        fclose(f);
-    }
-}
 
 static Color batt_col(double soc)
 {
@@ -1473,6 +1458,7 @@ static struct {
     size_t len;
     double seen;       /* last line from it */
     bool tx, locked;
+    bool heavy;         /* needs the full speed of the chip (lpm_update) */
     bool voice;         /* TETRA: good speech frames arrive */
     long tx_hz;         /* linht-analog: where it transmits ("TX on HZ"), RX + shift in FM */
     int pages, kept;    /* DAPNET: pages decoded, kept in MSG */
@@ -2132,6 +2118,11 @@ static void tetra_start(int mode)
     tt.mode = mode;
     tt.locked = false;
     tt.has_lev = false;
+    /* the speed it needs (lpm_update): speech with FARGAN, TETRA, RADE, the
+     * FT8/WSPR decoding and CARI need the full speed, the others keep up
+     * at 0.9 GHz (measured 2027-01-01, receive: at most 10 % of both cores) */
+    tt.heavy = mode == M_REMOTE || is_tetra(mode) || mode == M_RADE || mode == M_FT8 ||
+               (mode == M_M17 && (mc && mc->fargan >= 0 ? mc->fargan : cfg.fargan));
     tt.pid = fork();
     if (tt.pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -3017,7 +3008,6 @@ static char tsend_to[10]; /* its destination, digits */
 static enum screen scr = S_MAIN;
 static int sel_main;     /* 0..11, the 4th row is below the screen */
 static int sel_mode;     /* 0..M_COUNT-1 */
-static int sel_power;    /* row */
 /*
  * The keypad lock, the padlock printed on the * key: * held 1.5 s asks, ENT
  * locks (any other key: no), and the same unlocks. While it is on, all
@@ -3036,6 +3026,37 @@ static double lock_ask; /* when * held asked, 0: no question */
 static bool in_extra(void)
 {
     return scr == S_EXTRA || scr == S_XRUN || scr == S_SIG || scr == S_TONE || scr == S_PICS;
+}
+
+/*
+ * The speed of the chip (imx93-lpm), set by the menu alone, not by hand:
+ * LD/625 (A55 at 0.9 GHz, memory at 625 MT/s, a lower voltage: 450 mW
+ * instead of 618 mW while the menu waits, measured 2027-01-01) while the
+ * menu waits and for the light radio modes, OD (1.7 GHz, 3733 MT/s) for the
+ * heavy ones (tt.heavy), while transmitting, in Extra (tests and games) and
+ * for the programs the menu hands over to (FART, Doom). A switch takes 6 to
+ * 11 ms, the audio of a running mode keeps going.
+ */
+enum { LPM_OD, LPM_ND, LPM_LD, LPM_LD625 };
+static int lpm_now = -1;
+
+static void lpm_set(int m)
+{
+    if (m == lpm_now)
+        return;
+    FILE *f = fopen(LPM_MODE, "w");
+    if (!f)
+        return;
+    fprintf(f, "%d\n", m);
+    if (fclose(f) == 0)
+        lpm_now = m;
+}
+
+static void lpm_update(void)
+{
+    const bool full = in_extra() || scr == S_FART || scr == S_REMOTE || key_held(K_PTT) ||
+                      (tt.pid > 0 && (tt.heavy || tt.tx));
+    lpm_set(full ? LPM_OD : LPM_LD625);
 }
 
 static void lock_set(bool on)
@@ -6866,7 +6887,6 @@ static void open_cell(int i)
         scr = S_SYSTEM;
         break;
     case 8:
-        sel_power = 6;
         scr = S_POWER;
         break;
     case 2:
@@ -9319,22 +9339,18 @@ static void draw_power(void)
         else
             kv(5, false, "Runtime", C_DIM, "--");
     }
-    kv(6, sel_power == 6, "Run mode", C_VAL, "%s", lpm_short());
+    kv(6, false, "Run mode", C_VAL, "%s", lpm_short()); /* set by the menu (lpm_update) */
     if (isnan(sysd.cpu_temp))
         kv(7, false, "CPU temp", C_DIM, "--");
     else
         kv(7, false, "CPU temp", sysd.cpu_temp > 85 ? C_BAD : C_VAL, "%.0f \u00b0C", sysd.cpu_temp);
-    footer("ENT change  ESC back", NULL);
+    footer("ESC back", NULL);
 }
 
 static void keys_power(enum key k)
 {
-    if (k == K_ENT) {
-        lpm_next();
-        refresh_live();
-    } else if (k == K_ESC) {
+    if (k == K_ESC)
         scr = S_MAIN;
-    }
 }
 
 /* the busy share of all cores since the last call, from /proc/stat, -1 at
@@ -9530,6 +9546,7 @@ int main(void)
     while (!quit && !WindowShouldClose()) {
         enum key k;
         key_lock(keylock && !in_extra()); /* the held keys of the games */
+        lpm_update();
         while ((k = key_read()) != K_NONE) {
             if (k == K_HASH_UP) { /* only the tone of FM wants it */
                 burst_end();
@@ -9892,6 +9909,7 @@ int main(void)
     rx_led();
     /* dark before the display is released, the next program lights it */
     backlight(false);
+    lpm_set(LPM_OD); /* what comes after the menu (FART, Doom) at full speed */
     CloseWindow();
     if (bus)
         sd_bus_unref(bus);

@@ -36,13 +36,20 @@ radio.
 | 6 LOG | what the radio heard and sent, newest first, in `/home/log/log.db` (it stays over updates): calls of M17 (CAN, payload, via, position, META text) and TETRA (talker, call type, cell with location area or DMO channel, bad voice frames, each talker a row), own transmissions (FM too), RADE signals from squelch opening to closing (FM squelch openings are not logged), DMR calls on both slots, YSF, D-STAR, NXDN and dPMR calls, DAPNET pages, APRS packets, FT8/FT4/WSPR decodes, one row per RS41. ENT shows all of an entry, P1 deletes it. `log.c` writes it, the web UI's Log lists, exports (CSV, ADIF) and deletes |
 | 7 SETUP | the settings below |
 | 8 SYSTEM | image version, kernel, uptime, CPU, free memory and storage, USB network |
-| 9 POWER | battery, charger, USB input, from linht-chargerd |
+| 9 POWER | battery, charger, USB input, from linht-chargerd, and the run mode of the chip |
 | SATS | amateur satellite passes from `/var/lib/linht/tle.txt` (`linht-tle-fetch` updates it) |
 | CARI | the radio as a CARI 2.1 slave for a master on the network (linht-cari) |
 | EXTRA | a tone generator, screenshots, tests and games, see below |
 
 The header shows the satellite icon only when GNSS is on in Setup, and
 `--` for the battery until linht-chargerd has a value.
+
+**Run mode:** the menu sets the speed of the chip by itself. LD/625
+(processor 0.9 GHz, memory 625 MT/s, lower voltage) while it waits and for
+FM, AM, SSB, the signalling modes, RS41 and M17 without FARGAN: 450 mW
+instead of 618 mW with the display dark. OD (1.7 GHz) for M17 with FARGAN,
+TETRA, RADE, FT8/WSPR, CARI, FART, EXTRA and while transmitting. POWER
+shows it.
 
 ## Radio modes
 
