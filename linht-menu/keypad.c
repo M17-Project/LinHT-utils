@@ -40,6 +40,17 @@ static enum key held_key;
 static double next_rep, held_since;
 
 static bool down[256];
+static bool locked; /* key_lock() */
+
+/* * acts when it is let go, or once after STAR_LONG_S held (K_STAR_LONG) */
+#define STAR_LONG_S 1.5
+static double star_since; /* 0: * is up */
+static bool star_long;    /* K_STAR_LONG was sent for this press */
+
+void key_lock(bool on)
+{
+    locked = on;
+}
 
 static enum key arrow(int code)
 {
@@ -80,6 +91,8 @@ bool key_open(void)
 
 bool key_held(enum key k)
 {
+    if (locked)
+        return false;
     switch (k) {
     case K_UP: return down[KEY_UP];
     case K_DOWN: return down[KEY_DOWN];
@@ -117,6 +130,19 @@ enum key key_read(void)
         }
         if (ev.value == 0 && ev.code == held)
             held = -1;
+        if (ev.code == KEY_KPASTERISK) {
+            if (ev.value == 1) {
+                held = -1; /* another key ends the repeat */
+                star_since = now_s();
+                star_long = false;
+            } else if (ev.value == 0 && star_since > 0) {
+                const bool short_press = !star_long;
+                star_since = 0;
+                if (short_press)
+                    return K_STAR;
+            }
+            continue;
+        }
         if (ev.value == 0 && ev.code == KEY_BACKSLASH)
             return K_HASH_UP;
         if (ev.value != 1)
@@ -132,7 +158,6 @@ enum key key_read(void)
         switch (ev.code) {
         case KEY_ENTER: return K_ENT;
         case KEY_ESC: return K_ESC;
-        case KEY_KPASTERISK: return K_STAR;
         case KEY_BACKSLASH: return K_HASH;
         case KEY_0: return K_0;
         case KEY_1: case KEY_2: case KEY_3: case KEY_4: case KEY_5:
@@ -149,6 +174,10 @@ enum key key_read(void)
         held = -1;
         side_down = false;
         return K_NONE;
+    }
+    if (star_since > 0 && !star_long && now_s() - star_since >= STAR_LONG_S) {
+        star_long = true;
+        return K_STAR_LONG;
     }
     if (held >= 0 && now_s() >= next_rep) {
         double t = now_s(), for_s = t - held_since;

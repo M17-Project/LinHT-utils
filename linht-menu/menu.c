@@ -61,6 +61,7 @@
 #include <liblinht-ctrl.h>
 
 #include "font6x12.h"
+#include "icons.h"
 #include "keypad.h"
 #include "sms_edit.h"
 #include "log.h"
@@ -337,20 +338,16 @@ static const char *env_icon[7] = {
     "#########",
 };
 
-/* GNSS: a location pin, green with a fix, yellow while it searches, none
- * when the receiver is off */
-static const char *pin_icon[10] = {
-    "..###..",
-    ".#####.",
-    "##...##",
-    "##...##",
-    "##...##",
-    ".#####.",
-    ".#####.",
-    "..###..",
-    "..###..",
-    "...#...",
-};
+
+/* the padlock of the keypad lock and the GNSS pin: antialiased, made by
+ * dev/icons.py (icons.h) */
+static void icon_draw(const unsigned char *a, int w, int h, int x, int y, Color c)
+{
+    for (int r = 0; r < h; r++)
+        for (int col = 0; col < w; col++)
+            if (a[r * w + col])
+                DrawPixel(x + col, y + r, (Color){ c.r, c.g, c.b, a[r * w + col] });
+}
 
 /* ---- small helpers --------------------------------------------------- */
 
@@ -2919,6 +2916,40 @@ static enum screen scr = S_MAIN;
 static int sel_main;     /* 0..11, the 4th row is below the screen */
 static int sel_mode;     /* 0..M_COUNT-1 */
 static int sel_power;    /* row */
+/*
+ * The keypad lock, the padlock printed on the * key: * held 1.5 s asks, ENT
+ * locks (any other key: no), and the same unlocks. While it is on, all
+ * keys and PTT do nothing, in every screen and mode but Extra (the radio
+ * programs get PTT only from the menu), and a key lights the display and
+ * says how to unlock. The release of PTT always passes, so that a transmission that
+ * runs when the lock comes ends. The file keeps it over a restart of the
+ * menu (FART, the games), not over a reboot.
+ */
+#define LOCK_FILE "/run/linht-keylock"
+#define LOCK_ASK_S 5.0 /* the question waits this long for ENT */
+static bool keylock;
+static double lock_ask; /* when * held asked, 0: no question */
+
+/* Extra (apps, tests, games) is not locked: its keys work with the lock on */
+static bool in_extra(void)
+{
+    return scr == S_EXTRA || scr == S_XRUN || scr == S_SIG || scr == S_TONE || scr == S_PICS;
+}
+
+static void lock_set(bool on)
+{
+    keylock = on;
+    key_lock(on && !in_extra());
+    if (on) {
+        int fd = open(LOCK_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (fd >= 0)
+            close(fd);
+    } else {
+        unlink(LOCK_FILE);
+    }
+    say(on ? "Keys locked" : "Keys unlocked");
+}
+
 static char toast[32];
 static double toast_until;
 static char entry[16];   /* frequency being typed on the RX screen */
@@ -2960,6 +2991,11 @@ static void header(const char *title)
         rtext(bx, 0, C_DIM, "--");
         bx -= 2 * FW;
     }
+    if (keylock) { /* left of the battery, then the envelope, GNSS and MEM */
+        int lx = bx - 3 - ICON_LOCK_W;
+        icon_draw(&icon_lock[0][0], ICON_LOCK_W, ICON_LOCK_H, lx, 1, C_WARN); /* yellow, as in FART */
+        bx = lx;
+    }
     if (msg_unread > 0) { /* left of the battery, the GNSS icon left of it */
         int ex = bx - 3 - 9;
         for (int r = 0; r < 7; r++)
@@ -2973,11 +3009,8 @@ static void header(const char *title)
      * standby, or off */
     if (cfg.gnss_on && gns.ok && strcmp(gns.power, "standby") && strcmp(gns.power, "off")) {
         Color sc = gnss_fix() ? C_OK : C_WARN;
-        int sx = bx - 3 - 7;
-        for (int r = 0; r < 10; r++)
-            for (int c = 0; c < 7; c++)
-                if (pin_icon[r][c] == '#')
-                    DrawPixel(sx + c, 1 + r, sc);
+        int sx = bx - 3 - ICON_PIN_W;
+        icon_draw(&icon_pin[0][0], ICON_PIN_W, ICON_PIN_H, sx, 1, sc);
         bx = sx;
     }
     /* MEM: a white M on the selection blue, one pixel of blue around it */
@@ -3496,7 +3529,9 @@ enum { SU_CALL, SU_DMR, SU_DISP, SU_DBRIGHT, SU_KBD, SU_BRIGHT, SU_RXL, SU_RING,
        SU_TZ,
        SU_QTH, SU_ALT, SU_CAL, SU_N };
 static const int su_disp[] = { 0, 10, 15, 30, 60, 120, 300 };
-static const int su_bright[] = { 32, 64, 128, 192, 255 };
+static const int su_bright[] = { 32, 64, 128, 192, 255 };      /* the keypad */
+static const int su_dbright[] = { 13, 26, 64, 128, 192, 255 }; /* the display: 5 % and 10 % too */
+#define SU_DBRIGHT_N (int)(sizeof(su_dbright) / sizeof(su_dbright[0]))
 
 static struct {
     bool gnss, kbd, agc;
@@ -3510,7 +3545,7 @@ static struct {
     char call[10], call0[10];    /* the station's callsign */
     long dmr, dmr0;              /* DMR ID, 0: not set */
     char loc[10], loc0[10];      /* QTH locator */
-    int dbright, dbright0;       /* display brightness, index into su_bright */
+    int dbright, dbright0;       /* display brightness, index into su_dbright */
     int tz, tz0;                 /* time zone, hours from UTC */
     int alt, alt0;               /* QTH altitude, m */
     int ring, ring0, ring_n;     /* the ringtone, index into ring_name */
@@ -3595,7 +3630,7 @@ static void setup_open(void)
             snprintf(su.loc, sizeof(su.loc), "%.8s", v);
         memcpy(su.loc0, su.loc, sizeof(su.loc));
         su.alt = su.alt0 = (int)lround(yaml_num(q, "alt", 0));
-        su.dbright = su.dbright0 = su_nearest(su_bright, 5, (int)yaml_num(d, "brightness", 255));
+        su.dbright = su.dbright0 = su_nearest(su_dbright, SU_DBRIGHT_N, (int)yaml_num(d, "brightness", 255));
         su.tz = su.tz0 = (int)lround(yaml_num(t, "timezone", 0));
         free(r);
         free(q);
@@ -3711,7 +3746,7 @@ static void setup_save(void)
         gnss_time_sync(su.tsync);
     }
     if (su.dbright != su.dbright0) {
-        snprintf(v, sizeof(v), "%d", su_bright[su.dbright]);
+        snprintf(v, sizeof(v), "%d", su_dbright[su.dbright]);
         ok &= yaml_set_sub("display", "brightness", v, "#0..255") == 0;
     }
     if (su.alt != su.alt0) {
@@ -3737,7 +3772,7 @@ static void setup_save(void)
     }
     kbd_backlight_config(su.kbd, su_bright[su.bright]);
     lcd_backlight(true); /* the keypad with its new brightness */
-    lcd_backlight_config(su_bright[su.dbright]);
+    lcd_backlight_config(su_dbright[su.dbright]);
     lcd_backlight(true);
     if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0 ||
         su.agc != su.agc0 || su.rxl != su.rxl0 || su.tsync != su.tsync0 || strcmp(su.loc, su.loc0) ||
@@ -3880,8 +3915,9 @@ static void keys_setup(enum key k)
             kbd_backlight_config(su.kbd, su_bright[su.bright]); /* seen at once */
             lcd_backlight(true);
             break;
-        case SU_DBRIGHT: su.dbright = su.dbright + d < 0 ? 0 : su.dbright + d > 4 ? 4 : su.dbright + d;
-            lcd_backlight_config(su_bright[su.dbright]); /* seen at once */
+        case SU_DBRIGHT:
+            su.dbright = su.dbright + d < 0 ? 0 : su.dbright + d > SU_DBRIGHT_N - 1 ? SU_DBRIGHT_N - 1 : su.dbright + d;
+            lcd_backlight_config(su_dbright[su.dbright]); /* seen at once */
             lcd_backlight(true);
             break;
         case SU_TZ: su.tz = su.tz + d < -12 ? -12 : su.tz + d > 14 ? 14 : su.tz + d; break;
@@ -3920,24 +3956,25 @@ static void draw_setup(void)
         su_row(SU_DMR, "DMR ID", C_VAL, "%ld", su.dmr);
     else
         su_row(SU_DMR, "DMR ID", C_DIM, "not set");
-    su_row(SU_GNSS, "GNSS", su.gnss ? C_OK : C_DIM, "%s", su.gnss ? "on" : "off");
+    su_row(SU_GNSS, "GNSS", su.gnss ? C_OK : C_DIM, "\u25c0 %s \u25b6", su.gnss ? "on" : "off");
     if (su_disp[su.disp])
-        su_row(SU_DISP, "Display off after", C_VAL, "%d s", su_disp[su.disp]);
+        su_row(SU_DISP, "Display off", C_VAL, su_disp[su.disp] >= 60 ? "\u25c0 %d min \u25b6" : "\u25c0 %d s \u25b6",
+               su_disp[su.disp] >= 60 ? su_disp[su.disp] / 60 : su_disp[su.disp]);
     else
-        su_row(SU_DISP, "Display off after", C_VAL, "never");
-    su_row(SU_DBRIGHT, "Display brightness", C_VAL, "%d%%", su_bright[su.dbright] * 100 / 255);
-    su_row(SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "%s", su.kbd ? "on" : "off");
-    su_row(SU_BRIGHT, "Keypad brightness", C_VAL, "%d%%", su_bright[su.bright] * 100 / 255);
-    su_row(SU_RXL, "Light on RX", su.rxl ? C_OK : C_DIM, "%s", su.rxl ? "on" : "off");
-    su_row(SU_RING, "SMS ringtone", su.ring ? C_VAL : C_DIM, "%s", su.ring_name[su.ring]);
-    su_row(SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "%s", su.agc ? "on" : "off");
+        su_row(SU_DISP, "Display off", C_VAL, "\u25c0 never \u25b6");
+    su_row(SU_DBRIGHT, "Display light", C_VAL, "\u25c0 %d%% \u25b6", (su_dbright[su.dbright] * 100 + 127) / 255);
+    su_row(SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "\u25c0 %s \u25b6", su.kbd ? "on" : "off");
+    su_row(SU_BRIGHT, "Keypad brightness", C_VAL, "\u25c0 %d%% \u25b6", su_bright[su.bright] * 100 / 255);
+    su_row(SU_RXL, "Light on RX", su.rxl ? C_OK : C_DIM, "\u25c0 %s \u25b6", su.rxl ? "on" : "off");
+    su_row(SU_RING, "SMS tone", su.ring ? C_VAL : C_DIM, "\u25c0 %s \u25b6", su.ring_name[su.ring]);
+    su_row(SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "\u25c0 %s \u25b6", su.agc ? "on" : "off");
     if (su.gnss)
-        su_row(SU_TSYNC, "Time from GNSS", su.tsync ? C_OK : C_DIM, "%s", su.tsync ? "on" : "off");
+        su_row(SU_TSYNC, "Time from GNSS", su.tsync ? C_OK : C_DIM, "\u25c0 %s \u25b6", su.tsync ? "on" : "off");
     else
         su_row(SU_TSYNC, "Time from GNSS", C_DIM, "--");
     su_row(SU_CLOCK, "Time from network", clock_p ? C_WARN : clock_res > 0 ? C_OK : clock_res ? C_BAD : C_DIM, "%s",
            clock_p ? "asking" : clock_res > 0 ? "set" : clock_res ? "failed" : "ENT");
-    su_row(SU_TZ, "Time zone", C_VAL, su.tz ? "UTC%+d" : "UTC", su.tz);
+    su_row(SU_TZ, "Time zone", C_VAL, su.tz ? "\u25c0 UTC%+d \u25b6" : "\u25c0 UTC \u25b6", su.tz);
     su_row(SU_QTH, "QTH", su.loc[0] ? C_VAL : C_DIM, "%s", su.loc[0] ? su.loc : "not set");
     if (typing && su.sel == SU_ALT)
         su_row(SU_ALT, "QTH altitude", C_WARN, "%s_ m", su.ppm_entry);
@@ -9354,20 +9391,55 @@ int main(void)
 
     double next_refresh = 0; /* right after the first frame */
     double last_key = now_s();
+    bool lock_short = false; /* the light of a key the lock took: 2 s only */
     menu_start = now_s();
     bool lit = true;
+    if (access(LOCK_FILE, F_OK) == 0) { /* locked before the menu started again */
+        keylock = true;
+    }
 
     while (!quit && !WindowShouldClose()) {
         enum key k;
+        key_lock(keylock && !in_extra()); /* the held keys of the games */
         while ((k = key_read()) != K_NONE) {
             if (k == K_HASH_UP) { /* only the tone of FM wants it */
                 burst_end();
                 continue;
             }
             last_key = now_s();
+            lock_short = false;
             need_draw = true;
             if (k != K_PTT_UP && k != K_SIDE_UP)
                 ring_stop();
+            if (k == K_STAR_LONG && in_extra())
+                k = K_STAR; /* no lock in Extra: a long * is a * */
+            if (k == K_STAR_LONG) { /* the question: ENT locks or unlocks */
+                lock_ask = now_s();
+                if (!lit) {
+                    backlight(true);
+                    lit = true;
+                }
+                continue;
+            }
+            if (lock_ask > 0 && k != K_PTT_UP && k != K_SIDE_UP) {
+                const bool asked = now_s() - lock_ask <= LOCK_ASK_S;
+                lock_ask = 0;
+                if (asked && k == K_ENT) {
+                    lock_set(!keylock);
+                    continue;
+                }
+                if (asked)
+                    continue; /* no: the key only closes the question */
+            }
+            if (keylock && !in_extra() && k != K_PTT_UP && k != K_SIDE && k != K_SIDE_UP) {
+                if (!lit) {
+                    backlight(true);
+                    lit = true;
+                }
+                say("Locked: hold *, ENT");
+                lock_short = true; /* dark again after 2 s, not after the timeout of Setup */
+                continue;
+            }
             if (!lit && k != K_PTT_UP && k != K_PTT && k != K_SIDE && k != K_SIDE_UP) {
                 /* the first key only wakes the display */
                 backlight(true);
@@ -9477,6 +9549,7 @@ int main(void)
         }
         if (cfg.rx_light && rx_active()) { /* the light as after a key */
             last_key = now_s();
+            lock_short = false;
             if (!lit) {
                 backlight(true);
                 lit = true;
@@ -9486,6 +9559,7 @@ int main(void)
         if (msg_wake) {
             msg_wake = false;
             last_key = now_s();
+            lock_short = false;
             need_draw = true;
             if (!lit) {
                 backlight(true);
@@ -9494,7 +9568,8 @@ int main(void)
         }
         if ((scr == S_XRUN && extra_awake()) || sig.on)
             last_key = now_s();
-        if (lit && scr != S_DEMO && cfg.disp_timeout > 0 && now_s() - last_key > cfg.disp_timeout) {
+        const double light_s = lock_short ? 2.0 : cfg.disp_timeout;
+        if (lit && scr != S_DEMO && light_s > 0 && now_s() - last_key > light_s) {
             backlight(false);
             lit = false;
         }
@@ -9631,6 +9706,15 @@ int main(void)
         case S_PICS: draw_pics(); break;
         case S_DSET: draw_dset(); break;
         case S_XRUN: draw_xrun(); break;
+        }
+        /* the question of the keypad lock, over every screen */
+        if (lock_ask > 0 && now_s() - lock_ask <= LOCK_ASK_S) {
+            rect(8, 40, W - 16, 44, C_WARN);
+            rect(9, 41, W - 18, 42, C_BAR);
+            ctext(46, C_TXT, keylock ? "Unlock the keys?" : "Lock the keys?");
+            ctext(64, C_DIM, "ENT yes, other: no");
+        } else if (lock_ask > 0) {
+            lock_ask = 0; /* no answer: closed */
         }
         if (shot || shot_keep) {
             rlDrawRenderBatchActive(); /* raylib draws its batch in EndDrawing */

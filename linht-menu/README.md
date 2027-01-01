@@ -16,6 +16,14 @@ Arrows move, 1..9 open a cell directly, ENT opens, ESC goes back. The
 first key after the display went dark only lights it. Text is typed with
 T9 (`#` switches the mode).
 
+**Keypad lock:** hold `*` (the padlock on the key) for 1.5 s, then ENT
+confirms. The same unlocks. A short `*` acts when it is let go. While the
+keys are locked, all keys and PTT do nothing, in every screen and radio
+mode. A key lights the display for 2 s and says how to unlock, and a padlock is in
+the top line. EXTRA (apps, tests, games) is not locked. The lock stays when
+the menu starts again (after FART or Doom), not after a restart of the
+radio.
+
 ## Main menu
 
 | Cell | |
@@ -94,7 +102,7 @@ step, 0..9 type a frequency (`*` is the point), PTT transmits (only from
   the low and high edge of the audio filter, the TX power and the noise
   reduction, left and right change it, ESC undoes.
 
-Ringtones: Setup > SMS ringtone is the sound of a message that arrives (M17 SMS,
+Ringtones: Setup > SMS tone is the sound of a message that arrives (M17 SMS,
 TETRA SDS, a DAPNET page), also while the display is off. The display lights up,
 an envelope stays in the header until the message is read, and the bottom line
 of the mode window says "new message, ENT read": ENT opens it, ESC goes back to
