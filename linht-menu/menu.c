@@ -468,7 +468,7 @@ static struct cal_tables ctab;
 
 static struct {
     char call[32];
-    double freq_corr, i_dc, q_dc, iq_bal, iq_theta;
+    double freq_corr, i_dc, q_dc;
     double atten0, atten1, lna, pga, mix, dac;
     char rx_dc[640]; /* receive DC offset table MHZ:I:Q,... from CAL, "" none */
     char iq_rx[640], iq_tx[640]; /* IQ correction tables MHZ:RE:IM,... from CAL */
@@ -549,41 +549,141 @@ static int ssbf_sel = -1; /* on the RX screen: -1 tuning, 0 low edge, 1 high edg
 /* the receive AGC, while this program holds the SX1255 (FM, SSB, spectrum) */
 static struct rx_agc agc;
 
-/* The system's time zone as settings: timezone asks it (Setup sets both,
- * a whole hour, no DST). Set again at start when they differ: a reflash
- * leaves the image's Universal while a restored settings.yaml keeps +2,
- * and the header showed UTC (2026-12-08). The link is made here, as
- * timedatectl makes it: that one needs D-Bus, which starts after the menu.
- * Also TZ for this process. */
-static bool tz_apply(int tz)
+/*
+ * The time zone: a region of /usr/share/zoneinfo in settings: timezone_name
+ * (the web page offers all of zone1970.tab, with summer time where the
+ * region has it). Setup shows only the offset of the moment and steps
+ * through all offsets there are (tz_list): a whole hour as Etc/GMT, without
+ * summer time, a half or quarter hour as a region that has it. settings:
+ * timezone keeps the offset in hours, for files without timezone_name.
+ * Set again at start when they differ: a reflash leaves the image's
+ * Universal while a restored settings.yaml keeps its zone, and the header
+ * showed UTC (2026-12-08). The link is made here, as timedatectl makes it:
+ * that one needs D-Bus, which starts after the menu. Also TZ for this
+ * process.
+ */
+static const struct {
+    int min; /* from UTC */
+    const char *zone;
+} tz_list[] = {
+    { -720, "Etc/GMT+12" }, { -660, "Etc/GMT+11" }, { -600, "Etc/GMT+10" }, { -570, "Pacific/Marquesas" },
+    { -540, "Etc/GMT+9" }, { -480, "Etc/GMT+8" }, { -420, "Etc/GMT+7" }, { -360, "Etc/GMT+6" },
+    { -300, "Etc/GMT+5" }, { -240, "Etc/GMT+4" }, { -210, "America/St_Johns" }, { -180, "Etc/GMT+3" },
+    { -120, "Etc/GMT+2" }, { -60, "Etc/GMT+1" }, { 0, "Etc/UTC" }, { 60, "Etc/GMT-1" },
+    { 120, "Etc/GMT-2" }, { 180, "Etc/GMT-3" }, { 210, "Asia/Tehran" }, { 240, "Etc/GMT-4" },
+    { 270, "Asia/Kabul" }, { 300, "Etc/GMT-5" }, { 330, "Asia/Kolkata" }, { 345, "Asia/Kathmandu" },
+    { 360, "Etc/GMT-6" }, { 390, "Asia/Yangon" }, { 420, "Etc/GMT-7" }, { 480, "Etc/GMT-8" },
+    { 525, "Australia/Eucla" }, { 540, "Etc/GMT-9" }, { 570, "Australia/Darwin" }, { 600, "Etc/GMT-10" },
+    { 630, "Australia/Lord_Howe" }, { 660, "Etc/GMT-11" }, { 720, "Etc/GMT-12" }, { 765, "Pacific/Chatham" },
+    { 780, "Etc/GMT-13" }, { 840, "Etc/GMT-14" },
+};
+#define TZ_N (int)(sizeof(tz_list) / sizeof(tz_list[0]))
+
+static bool tz_exists(const char *zone)
+{
+    char p[128];
+
+    if (!zone[0] || strstr(zone, "..") || zone[0] == '/')
+        return false;
+    snprintf(p, sizeof(p), "/usr/share/zoneinfo/%s", zone);
+    return access(p, R_OK) == 0;
+}
+
+/* the offset of a zone at a time, in minutes */
+static int tz_offset_at(const char *zone, time_t at)
+{
+    char old[64] = "";
+    const char *o = getenv("TZ");
+    const bool had = o != NULL;
+    const time_t now = at;
+    struct tm tm;
+
+    if (had)
+        snprintf(old, sizeof(old), "%s", o);
+    setenv("TZ", zone, 1);
+    tzset();
+    localtime_r(&now, &tm);
+    if (had)
+        setenv("TZ", old, 1);
+    else
+        unsetenv("TZ");
+    tzset();
+    return (int)(tm.tm_gmtoff / 60);
+}
+
+static int tz_offset(const char *zone)
+{
+    return tz_offset_at(zone, time(NULL));
+}
+
+/* "UTC", "UTC+2", "UTC+5:30", "UTC-9:30" */
+static void tz_text(char *b, size_t n, int min)
+{
+    const int a = abs(min);
+
+    if (!min)
+        snprintf(b, n, "UTC");
+    else if (a % 60)
+        snprintf(b, n, "UTC%c%d:%02d", min < 0 ? '-' : '+', a / 60, a % 60);
+    else
+        snprintf(b, n, "UTC%c%d", min < 0 ? '-' : '+', a / 60);
+}
+
+/* the zone of the settings text t: timezone_name, else the offset in hours
+ * of timezone (older files), as in tz_list. With timezone_summer: false the
+ * offset without summer time all year: Etc/GMT, where there is one for it. */
+static void tz_of(const char *t, char *zone, size_t n)
+{
+    char v[64], sv[8];
+
+    if (t && yaml_first(t, "timezone_name", v, sizeof(v)) && tz_exists(v)) {
+        snprintf(zone, n, "%s", v);
+        if (yaml_first(t, "timezone_summer", sv, sizeof(sv)) && !strcmp(sv, "false") && strncmp(v, "Etc/", 4)) {
+            struct tm jan = { .tm_year = 126, .tm_mon = 0, .tm_mday = 1, .tm_hour = 12 };
+            struct tm jul = { .tm_year = 126, .tm_mon = 6, .tm_mday = 1, .tm_hour = 12 };
+            const int a = tz_offset_at(v, timegm(&jan)), b = tz_offset_at(v, timegm(&jul));
+            const int std = a < b ? a : b; /* the southern half of the world too */
+            if (std % 60 == 0) {
+                if (std)
+                    snprintf(zone, n, "Etc/GMT%+d", -std / 60); /* Etc/GMT-2 is UTC+2 */
+                else
+                    snprintf(zone, n, "Etc/UTC");
+            }
+        }
+        return;
+    }
+    const int min = (int)lround(yaml_num(t, "timezone", 0) * 60);
+    int best = 0;
+    for (int i = 0; i < TZ_N; i++)
+        if (abs(tz_list[i].min - min) < abs(tz_list[best].min - min))
+            best = i;
+    snprintf(zone, n, "%s", tz_list[best].zone);
+}
+
+static bool tz_apply(const char *zone)
 {
     static const char tmp[] = "/etc/.localtime.linht";
-    char z[48], cur[256], c[96];
+    char cur[256], c[160];
     bool ok = true;
     ssize_t n;
     const char *zn;
     bool same;
 
-    if (tz)
-        snprintf(z, sizeof(z), "Etc/GMT%+d", -tz); /* Etc/GMT-2 is UTC+2 */
-    else
-        snprintf(z, sizeof(z), "Etc/UTC");
     n = readlink("/etc/localtime", cur, sizeof(cur) - 1);
     cur[n > 0 ? n : 0] = '\0';
     zn = strstr(cur, "zoneinfo/");
     zn = zn ? zn + 9 : cur;
-    same = !strcmp(zn, z) || (!tz && (!strcmp(zn, "UTC") || !strcmp(zn, "Universal") ||
-                                      !strcmp(zn, "Etc/Universal")));
+    same = !strcmp(zn, zone) || (!strcmp(zone, "Etc/UTC") && (!strcmp(zn, "UTC") || !strcmp(zn, "Universal") ||
+                                                                !strcmp(zn, "Etc/Universal")));
     if (!same) {
-        snprintf(c, sizeof(c), "/usr/share/zoneinfo/%s", z);
-        ok = access(c, R_OK) == 0;
-        snprintf(c, sizeof(c), "../usr/share/zoneinfo/%s", z);
+        ok = tz_exists(zone);
+        snprintf(c, sizeof(c), "../usr/share/zoneinfo/%s", zone);
         unlink(tmp);
         ok = ok && symlink(c, tmp) == 0 && rename(tmp, "/etc/localtime") == 0;
         if (!ok)
-            fprintf(stderr, "linht-menu: could not set the time zone %s\n", z);
+            fprintf(stderr, "linht-menu: could not set the time zone %s\n", zone);
     }
-    setenv("TZ", z, 1);
+    setenv("TZ", zone, 1);
     tzset();
     return ok;
 }
@@ -610,8 +710,6 @@ static void load_settings(void)
     cfg.cpu_ppm = yaml_num(t, "cpu_ppm", NAN);
     cfg.i_dc = yaml_num(t, "i_dc", 0);
     cfg.q_dc = yaml_num(t, "q_dc", 0);
-    cfg.iq_bal = yaml_num(t, "iq_bal", 0);
-    cfg.iq_theta = yaml_num(t, "iq_theta", 0);
     cfg.atten0 = yaml_num(t, "atten_0", 0);
     cfg.atten1 = yaml_num(t, "atten_1", 0);
     cfg.lna = yaml_num(t, "lna_gain", 48);
@@ -629,7 +727,11 @@ static void load_settings(void)
     if (!t || !yaml_first(t, "iq_tx", cfg.iq_tx, sizeof(cfg.iq_tx)))
         cfg.iq_tx[0] = '\0';
     cal_tables_load(&ctab, SETTINGS_FILE);
-    tz_apply((int)lround(yaml_num(t, "timezone", 0)));
+    {
+        char zone[64];
+        tz_of(t, zone, sizeof(zone));
+        tz_apply(zone);
+    }
     {
         char *gb = t ? yaml_block(t, "gnss") : NULL, gv[8];
         cfg.gnss_on = gb && yaml_first(gb, "enabled", gv, sizeof(gv)) && !strcmp(gv, "true");
@@ -720,7 +822,7 @@ static void load_settings(void)
     cfg.disp_timeout = (int)yaml_num(disp, "timeout", 15);
     {
         char *rb = t ? yaml_block(t, "sms") : NULL;
-        snprintf(cfg.ring, sizeof(cfg.ring), "Beep");
+        snprintf(cfg.ring, sizeof(cfg.ring), "Morse SMS"); /* OE3ANC's recording */
         if (rb && yaml_first(rb, "ringtone", v, sizeof(v)) && v[0])
             snprintf(cfg.ring, sizeof(cfg.ring), "%.13s", v);
         free(rb);
@@ -3546,7 +3648,8 @@ static struct {
     long dmr, dmr0;              /* DMR ID, 0: not set */
     char loc[10], loc0[10];      /* QTH locator */
     int dbright, dbright0;       /* display brightness, index into su_dbright */
-    int tz, tz0;                 /* time zone, hours from UTC */
+    char zone[64], zone0[64];    /* time zone: a region of /usr/share/zoneinfo */
+    int tz_min;                  /* its offset now, minutes */
     int alt, alt0;               /* QTH altitude, m */
     int ring, ring0, ring_n;     /* the ringtone, index into ring_name */
     char ring_name[RING_MAX + 1][RING_NAME];
@@ -3631,7 +3734,9 @@ static void setup_open(void)
         memcpy(su.loc0, su.loc, sizeof(su.loc));
         su.alt = su.alt0 = (int)lround(yaml_num(q, "alt", 0));
         su.dbright = su.dbright0 = su_nearest(su_dbright, SU_DBRIGHT_N, (int)yaml_num(d, "brightness", 255));
-        su.tz = su.tz0 = (int)lround(yaml_num(t, "timezone", 0));
+        tz_of(t, su.zone, sizeof(su.zone));
+        memcpy(su.zone0, su.zone, sizeof(su.zone));
+        su.tz_min = tz_offset(su.zone);
         free(r);
         free(q);
     }
@@ -3753,10 +3858,13 @@ static void setup_save(void)
         snprintf(v, sizeof(v), "%d", su.alt);
         ok &= yaml_set_sub("qth", "alt", v, "#observer altitude, metres") == 0;
     }
-    if (su.tz != su.tz0) {
-        snprintf(v, sizeof(v), "%.1f", (double)su.tz);
-        ok &= yaml_set("settings", "timezone", v, "#UTC-referenced timezone offset") == 0;
-        ok &= tz_apply(su.tz); /* the system and the clock in the header */
+    if (strcmp(su.zone, su.zone0)) {
+        snprintf(v, sizeof(v), "%.2f", su.tz_min / 60.0);
+        if (v[strlen(v) - 1] == '0') /* 2.0, 5.5, 5.75 */
+            v[strlen(v) - 1] = '\0';
+        ok &= yaml_set("settings", "timezone_name", su.zone, "#region of /usr/share/zoneinfo, Setup shows its offset") == 0;
+        ok &= yaml_set("settings", "timezone", v, "#UTC-referenced timezone offset, hours") == 0;
+        ok &= tz_apply(su.zone); /* the system and the clock in the header */
     }
     if (strcmp(su.loc, su.loc0)) {
         double lat = 0, lon = 0;
@@ -3777,7 +3885,7 @@ static void setup_save(void)
     if (su.gnss != su.gnss0 || su.disp != su.disp0 || su.kbd != su.kbd0 || su.bright != su.bright0 ||
         su.agc != su.agc0 || su.rxl != su.rxl0 || su.tsync != su.tsync0 || strcmp(su.loc, su.loc0) ||
         strcmp(su.call, su.call0) || su.dmr != su.dmr0 ||
-        su.dbright != su.dbright0 || su.alt != su.alt0 || su.tz != su.tz0)
+        su.dbright != su.dbright0 || su.alt != su.alt0 || strcmp(su.zone, su.zone0))
         say(ok ? "saved" : "saving failed");
 }
 
@@ -3920,7 +4028,24 @@ static void keys_setup(enum key k)
             lcd_backlight_config(su_dbright[su.dbright]); /* seen at once */
             lcd_backlight(true);
             break;
-        case SU_TZ: su.tz = su.tz + d < -12 ? -12 : su.tz + d > 14 ? 14 : su.tz + d; break;
+        case SU_TZ: { /* the next offset: from a region of the web page, the nearest in tz_list */
+            int i = -1;
+            for (int k = 0; k < TZ_N; k++)
+                if (!strcmp(tz_list[k].zone, su.zone))
+                    i = k;
+            if (i < 0) { /* right: the next above its offset, left: the next below */
+                int k = 0;
+                while (k < TZ_N - 1 && tz_list[k].min < su.tz_min)
+                    k++;
+                i = d > 0 ? (tz_list[k].min > su.tz_min ? k : k + 1) : k - 1;
+            } else {
+                i += d;
+            }
+            i = i < 0 ? 0 : i > TZ_N - 1 ? TZ_N - 1 : i;
+            snprintf(su.zone, sizeof(su.zone), "%s", tz_list[i].zone);
+            su.tz_min = tz_offset(su.zone);
+            break;
+        }
         case SU_ALT: su.alt = su.alt + 10 * d < -500 ? -500 : su.alt + 10 * d > 9000 ? 9000 : su.alt + 10 * d; break;
         }
     } else if (k == K_ESC) {
@@ -3964,7 +4089,7 @@ static void draw_setup(void)
         su_row(SU_DISP, "Display off", C_VAL, "\u25c0 never \u25b6");
     su_row(SU_DBRIGHT, "Display light", C_VAL, "\u25c0 %d%% \u25b6", (su_dbright[su.dbright] * 100 + 127) / 255);
     su_row(SU_KBD, "Keypad light", su.kbd ? C_OK : C_DIM, "\u25c0 %s \u25b6", su.kbd ? "on" : "off");
-    su_row(SU_BRIGHT, "Keypad brightness", C_VAL, "\u25c0 %d%% \u25b6", su_bright[su.bright] * 100 / 255);
+    su_row(SU_BRIGHT, "Keypad brightness", C_VAL, "\u25c0 %d%% \u25b6", (su_bright[su.bright] * 100 + 127) / 255);
     su_row(SU_RXL, "Light on RX", su.rxl ? C_OK : C_DIM, "\u25c0 %s \u25b6", su.rxl ? "on" : "off");
     su_row(SU_RING, "SMS tone", su.ring ? C_VAL : C_DIM, "\u25c0 %s \u25b6", su.ring_name[su.ring]);
     su_row(SU_AGC, "RX AGC", su.agc ? C_OK : C_DIM, "\u25c0 %s \u25b6", su.agc ? "on" : "off");
@@ -3974,7 +4099,11 @@ static void draw_setup(void)
         su_row(SU_TSYNC, "Time from GNSS", C_DIM, "--");
     su_row(SU_CLOCK, "Time from network", clock_p ? C_WARN : clock_res > 0 ? C_OK : clock_res ? C_BAD : C_DIM, "%s",
            clock_p ? "asking" : clock_res > 0 ? "set" : clock_res ? "failed" : "ENT");
-    su_row(SU_TZ, "Time zone", C_VAL, su.tz ? "\u25c0 UTC%+d \u25b6" : "\u25c0 UTC \u25b6", su.tz);
+    {
+        char zt[16];
+        tz_text(zt, sizeof(zt), su.tz_min);
+        su_row(SU_TZ, "Time zone", C_VAL, "\u25c0 %s \u25b6", zt);
+    }
     su_row(SU_QTH, "QTH", su.loc[0] ? C_VAL : C_DIM, "%s", su.loc[0] ? su.loc : "not set");
     if (typing && su.sel == SU_ALT)
         su_row(SU_ALT, "QTH altitude", C_WARN, "%s_ m", su.ppm_entry);
