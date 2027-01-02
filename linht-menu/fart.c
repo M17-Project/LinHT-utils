@@ -199,11 +199,14 @@ static bool write_linht(int profile)
                "# with the default of FART it stopped the transmitter for up to 10 s\n"
                "[busy]\ncarrier_db = 30\nshare_pct = 60\nclear_pct = 40\n"
                "# the UI switches the transmitter on with the link\n"
-               "[safety]\ntx_enable = no\n");
+               "[safety]\ntx_enable = no\n"
+               "# a newer TCP ACK takes the place of a waiting one: 3 to 4 %% faster\n"
+               "# downloads on the profiles 11, 14 and 15 (FART 140c342 and later)\n"
+               "[mac]\nack_filter = yes\n");
     if (profile >= 14)
         fprintf(f, "# 1 Mbit/s needs more than the default queue of 32 packets, it is\n"
                    "# about 10 %% faster with 128\n"
-                   "[mac]\nqueue_limit = 128\nqos_target_ms = 300\n");
+                   "queue_limit = 128\nqos_target_ms = 300\n");
     return done(f, LINHT_INI ".tmp", LINHT_INI);
 }
 
