@@ -48,8 +48,8 @@ The header shows the satellite icon only when GNSS is on in Setup, and
 (processor 0.9 GHz, memory 625 MT/s, lower voltage) while it waits and for
 FM, AM, SSB, the signalling modes, RS41 and M17 without FARGAN: 450 mW
 instead of 618 mW with the display dark. OD (1.7 GHz) for M17 with FARGAN,
-TETRA, RADE, FT8/WSPR, CARI, FART, EXTRA and while transmitting. POWER
-shows it.
+TETRA, RADE, FT8/WSPR, CARI, FART, EXTRA, the spectrum and while
+transmitting. POWER shows it.
 
 ## Radio modes
 

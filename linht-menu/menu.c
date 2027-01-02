@@ -3033,8 +3033,8 @@ static bool in_extra(void)
  * LD/625 (A55 at 0.9 GHz, memory at 625 MT/s, a lower voltage: 450 mW
  * instead of 618 mW while the menu waits, measured 2027-01-01) while the
  * menu waits and for the light radio modes, OD (1.7 GHz, 3733 MT/s) for the
- * heavy ones (tt.heavy), while transmitting, in Extra (tests and games) and
- * for the programs the menu hands over to (FART, Doom). A switch takes 6 to
+ * heavy ones (tt.heavy), while transmitting, in Extra (tests and games), on
+ * the spectrum and for the programs the menu hands over to (FART, Doom). A switch takes 6 to
  * 11 ms, the audio of a running mode keeps going.
  */
 enum { LPM_OD, LPM_ND, LPM_LD, LPM_LD625 };
@@ -3054,7 +3054,10 @@ static void lpm_set(int m)
 
 static void lpm_update(void)
 {
-    const bool full = in_extra() || scr == S_FART || scr == S_REMOTE || key_held(K_PTT) ||
+    /* the screens that draw all the time (the spectrum at 25 frames a
+     * second, the demo at 30) need it as much as a heavy mode */
+    const bool full = in_extra() || scr == S_SPEC || scr == S_DEMO || scr == S_FART ||
+                      scr == S_REMOTE || key_held(K_PTT) ||
                       (tt.pid > 0 && (tt.heavy || tt.tx));
     lpm_set(full ? LPM_OD : LPM_LD625);
 }
